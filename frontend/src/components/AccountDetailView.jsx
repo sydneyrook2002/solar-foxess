@@ -13,6 +13,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { getAccountWeather, getDeviceFaults, getDeviceHistory, getDeviceReport } from '../api';
+import { resolveWeatherWithFallback } from '../openMeteoFallback';
 import { acPower, deviceChannels, historyRows, nonnegative, productionWindow, runningState } from '../diagnosticReadings';
 import {
   formatSolarClock,
@@ -362,8 +363,9 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
       ...(wxRetryTick > 0 ? { refresh: true } : {}),
     };
     getAccountWeather(account.id, opts)
-      .then((data) => {
-        if (!cancelled) setWeatherState({ key: wxKey, data });
+      .then((data) => resolveWeatherWithFallback(data))
+      .then((resolved) => {
+        if (!cancelled) setWeatherState({ key: wxKey, data: resolved });
       })
       .catch(() => {
         if (!cancelled) setWeatherState({ key: wxKey, data: { available: false } });
@@ -531,7 +533,7 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
                 <Sun size={16} aria-hidden="true" /> Outdoor sunlight &amp; Open-Meteo estimate unavailable
               </h2>
               <p className="sp-muted-line">
-                Could not reach Open-Meteo sky irradiance for this window or site location yet.
+                {weatherSummary.error || 'Could not reach Open-Meteo sky irradiance for this window or site location yet.'}
               </p>
             </div>
             <div className="sp-flow-badges">

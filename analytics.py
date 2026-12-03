@@ -378,14 +378,8 @@ def summarize_single_plant_weather(
     """Summarize Open-Meteo sunlight, Expected AC vs Actual AC, PR, and hourly irradiance for Overview."""
     profile = resolve_site_profile(site_meta, array_spec)
     eff_cap = dc_capacity_kwp or profile.get("specCapacityKwp")
-    if not weather_data or not weather_data.get("hours"):
-        return {
-            "available": False,
-            "siteProfile": profile,
-            "dcCapacityKwp": eff_cap,
-        }
 
-    # Parse single-plant AC & PV series in window
+    # Parse single-plant AC & PV series in window first so client fallback still gets actual kWh & hourly kW
     ac_pts: list[tuple[int, float, str]] = []
     hourly_actual: dict[str, list[float]] = {}
     for var_obj in history_series or []:
@@ -428,6 +422,20 @@ def summarize_single_plant_weather(
         integrated_ac_kwh = round(tot, 2)
 
     actual_ac_kwh = integrated_ac_kwh if integrated_ac_kwh is not None else today_generation_kwh
+    hourly_actual_kw = {
+        hr: round(sum(vals) / len(vals), 3)
+        for hr, vals in sorted(hourly_actual.items())
+        if vals
+    }
+
+    if not weather_data or not weather_data.get("hours"):
+        return {
+            "available": False,
+            "siteProfile": profile,
+            "dcCapacityKwp": eff_cap,
+            "actualAcKwh": actual_ac_kwh,
+            "hourlyActualKw": hourly_actual_kw,
+        }
     wx_hours = [h for h in weather_data["hours"] if 6 <= h.get("hour", -1) <= 18]
     if not wx_hours:
         return None

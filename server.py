@@ -32,7 +32,7 @@ from analytics import (
     summarize_single_plant_weather,
 )
 from foxess_client import FoxESSClient, FoxESSError
-from weather_client import fetch_hourly_solar_weather, resolve_location_query
+from weather_client import fetch_hourly_solar_weather, get_last_weather_error, resolve_location_query
 from storage import (
     StoredAccount,
     create_stored_account,
@@ -1035,6 +1035,7 @@ def get_account_weather(
     plant_geo = acc_snap.get("plant") or fb_plant
 
     weather_data = None
+    wx_err = None
     try:
         weather_data = fetch_hourly_solar_weather(
             plant_geo,
@@ -1046,8 +1047,11 @@ def get_account_weather(
             tilt_deg=profile.get("tiltDeg"),
             compass_facing_deg=profile.get("facingDeg"),
         )
-    except Exception:
+        if not weather_data:
+            wx_err = get_last_weather_error() or "Location not pinned or Open-Meteo unreachable"
+    except Exception as exc:
         weather_data = None
+        wx_err = str(exc)
 
     # Fetch lightweight AC/PV series for Expected vs Actual & PR in Overview
     history_series: list[dict[str, Any]] = []
@@ -1080,7 +1084,16 @@ def get_account_weather(
     )
     if summary and summary.get("available"):
         return _set_cached(cache_key, summary)
-    return summary or {"available": False, "siteProfile": profile}
+    return {
+        **(summary or {"available": False, "siteProfile": profile, "dcCapacityKwp": dc_kwp}),
+        "error": wx_err,
+        "startDate": begin_dt.date().isoformat(),
+        "endDate": end_dt.date().isoformat(),
+        "endHourIso": f"{end_dt.strftime('%Y-%m-%d %H')}:00",
+        "fallbackLat": lat,
+        "fallbackLon": lon,
+        "fallbackLocationLabel": loc_label or (plant_geo.get("city") if isinstance(plant_geo, dict) else None),
+    }
 
 
 @app.get("/api/accounts/{account_id}/devices/{sn}/faults")

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'foxess-solar-v3';
+const CACHE_NAME = 'foxess-solar-v4';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

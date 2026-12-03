@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -20,14 +21,25 @@ _ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 _geo_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _wx_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _lock = Lock()
+_last_wx_error: str | None = None
 
 GEO_TTL_SECONDS = 30 * 24 * 3600
 WEATHER_TTL_SECONDS = 30 * 60
 
 
-def _http_get_json(base_url: str, params: dict[str, Any], timeout: float = 6.0) -> dict[str, Any]:
+def get_last_weather_error() -> str | None:
+    return _last_wx_error
+
+
+def _http_get_json(base_url: str, params: dict[str, Any], timeout: float = 9.0) -> dict[str, Any]:
     url = f"{base_url}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "FoxESS-Solar-Monitor/1.1"})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; FoxESS-Solar-Monitor/1.1)",
+            "Accept": "application/json",
+        },
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -239,6 +251,7 @@ def fetch_hourly_solar_weather(
     else:
         attempts.append((params, False))
 
+    global _last_wx_error
     for req_params, req_tilted in attempts:
         try:
             raw = _http_get_json(endpoint, req_params, timeout=9.0)
@@ -271,6 +284,7 @@ def fetch_hourly_solar_weather(
                 })
 
             if hours:
+                _last_wx_error = None
                 payload = {
                     "source": "Open-Meteo",
                     "location": geo,
@@ -285,7 +299,18 @@ def fetch_hourly_solar_weather(
                     "hours": hours,
                 }
                 break
-        except Exception:
+        except urllib.error.HTTPError as exc:
+            body_snip = ""
+            try:
+                body_snip = exc.read().decode("utf-8", "ignore")[:180]
+            except Exception:
+                pass
+            _last_wx_error = f"Open-Meteo HTTP {exc.code}: {body_snip or exc.reason}"
+            print(f"[weather] {_last_wx_error}", flush=True)
+            payload = None
+        except Exception as exc:
+            _last_wx_error = f"Open-Meteo {type(exc).__name__}: {exc}"
+            print(f"[weather] {_last_wx_error}", flush=True)
             payload = None
 
     if payload is not None:
