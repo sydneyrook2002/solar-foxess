@@ -12,6 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { getCompareMonthly } from '../api';
+import { buildPlantColorMap } from '../plantColors';
 import { useTheme } from '../theme';
 import { ChartCard } from './EChart';
 
@@ -55,12 +56,9 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
     };
   }, [accountIds, monthKey]);
 
-  const palette = useMemo(
-    () =>
-      isLight
-        ? ['#00728e', '#a55b08', '#6d40a8', '#15803d', '#be123c', '#0369a1']
-        : ['#55d4ef', '#ffc264', '#b79cff', '#34d399', '#fb7185', '#38bdf8'],
-    [isLight]
+  const colorMap = useMemo(
+    () => buildPlantColorMap(Object.keys(diag.plants || {}), isLight),
+    [diag.plants, isLight]
   );
 
   const rootCauses = diag.rootCauses || {};
@@ -80,13 +78,13 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
     const ch = HOUR_CHANNELS.find((c) => c.id === hourMetric) || HOUR_CHANNELS[0];
     const labels = profile.map((h) => h.label);
     return {
-      color: palette,
+      color: orderedNames.map((n) => colorMap[n] || '#55d4ef'),
       tooltip: {
         trigger: 'axis',
         valueFormatter: (v) => (v == null ? '—' : `${fmt(v, ch.id === 'pvVolt' ? 0 : 2)} ${ch.unit}`),
       },
-      legend: { top: 0, left: 36, type: 'scroll' },
-      grid: { left: 48, right: 16, top: 38, bottom: 26 },
+      legend: { top: 0, left: 16, right: 16, type: 'plain' },
+      grid: { left: 48, right: 16, top: 44, bottom: 26 },
       xAxis: { type: 'category', data: labels },
       yAxis: {
         type: 'value',
@@ -103,7 +101,7 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
         data: profile.map((h) => h.plants?.[name]?.[ch.id] ?? null),
       })),
     };
-  }, [diag.hourlyProfile, diag.referencePlant, orderedNames, hourMetric, palette]);
+  }, [diag.hourlyProfile, diag.referencePlant, orderedNames, hourMetric, colorMap]);
 
   // 2. Monthly Drift Bar Chart (Sep -> Dec etc.)
   const monthlyData = monthlyRes?.key === monthKey ? monthlyRes.data : null;
@@ -114,14 +112,14 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
     const orderedMonthly = orderedNames.map((n) => byName.get(n)).filter(Boolean);
     const list = orderedMonthly.length ? orderedMonthly : monthlyData.plants;
     return {
-      color: palette,
+      color: list.map((pl) => colorMap[pl.name] || '#55d4ef'),
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'shadow' },
         valueFormatter: (v) => (v == null ? '—' : `${fmt(v, 1)} kWh`),
       },
-      legend: { top: 0, left: 36, type: 'scroll' },
-      grid: { left: 50, right: 14, top: 38, bottom: 26 },
+      legend: { top: 0, left: 16, right: 16, type: 'plain' },
+      grid: { left: 50, right: 14, top: 44, bottom: 26 },
       xAxis: { type: 'category', data: monthlyData.months },
       yAxis: { type: 'value', axisLabel: { formatter: '{value} kWh' } },
       series: list.map((pl) => ({
@@ -132,7 +130,7 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
         data: indices.map((idx) => pl.monthlyKwh?.[idx] ?? 0),
       })),
     };
-  }, [monthlyData, orderedNames, palette]);
+  }, [monthlyData, orderedNames, colorMap]);
 
   if (!orderedNames.length) return null;
 
@@ -147,18 +145,18 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
             <SearchCheck size={18} aria-hidden="true" /> Root-cause forensics: inverter vs array &amp; shade
           </h2>
           <p className="sp-muted-line">
-            Isolates time-of-day shading/tilt, panel string configuration (Voc/Imp), conversion health, and monthly drift against {diag.referencePlant}
+            Separates observed telemetry, inferred pattern hypotheses, conversion efficiency, and monthly drift against {diag.referencePlant}
           </p>
         </div>
       </div>
 
       {/* Per-Plant Root-Cause Diagnostic Cards */}
       <div className="sp-forensic-grid">
-        {orderedNames.map((name, idx) => {
+        {orderedNames.map((name) => {
           const rc = rootCauses[name];
           if (!rc) return null;
           const badge = CATEGORY_BADGES[rc.category] || CATEGORY_BADGES.healthy;
-          const color = palette[idx % palette.length];
+          const color = colorMap[name] || '#55d4ef';
           const monthlyMeta = monthlyData?.plants?.find((p) => p.name === name);
           const installDate = monthlyMeta?.installDate;
           const devMeta = diag.devices?.[name] || diag.plants?.[name] || {};
@@ -192,8 +190,8 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
                   >
                     {rc.inverterStatus !== 'unknown' && rc.inverterHealthy ? <CheckCircle2 size={12} aria-hidden="true" /> : null}
                     {rc.inverterStatus === 'unknown' || rc.efficiencyPct == null
-                      ? 'Conv N/A (not verified)'
-                      : `${rc.inverterHealthy ? 'Inverter OK' : 'Conversion low'} · ${fmt(rc.efficiencyPct, 1)}%`}
+                      ? 'Conversion efficiency N/A (not verified)'
+                      : `Conversion efficiency · ${fmt(rc.efficiencyPct, 1)}%`}
                   </span>
                   <span className={`sp-pill ${badge.tone}`}>{badge.label}</span>
                 </div>
@@ -229,12 +227,17 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
                   <dd>{rc.vocMax != null ? `${fmt(rc.vocMax, 0)}V` : '—'} / {rc.vmpAtPeak != null ? `${fmt(rc.vmpAtPeak, 0)}V` : '—'}</dd>
                 </div>
                 <div>
-                  <dt>Current @ peak PV1</dt>
+                  <dt>Current at peak power</dt>
                   <dd>{rc.impAtPeak != null ? `${fmt(rc.impAtPeak, 1)}A` : '—'} {rc.peakTime ? <small>@ {rc.peakTime.slice(-5)}</small> : null}</dd>
                 </div>
                 <div>
-                  <dt>Telemetry disturbances</dt>
-                  <dd>{rc.highGridCount || 0} high-V · {rc.sunlitZeroCount || 0} sunlit 0W</dd>
+                  <dt>Interruptions (sunlit 0W)</dt>
+                  <dd>
+                    {(rc.interruptionCount ?? 0) > 0
+                      ? `${rc.interruptionCount} event${rc.interruptionCount === 1 ? '' : 's'} · ${rc.interruptionMinutes ?? 0} min`
+                      : '0 events'}
+                    {rc.highGridCount > 0 ? <small> · {rc.highGridCount} high-V</small> : null}
+                  </dd>
                 </div>
               </dl>
 
@@ -246,7 +249,7 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
 
               <div className="sp-forensic-action">
                 <Wrench size={13} aria-hidden="true" />
-                <span>{rc.actions?.[0]}</span>
+                <span><b>Next check:</b> {rc.actions?.[0]}</span>
               </div>
             </article>
           );

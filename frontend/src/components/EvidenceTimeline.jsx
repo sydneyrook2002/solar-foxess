@@ -73,15 +73,17 @@ function makeOption(lines, unit, begin, end, guide, color, faults = EMPTY, optio
   return {
     color,
     tooltip: { trigger: 'axis', valueFormatter: (value) => value == null ? 'No sample' : `${number(value)} ${unit}` },
-    legend: options.labelled ? undefined : { top: 0, left: 38 },
-    grid: { left: 47, right: 31, top: options.labelled ? 9 : 33, bottom: 26 },
+    legend: options.labelled ? undefined : { top: 0, left: 16, right: 16, type: 'plain' },
+    grid: { left: 47, right: 31, top: options.labelled ? 9 : 42, bottom: 26 },
     xAxis: { type: 'time', min: begin, max: end,
       axisLabel: { formatter: options.clock ? formatSolarClock : formatSolarTime, showMinLabel: true, showMaxLabel: true },
       splitLine: { show: false } },
     yAxis: { type: 'value', scale: unit !== 'kW', min: unit === 'kW' ? 0 : undefined, max: options.powerMax, axisLabel: { formatter: `{value} ${unit}` } },
-    series: lines.map(({ name, data, derived, dashed }, index) => ({
+    series: lines.map(({ name, data, derived, dashed, lineColor }, index) => ({
       name, data, type: 'line', showSymbol: data.filter(([timestamp, value]) => timestamp >= begin && timestamp <= end && value != null).length === 1,
-      connectNulls: false, lineStyle: { width: index ? 1.8 : 2.6, type: dashed ? 'dashed' : 'solid' },
+      connectNulls: false,
+      ...(lineColor ? { itemStyle: { color: lineColor } } : {}),
+      lineStyle: { width: index ? 1.8 : 2.6, type: dashed ? 'dashed' : 'solid', ...(lineColor ? { color: lineColor } : {}) },
       ...(index === 0 && unit === 'kW' ? { areaStyle: { opacity: .12 } } : {}),
       ...(index === 0 && (guide || faults.length) ? { markLine: {
         silent: true, symbol: 'none', lineStyle: { color: '#e78c83', type: 'dashed' },
@@ -102,7 +104,7 @@ function labelFor(field) {
   return { invTemperation: 'Inverter', boostTemperation: 'Boost', ambientTemperation: 'Ambient' }[field] || field;
 }
 
-function fieldLines(plants, expression) {
+function fieldLines(plants, expression, colorMap = null) {
   return plants.flatMap((plant) => {
     const fields = [...new Set(plant.rows.flatMap((row) => Object.keys(row).filter((field) =>
       expression.test(field) && readingNumber(row[field]) !== null)))].sort();
@@ -117,6 +119,7 @@ function fieldLines(plants, expression) {
       const byTime = new Map(plant.rows.map((row) => [row.timestamp, row]));
       return [{
         name: `${plants.length > 1 ? plant.name + ' · ' : ''}${labelFor(field)}`,
+        lineColor: colorMap?.[plant.name],
         data, derived: data.map(([time]) => byTime.get(time)?.[field + 'Derived']),
       }];
     });
@@ -158,13 +161,18 @@ function faultReadingContext(plants, event) {
   return `Inverter AC measured ${number(acPower(before))} kW at ${formatSolarClock(before.timestamp)} and ${number(acPower(after))} kW at ${formatSolarClock(after.timestamp)} IST.`;
 }
 
-export default function EvidenceTimeline({ plants, begin, end, selectedAt, onSelect, guide = 245, tools, comparison, periodLabel, emptyMessage, pairedEvidence, supporting, recentFaultNotice, onViewRecentFaults }) {
+export default function EvidenceTimeline({
+  plants, begin, end, selectedAt, onSelect, guide = 245, tools, comparison, periodLabel,
+  emptyMessage, pairedEvidence, supporting, recentFaultNotice, onViewRecentFaults,
+  colorMap, autoCheckFaults = false,
+}) {
   const [view, setView] = useState('pv');
   const [trace, setTrace] = useState('ac');
+  const [cmpPowerMode, setCmpPowerMode] = useState('dc');
   const [localSelection, setLocalSelection] = useState(null);
   const workspace = useRef(null);
   const { isLight } = useTheme();
-  const { events, replies, loading, load } = useFaults(plants, begin, end, !comparison);
+  const { events, replies, loading, load } = useFaults(plants, begin, end, !comparison || autoCheckFaults);
   const primary = plants[0];
   const timestamps = useMemo(() => [...new Set(plants.flatMap((p) => p.rows
     .filter((row) => row.timestamp >= begin && row.timestamp <= end &&
@@ -185,13 +193,28 @@ export default function EvidenceTimeline({ plants, begin, end, selectedAt, onSel
   };
   const previousTime = timestamps.findLast((timestamp) => timestamp < time);
   const nextTime = timestamps.find((timestamp) => timestamp > time);
-  const mainLines = useMemo(() => plants.flatMap((plant) => [
-    { name: plants.length > 1 ? `${plant.name} AC` : 'Inverter AC', data: historyLine(plant.rows, acPower) },
-    { name: plants.length > 1 ? `${plant.name} DC` : 'PV input', data: historyLine(plant.rows, dcPower), dashed: true },
-  ].filter(({ data }) => data.some(([timestamp, value]) => timestamp >= begin && timestamp <= end && value !== null))), [plants, begin, end]);
+  const mainLines = useMemo(() => {
+    if (comparison) {
+      const reader = cmpPowerMode === 'ac' ? acPower : dcPower;
+      return plants
+        .map((plant) => ({
+          name: plant.name,
+          lineColor: colorMap?.[plant.name],
+          data: historyLine(plant.rows, reader),
+        }))
+        .filter(({ data }) => data.some(([timestamp, value]) => timestamp >= begin && timestamp <= end && value !== null));
+    }
+    return plants.flatMap((plant) => [
+      { name: plants.length > 1 ? `${plant.name} AC` : 'Inverter AC', lineColor: colorMap?.[plant.name], data: historyLine(plant.rows, acPower) },
+      { name: plants.length > 1 ? `${plant.name} DC` : 'PV input', lineColor: colorMap?.[plant.name], data: historyLine(plant.rows, dcPower), dashed: true },
+    ].filter(({ data }) => data.some(([timestamp, value]) => timestamp >= begin && timestamp <= end && value !== null)));
+  }, [plants, begin, end, comparison, cmpPowerMode, colorMap]);
   const palette = useMemo(() => isLight ? ['#a55b08', '#7955a8', '#00728e', '#28765c'] : ['#ffc264', '#c8abff', '#55d4ef', '#72d7ab'], [isLight]);
   const [mainOption, dcOption] = useMemo(() => {
-    if (comparison) return [makeOption(mainLines, 'kW', begin, end, null, palette, events), null];
+    if (comparison) {
+      const cmpPalette = mainLines.map((l, idx) => l.lineColor || palette[idx % palette.length]);
+      return [makeOption(mainLines, 'kW', begin, end, null, cmpPalette, events, { clock: end - begin <= 24 * HOUR }), null];
+    }
     const max = mainLines.reduce((value, series) => series.data.reduce((peak, [, point]) => Math.max(peak, point ?? 0), value), 0);
     const options = { labelled: true, clock: end - begin <= 24 * HOUR, powerMax: Math.max(1, Math.ceil(max)) };
     const acLines = mainLines.filter((line) => !line.dashed);
@@ -204,22 +227,23 @@ export default function EvidenceTimeline({ plants, begin, end, selectedAt, onSel
   }, [mainLines, comparison, begin, end, palette, events]);
   const views = useMemo(() => Object.entries(CHANNELS).map(([id, [label, channels]]) => ({
     id, label, graphs: channels.map(([title, unit, expression]) => {
-      const lines = fieldLines(plants, expression);
+      const lines = fieldLines(plants, expression, colorMap);
+      const linePalette = lines.map((l, idx) => l.lineColor || (id === 'grid' ? [palette[2], palette[0], palette[1], palette[3]][idx % 4] : palette[idx % palette.length]));
       return {
         title,
         unit,
         lines,
-        option: makeOption(lines, unit, begin, end, unit === 'V' && id === 'grid' ? guide : null, id === 'grid' ? [palette[2], palette[0], palette[1], palette[3]] : palette),
+        option: makeOption(lines, unit, begin, end, unit === 'V' && id === 'grid' ? guide : null, linePalette),
       };
     }).filter((graph) => graph.option),
-  })), [plants, begin, end, guide, palette]);
+  })), [plants, begin, end, guide, palette, colorMap]);
   const active = views.find((item) => item.id === view && (item.graphs.length || view === 'inverter')) || views.find((item) => item.graphs.length) || views[2];
   const primaryIndex = primary.rows.findIndex((row) => row.timestamp === time);
   const primaryRow = primary.rows[primaryIndex];
   const ratio = primaryRow ? conversionRatio(primaryRow, primary.batteryFree) : null;
   const connection = replies && replies.some((record) => record.state === 'failed' || record.state === 'unavailable')
     ? 'Some fault records couldn’t be checked.'
-    : replies && !events.length ? 'No faults recorded in this window.' : null;
+    : replies && !events.length ? 'No confirmed FoxESS faults recorded in this window.' : null;
   const gridOption = views.find((item) => item.id === 'grid')?.graphs.find((graph) => graph.title === 'Phase voltage')?.option;
   const thermalOption = views.find((item) => item.id === 'inverter')?.graphs.find((graph) => graph.title === 'Temperatures')?.option;
   const traces = [
@@ -236,39 +260,92 @@ export default function EvidenceTimeline({ plants, begin, end, selectedAt, onSel
     if (card && card.getBoundingClientRect().top < 85) card.scrollIntoView({ block: 'start' });
   }
 
+  const pairedTimestampRows = useMemo(() => {
+    if (!comparison || !Number.isFinite(time)) return [];
+    return plants.map((plant, idx) => {
+      const row = plant.rows.find((r) => r.timestamp === time);
+      const nearFault = events.find((ev) => ev.name === plant.name && Math.abs(ev.timestamp - time) <= 600_000);
+      return {
+        name: plant.name,
+        color: colorMap?.[plant.name] || palette[idx % palette.length],
+        dcKw: row ? dcPower(row) : null,
+        pvAmps: row ? readingNumber(row.pv1Current) : null,
+        pvVolts: row ? readingNumber(row.pv1Volt) : null,
+        acKw: row ? acPower(row) : null,
+        gridVolts: row ? readingNumber(row.RVolt) : null,
+        fault: nearFault ? `${nearFault.message}${nearFault.code ? ` (${nearFault.code})` : ''}` : null,
+      };
+    });
+  }, [comparison, time, plants, events, colorMap, palette]);
+
   const reading = (
-      <aside className={comparison ? 'solar-panel diagnostic-explanation' : 'plant-reading'}>
+      <aside className={comparison ? 'solar-panel diagnostic-explanation sp-dip-inspector' : 'plant-reading'}>
         <div className="diagnostic-explanation-heading">
-          <h3>{Number.isFinite(time) ? formatSolarTime(time) + ' IST' : 'Recorded events'}</h3>
+          <h3>{Number.isFinite(time) ? `Shared snapshot · ${formatSolarTime(time)} IST` : 'Recorded events'}</h3>
           <div>
             <button className="solar-icon" aria-label="Previous reading" disabled={previousTime == null} onClick={() => select(previousTime)}><ChevronLeft size={17} /></button>
             <button className="solar-icon" aria-label="Next reading" disabled={nextTime == null} onClick={() => select(nextTime)}><ChevronRight size={17} /></button>
           </div>
         </div>
-        {currentEvents.map((event) => <p key={event.name + event.code} className="diagnostic-fault-selected"><b>Recorded fault</b> {event.name} · {event.message} {event.code && `(${event.code})`}</p>)}
+        {currentEvents.map((event) => <p key={event.name + event.code} className="diagnostic-fault-selected"><b>Confirmed fault</b> {event.name} · {event.message} {event.code && `(${event.code})`}</p>)}
         {(currentEvents.length > 0 || time != null) && <p className="diagnostic-finding" aria-live="polite">{currentEvents.length
           ? faultReadingContext(plants, currentEvents[0]) : powerFinding(primary.rows, primaryIndex)}</p>}
-        {plants.map((plant) => {
-          const reading = plant.rows.find((row) => row.timestamp === time);
-          if (!reading || (dcPower(reading) === null && acPower(reading) === null)) return null;
-          return <p className="diagnostic-snapshot" key={plant.name}>
-            {comparison && <span>{plant.name} · </span>}
-            {acPower(reading) !== null && <span className="reading-ac">{number(acPower(reading))} kW AC</span>}
-            {acPower(reading) !== null && dcPower(reading) !== null && ' · '}
-            {dcPower(reading) !== null && <span className="reading-dc">{number(dcPower(reading))} kW DC</span>}
-          </p>;
-        })}
-        {ratio !== null && <p className="diagnostic-snapshot">{number(ratio)}% apparent AC/DC ratio</p>}
+
+        {comparison && pairedTimestampRows.length > 0 ? (
+          <div className="sp-dip-table-wrap">
+            <table className="sp-dip-table">
+              <thead>
+                <tr>
+                  <th>Plant</th>
+                  <th>PV DC</th>
+                  <th>PV1 A</th>
+                  <th>PV1 V</th>
+                  <th>AC</th>
+                  <th>Grid V</th>
+                  <th>Recorded fault</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pairedTimestampRows.map((row) => (
+                  <tr key={row.name}>
+                    <td><span className="sp-rank-dot" style={{ background: row.color }} />{row.name}</td>
+                    <td>{row.dcKw != null ? `${number(row.dcKw)} kW` : '—'}</td>
+                    <td>{row.pvAmps != null ? `${number(row.pvAmps)} A` : '—'}</td>
+                    <td>{row.pvVolts != null ? `${Math.round(row.pvVolts)} V` : '—'}</td>
+                    <td>{row.acKw != null ? `${number(row.acKw)} kW` : '—'}</td>
+                    <td className={row.gridVolts >= guide ? 'sp-text-warn' : ''}>{row.gridVolts != null && row.gridVolts > 0 ? `${Math.round(row.gridVolts)} V` : '—'}</td>
+                    <td>{row.fault ? <span className="sp-text-warn">{row.fault}</span> : (replies ? 'None logged' : 'Unchecked')}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <>
+            {plants.map((plant) => {
+              const r = plant.rows.find((row) => row.timestamp === time);
+              if (!r || (dcPower(r) === null && acPower(r) === null)) return null;
+              return <p className="diagnostic-snapshot" key={plant.name}>
+                {comparison && <span>{plant.name} · </span>}
+                {acPower(r) !== null && <span className="reading-ac">{number(acPower(r))} kW AC</span>}
+                {acPower(r) !== null && dcPower(r) !== null && ' · '}
+                {dcPower(r) !== null && <span className="reading-dc">{number(dcPower(r))} kW DC</span>}
+              </p>;
+            })}
+            {ratio !== null && <p className="diagnostic-snapshot">{number(ratio)}% apparent AC/DC ratio</p>}
+          </>
+        )}
+
         {primaryRow?.runningState != null && runningState(primaryRow.runningState) !== 'Unrecognized state' && (
           <p className="diagnostic-snapshot">Inverter state · {runningState(primaryRow.runningState)}</p>
         )}
         {pairedEvidence}
         <div className="diagnostic-faults">
-          {(comparison || time != null) && <strong>Fault events</strong>}
+          {(comparison || time != null) && <strong>Confirmed FoxESS fault logs</strong>}
           {load && !replies && <button className="solar-button" onClick={load} disabled={loading}>{loading ? 'Checking faults…' : 'Check fault history'}</button>}
           {connection && <p>{connection}</p>}
           {!load && <p>No device fault feed for this window.</p>}
-          {events.length > 0 && <label className="solar-field" htmlFor="timeline-fault-select">Recorded event
+          {events.length > 0 && <label className="solar-field" htmlFor="timeline-fault-select">Jump to confirmed fault
             <select id="timeline-fault-select" name="faultEvent" value={currentEvents.length ? time : ''} onChange={(event) => select(Number(event.target.value), true)}>
               <option value="" disabled>Choose a fault</option>
               {events.filter((event, index) => !index || events[index - 1].timestamp !== event.timestamp).map((event) => <option key={event.timestamp} value={event.timestamp}>
@@ -298,17 +375,32 @@ export default function EvidenceTimeline({ plants, begin, end, selectedAt, onSel
           onViewRecentFaults={onViewRecentFaults}
         />
       )}
-      <section ref={workspace} className={comparison ? 'diagnostic-workspace' : 'diagnostic-workspace plant-investigation'} aria-label={comparison ? 'Matched plant traces' : 'Power and electrical history'}>
-        <ChartCard title={comparison ? 'Matched power traces' : currentTrace.title} icon={comparison ? Activity : currentTrace.icon}
-          subtitle={periodLabel || 'PV input and inverter output · IST'} heightClass={mainLines.length ? 'diagnostic-power-plot' : 'diagnostic-empty-plot'}
-          headerRight={tools} option={comparison ? mainOption : currentTrace.option} onTimeSelect={select} cursorTimestamp={time}
-          lead={!comparison && traces.length > 1 && <div className="plant-trace-tabs" aria-label="Chart measurement">
+      <section ref={workspace} className={comparison ? 'diagnostic-workspace comparison-dip-workspace' : 'diagnostic-workspace plant-investigation'} aria-label={comparison ? 'Shared power and dip inspector' : 'Power and electrical history'}>
+        <ChartCard
+          title={comparison ? `Synchronized ${cmpPowerMode === 'ac' ? 'AC output' : 'PV solar input'} across plants` : currentTrace.title}
+          icon={comparison ? (cmpPowerMode === 'ac' ? Activity : Sun) : currentTrace.icon}
+          subtitle={comparison ? 'Tap any dip or timestamp to compare all electrical readings & faults in one table' : (periodLabel || 'PV input and inverter output · IST')}
+          heightClass={mainLines.length ? 'diagnostic-power-plot' : 'diagnostic-empty-plot'}
+          headerRight={tools}
+          option={comparison ? mainOption : currentTrace.option}
+          onTimeSelect={select}
+          cursorTimestamp={time}
+          lead={comparison ? (
+            <div className="plant-trace-tabs" aria-label="Power trace measurement">
+              <button type="button" aria-pressed={cmpPowerMode === 'dc'} onClick={() => setCmpPowerMode('dc')}>
+                <Sun size={14} aria-hidden="true" /> PV DC input (kW)
+              </button>
+              <button type="button" aria-pressed={cmpPowerMode === 'ac'} onClick={() => setCmpPowerMode('ac')}>
+                <Activity size={14} aria-hidden="true" /> Inverter AC output (kW)
+              </button>
+            </div>
+          ) : (traces.length > 1 && <div className="plant-trace-tabs" aria-label="Chart measurement">
             {traces.map(({ id, label, icon: Icon }) => (
               <button type="button" key={id} aria-pressed={currentTrace.id === id} onClick={() => setTrace(id)}>
                 <Icon size={15} aria-hidden="true" /> {label}
               </button>
             ))}
-          </div>}>
+          </div>)}>
           {emptyMessage || (!mainOption && <p className="solar-message diagnostic-empty">No power samples in this window.</p>)}
           {!comparison && mainLines.length > 0 && !mainLines.some((line) => !line.dashed) && <p className="solar-message">FoxESS returned PV input without AC samples in this period.</p>}
           <TimelineEvents plants={plants} events={events} begin={begin} end={end} time={time} onSelect={select} />
@@ -322,19 +414,22 @@ export default function EvidenceTimeline({ plants, begin, end, selectedAt, onSel
         {supporting}
         {views.some((item) => item.graphs.length) && (
           comparison ? (
-            <section className="diagnostic-evidence" aria-label="Linked evidence">
-              <div className="diagnostic-evidence-tabs" aria-label="Evidence view">
-                {views.filter((item) => item.graphs.length || item.id === 'inverter').map(({ id, label }) => {
-                  const Icon = viewIcons[id];
-                  return <button key={id} aria-pressed={active.id === id} onClick={() => setView(id)}><Icon size={16} aria-hidden="true" /> {label}</button>;
-                })}
-              </div>
-              <div className="diagnostic-evidence-plots">
-                {active.graphs.map(({ title, option }) => <ChartCard key={title} title={title}
-                  option={option} onTimeSelect={select} cursorTimestamp={time} heightClass="diagnostic-detail-plot" />)}
-                {!active.graphs.length && <p className="solar-message">No inverter sensor history in this window.</p>}
-              </div>
-            </section>
+            <details className="solar-disclosure comparison-deeper comparison-raw-traces">
+              <summary>Advanced: Individual PV1 current, PV1 voltage, grid phase &amp; temperature traces</summary>
+              <section className="diagnostic-evidence" aria-label="Linked electrical traces">
+                <div className="diagnostic-evidence-tabs" aria-label="Evidence view">
+                  {views.filter((item) => item.graphs.length || item.id === 'inverter').map(({ id, label }) => {
+                    const Icon = viewIcons[id];
+                    return <button key={id} aria-pressed={active.id === id} onClick={() => setView(id)}><Icon size={16} aria-hidden="true" /> {label}</button>;
+                  })}
+                </div>
+                <div className="diagnostic-evidence-plots">
+                  {active.graphs.map(({ title, option }) => <ChartCard key={title} title={title}
+                    option={option} onTimeSelect={select} cursorTimestamp={time} heightClass="diagnostic-detail-plot" />)}
+                  {!active.graphs.length && <p className="solar-message">No inverter sensor history in this window.</p>}
+                </div>
+              </section>
+            </details>
           ) : (
             <ElectricalHistoryPanel
               activeViewId={active.id}

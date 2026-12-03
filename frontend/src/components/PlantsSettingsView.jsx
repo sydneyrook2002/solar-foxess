@@ -41,6 +41,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
   const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('https://www.foxesscloud.com');
   const [dcCapacityKwp, setDcCapacityKwp] = useState('');
+  const [arraySpec, setArraySpec] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [savingPlant, setSavingPlant] = useState(false);
@@ -119,10 +120,12 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
         apiKey: apiKey.trim(),
         baseUrl: baseUrl.trim() || 'https://www.foxesscloud.com',
         dcCapacityKwp: dcVal && dcVal > 0 ? dcVal : null,
+        arraySpec: arraySpec.trim() || null,
       });
       setName('');
       setApiKey('');
       setDcCapacityKwp('');
+      setArraySpec('');
       setTestResult(null);
       setPlantSuccess('Plant added and telemetry refreshed.');
       await onDataChanged(true);
@@ -311,6 +314,21 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
                 />
               </div>
+            </div>
+
+            <div>
+              <label htmlFor="add-plant-spec" className="mb-1 block text-xs font-medium text-slate-300">
+                Panel setup &amp; string mapping (count, model, direction/tilt, input)
+              </label>
+              <input
+                id="add-plant-spec"
+                name="arraySpec"
+                type="text"
+                value={arraySpec}
+                onChange={(e) => setArraySpec(e.target.value)}
+                placeholder="e.g. 6×550W Mono · South 15° · String 1 → PV1"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+              />
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

@@ -14,6 +14,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { readingNumber } from '../insights';
+import { buildPlantColorMap } from '../plantColors';
 import { formatSolarClock, formatSolarTime } from '../solarTime';
 import { useTheme } from '../theme';
 import { ChartCard } from './EChart';
@@ -39,17 +40,16 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
   const reference = diag.referencePlant;
   const voltThreshold = diag.voltThreshold || 245;
 
-  const palette = useMemo(
-    () =>
-      isLight
-        ? ['#00728e', '#a55b08', '#6d40a8', '#15803d', '#be123c', '#0369a1']
-        : ['#55d4ef', '#ffc264', '#b79cff', '#34d399', '#fb7185', '#38bdf8'],
-    [isLight]
+  const colorMap = useMemo(
+    () => buildPlantColorMap(Object.keys(diag.plants || {}), isLight),
+    [diag.plants, isLight]
   );
 
   // Build unified ranked rows across ALL N selected plants using strict matched AC energy
   const matchedIntervals = diag.comparison?.matchedIntervals ?? 0;
   const possibleIntervals = diag.comparison?.possibleIntervals ?? 0;
+  const usableDays = diag.comparison?.usableDays ?? Object.values(diag.comparison?.byDate || {}).filter((d) => d.matchedIntervals > 0).length;
+  const totalDays = diag.comparison?.totalDays ?? Object.keys(diag.comparison?.byDate || {}).length;
   const matchedCoveragePct =
     possibleIntervals > 0 ? Math.round((matchedIntervals / possibleIntervals) * 100) : 0;
 
@@ -114,11 +114,11 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
       return {
         ...row,
         rank: index + 1,
-        color: palette[index % palette.length],
+        color: colorMap[row.name] || '#55d4ef',
         gapVsLeaderPct,
       };
     });
-  }, [diag, matchedIntervals, reference, accounts, tariff, palette]);
+  }, [diag, matchedIntervals, reference, accounts, tariff, colorMap]);
 
   const leader = ranked[0] || null;
   const trailer = ranked.length > 1 ? ranked[ranked.length - 1] : null;
@@ -204,8 +204,8 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
         trigger: 'axis',
         valueFormatter: (v) => (v == null ? 'No reading' : `${fmt(v, 2)} ${activeTab.unit}`),
       },
-      legend: { top: 0, left: 36, type: 'scroll' },
-      grid: { left: 48, right: 18, top: 38, bottom: 26 },
+      legend: { top: 0, left: 16, right: 16, type: 'plain' },
+      grid: { left: 48, right: 18, top: 44, bottom: 26 },
       xAxis: {
         type: 'time',
         axisLabel: {
@@ -380,7 +380,7 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
           title="Matched AC energy leaderboard"
           subtitle={
             matchedIntervals > 0
-              ? `${matchedIntervals}/${possibleIntervals} shared daytime intervals (${matchedCoveragePct}% coverage)`
+              ? `${usableDays}/${totalDays} usable days · ${matchedIntervals}/${possibleIntervals} shared intervals (${matchedCoveragePct}% coverage)`
               : 'Insufficient matched AC data across selected plants'
           }
           icon={BarChart3}
@@ -403,7 +403,7 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
               <Scale size={17} aria-hidden="true" /> Plant-by-plant AC benchmark ({ranked.length} selected)
             </h2>
             <p className="sp-muted-line">
-              Ranked strictly by matched AC specific yield (kWh/kWp) · {matchedIntervals}/{possibleIntervals} shared daytime intervals ({matchedCoveragePct}%) · click a plant name to inspect
+              Ranked strictly by matched AC specific yield (kWh/kWp) · {usableDays}/{totalDays} usable days · {matchedIntervals}/{possibleIntervals} shared intervals ({matchedCoveragePct}%) · click a plant name to inspect
             </p>
           </div>
         </div>

@@ -36,7 +36,7 @@ function tuneChart(option, isLight, description) {
     splitLine: { ...axis.splitLine, lineStyle: { ...axis.splitLine?.lineStyle, color: line } },
   });
   const legend = option.legend && {
-    ...option.legend, type: 'scroll', itemWidth: 17, itemHeight: 9,
+    type: 'plain', itemWidth: 17, itemHeight: 9, ...option.legend,
     textStyle: { ...option.legend.textStyle, color: ink, fontSize: 12 },
     pageTextStyle: { color: muted }, pageIconColor: ink, pageIconInactiveColor: line,
   };

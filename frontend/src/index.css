@@ -2436,3 +2436,134 @@ button:disabled { cursor: default; opacity: .55; }
     gap: 16px;
   }
 }
+
+/* =====================================================================
+   Compare Landing Summary, Unified Dip Table & Power Band Finding
+   ===================================================================== */
+.sp-landing-summary,
+.sp-dip-section,
+.sp-band-card {
+  display: grid;
+  gap: 12px;
+}
+
+.sp-summary-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.sp-summary-row {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--solar-line);
+  background: color-mix(in srgb, var(--solar-bg) 52%, var(--solar-paper));
+}
+.sp-summary-row.is-warn {
+  border-color: color-mix(in srgb, var(--solar-amber) 36%, var(--solar-line));
+}
+.sp-summary-row.is-focused {
+  border-color: color-mix(in srgb, var(--solar-cyan) 48%, var(--solar-line));
+  background: color-mix(in srgb, var(--solar-cyan) 5%, var(--solar-paper));
+}
+
+.sp-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.sp-summary-sentence {
+  font-size: .87rem;
+  font-weight: 600;
+  color: var(--solar-ink);
+  line-height: 1.45;
+}
+
+.sp-confidence-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: .74rem;
+  color: var(--solar-muted);
+}
+.sp-confidence-strip b {
+  color: var(--solar-ink);
+  font-weight: 680;
+}
+
+.sp-dip-controls {
+  display: grid;
+  gap: 10px;
+}
+
+.sp-dip-lead {
+  display: grid;
+  gap: 2px;
+}
+.sp-dip-lead strong {
+  font-size: .92rem;
+  color: var(--solar-ink);
+}
+.sp-dip-lead span {
+  font-size: .75rem;
+  color: var(--solar-muted);
+}
+
+.sp-dip-table-wrap {
+  overflow-x: auto;
+  margin-top: 8px;
+}
+.sp-dip-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .74rem;
+  font-variant-numeric: tabular-nums;
+}
+.sp-dip-table th,
+.sp-dip-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--solar-line);
+  text-align: left;
+  white-space: nowrap;
+}
+.sp-dip-table th {
+  font-size: .68rem;
+  font-weight: 680;
+  color: var(--solar-muted);
+  text-transform: uppercase;
+  letter-spacing: .03em;
+}
+.sp-dip-table td:first-child {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 650;
+  color: var(--solar-ink);
+}
+
+.sp-band-lead {
+  padding: 9px 12px;
+  border-radius: 10px;
+  border-left: 3px solid var(--solar-cyan);
+  background: color-mix(in srgb, var(--solar-cyan) 7%, var(--solar-paper));
+  font-size: .84rem;
+  color: var(--solar-ink);
+  line-height: 1.45;
+}
+.sp-band-lead strong {
+  color: var(--solar-cyan);
+}
+
+@media (min-width: 1020px) {
+  .comparison-dip-workspace {
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 1.15fr);
+  }
+  .comparison-raw-traces {
+    grid-column: 1 / -1;
+  }
+}
