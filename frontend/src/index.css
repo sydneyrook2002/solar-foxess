@@ -2705,6 +2705,36 @@ button:disabled { cursor: default; opacity: .55; }
 .sp-dip-more-vals b {
   color: var(--solar-ink);
 }
+
+.sp-weather-card {
+  display: grid;
+  gap: 10px;
+}
+.sp-weather-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+}
+.sp-weather-item {
+  display: grid;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--solar-line);
+  background: color-mix(in srgb, var(--solar-bg) 52%, var(--solar-paper));
+}
+.sp-weather-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: .74rem;
+  color: var(--solar-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sp-weather-metrics b {
+  color: var(--solar-ink);
+  font-weight: 700;
+}
 .sp-dip-table {
   width: 100%;
   border-collapse: collapse;

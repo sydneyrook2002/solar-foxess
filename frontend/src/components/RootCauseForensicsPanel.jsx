@@ -71,35 +71,61 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
     });
   }, [diag.plants, rootCauses]);
 
-  // 1. Hourly Solar Day Shape chart (06:00 .. 18:00)
+  // 1. Hourly Solar Day Shape chart (06:00 .. 18:00) + Outdoor GHI Sunlight Overlay
   const hourlyOption = useMemo(() => {
     const profile = diag.hourlyProfile || [];
     if (!profile.length || !orderedNames.length) return null;
     const ch = HOUR_CHANNELS.find((c) => c.id === hourMetric) || HOUR_CHANNELS[0];
     const labels = profile.map((h) => h.label);
+    const hasGhi = hourMetric === 'dcKw' && profile.some((h) => h.ghiWm2 != null);
+    const legendNames = [...orderedNames, ...(hasGhi ? ['Outdoor sun (W/m²)'] : [])];
     return {
-      color: orderedNames.map((n) => colorMap[n] || '#55d4ef'),
+      color: [...orderedNames.map((n) => colorMap[n] || '#55d4ef'), ...(hasGhi ? ['#94a3b8'] : [])],
       tooltip: {
         trigger: 'axis',
-        valueFormatter: (v) => (v == null ? '—' : `${fmt(v, ch.id === 'pvVolt' ? 0 : 2)} ${ch.unit}`),
+        valueFormatter: (v, idx) => {
+          if (v == null) return '—';
+          if (hasGhi && idx === orderedNames.length) return `${fmt(v, 0)} W/m²`;
+          return `${fmt(v, ch.id === 'pvVolt' ? 0 : 2)} ${ch.unit}`;
+        },
       },
-      legend: { top: 0, left: 16, right: 16, type: 'plain' },
-      grid: { left: 48, right: 16, top: orderedNames.length > 2 ? 64 : 44, bottom: 26 },
+      legend: { top: 0, left: 16, right: 16, type: 'plain', data: legendNames },
+      grid: { left: 48, right: hasGhi ? 52 : 16, top: legendNames.length > 2 ? 64 : 44, bottom: 26 },
       xAxis: { type: 'category', data: labels },
-      yAxis: {
-        type: 'value',
-        scale: ch.id === 'pvVolt',
-        min: ch.id === 'pvVolt' ? undefined : 0,
-        axisLabel: { formatter: `{value} ${ch.unit}` },
-      },
-      series: orderedNames.map((name) => ({
-        name,
-        type: 'line',
-        smooth: 0.25,
-        symbolSize: 5,
-        lineStyle: { width: name === diag.referencePlant ? 2.8 : 2.1 },
-        data: profile.map((h) => h.plants?.[name]?.[ch.id] ?? null),
-      })),
+      yAxis: hasGhi
+        ? [
+            { type: 'value', min: 0, axisLabel: { formatter: `{value} ${ch.unit}` } },
+            { type: 'value', min: 0, splitLine: { show: false }, axisLabel: { formatter: '{value} W/m²' } },
+          ]
+        : {
+            type: 'value',
+            scale: ch.id === 'pvVolt',
+            min: ch.id === 'pvVolt' ? undefined : 0,
+            axisLabel: { formatter: `{value} ${ch.unit}` },
+          },
+      series: [
+        ...orderedNames.map((name) => ({
+          name,
+          type: 'line',
+          smooth: 0.25,
+          symbolSize: 5,
+          lineStyle: { width: name === diag.referencePlant ? 2.8 : 2.1 },
+          data: profile.map((h) => h.plants?.[name]?.[ch.id] ?? null),
+        })),
+        ...(hasGhi
+          ? [
+              {
+                name: 'Outdoor sun (W/m²)',
+                type: 'line',
+                yAxisIndex: 1,
+                smooth: 0.25,
+                showSymbol: false,
+                lineStyle: { width: 1.8, type: 'dashed' },
+                data: profile.map((h) => h.ghiWm2 ?? null),
+              },
+            ]
+          : []),
+      ],
     };
   }, [diag.hourlyProfile, diag.referencePlant, orderedNames, hourMetric, colorMap]);
 
@@ -259,7 +285,7 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
       {/* Interactive Forensic Chart synced to Global Compare Range */}
       <ChartCard
         title={`Solar day shape (06:00–18:00) · ${activeHourChannel.label}`}
-        subtitle="Hourly average across global window — spots morning shade vs afternoon drop vs tilt"
+        subtitle="Hourly average across global window (dashed gray = Open-Meteo outdoor sunlight W/m²)"
         icon={Clock}
         option={hourlyOption}
         heightClass="sp-forensic-plot"
@@ -278,6 +304,44 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
           </div>
         }
       />
+
+      {diag.weather && (
+        <section className="sp-card sp-weather-card" aria-label="Local sunlight and weather correlation">
+          <div className="sp-flow-head">
+            <div>
+              <h3 className="sp-card-title">
+                <Sun size={16} aria-hidden="true" /> Outdoor sunlight &amp; weather correlation ({diag.weather.locationLabel})
+              </h3>
+              <p className="sp-muted-line">{diag.weather.note}</p>
+            </div>
+            <div className="sp-flow-badges">
+              <span className="sp-pill sp-pill-cyan">{diag.weather.daytimeIrradiationKwhM2} kWh/m² sun</span>
+              {diag.weather.meanCloudPct != null && (
+                <span className="sp-pill">{diag.weather.meanCloudPct}% avg cloud · {diag.weather.meanTempC}°C</span>
+              )}
+            </div>
+          </div>
+          <div className="sp-weather-grid">
+            {orderedNames.map((name) => {
+              const pw = diag.weather.plants?.[name];
+              if (!pw) return null;
+              return (
+                <div className="sp-weather-item" key={`wx-${name}`}>
+                  <div className="sp-forensic-name">
+                    <span className="sp-rank-dot" style={{ background: colorMap[name] || '#55d4ef' }} />
+                    <strong>{name}</strong>
+                  </div>
+                  <div className="sp-weather-metrics">
+                    <span>GHI corr r: <b>{pw.ghiPearsonR != null ? pw.ghiPearsonR.toFixed(2) : '—'}</b></span>
+                    <span>Weather PR: <b>{pw.performanceRatioPct != null ? `${pw.performanceRatioPct}%` : '—'}</b></span>
+                    {pw.clearMeanKw != null && <span>Clear: <b>{fmt(pw.clearMeanKw, 2)} kW</b></span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Long-Term Archive (not scoped to short Compare window) */}
       <details className="solar-disclosure sp-hypotheses-box">

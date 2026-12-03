@@ -326,9 +326,12 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
                 type="text"
                 value={arraySpec}
                 onChange={(e) => setArraySpec(e.target.value)}
-                placeholder="e.g. 6×550W Mono · South 15° · String 1 → PV1"
+                placeholder="e.g. 6×610W South 15° · PV1"
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
               />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Optional — automatically parsed to cross-check East/West vs physical shade, rated kWp, and PV1/PV2 channel mapping.
+              </p>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

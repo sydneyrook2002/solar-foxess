@@ -22,8 +22,9 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from analytics import SOLAR_TIMEZONE, compute_diagnostics, diagnostic_variables, export_timeline_csv
+from analytics import SOLAR_TIMEZONE, compute_diagnostics, diagnostic_variables, export_timeline_csv, parse_array_spec
 from foxess_client import FoxESSClient, FoxESSError
+from weather_client import fetch_hourly_solar_weather
 from storage import (
     StoredAccount,
     create_stored_account,
@@ -289,6 +290,8 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
                         "capacityKwp": p_det.get("capacity"),
                         "city": p_det.get("city"),
                         "country": p_det.get("country"),
+                        "address": p_det.get("address"),
+                        "postcode": p_det.get("postcode"),
                         "timezone": p_det.get("timezone") or p_item.get("ianaTimezone"),
                         "createDate": p_det.get("createDate"),
                         "vppControl": p_item.get("vppControl"),
@@ -452,7 +455,8 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         if isinstance(cap_val, (int, float)) and cap_val > 0:
             plant_dc_kwp = float(cap_val)
 
-    effective_dc_kwp = acc.dc_capacity_kwp or plant_dc_kwp
+    parsed_spec = parse_array_spec(acc.array_spec)
+    effective_dc_kwp = acc.dc_capacity_kwp or plant_dc_kwp or parsed_spec.get("specCapacityKwp")
     if effective_dc_kwp:
         account_data["dcCapacityKwp"] = effective_dc_kwp
         account_data["totals"]["dcCapacityKwp"] = effective_dc_kwp
@@ -1335,6 +1339,14 @@ def _build_diagnostics_payload(
             plant_histories[acc_name] = []
             plant_meta[acc_name]["historyUnavailable"] = True
 
+    weather_plant = next((a.get("plant") for a in acc_list if isinstance(a.get("plant"), dict) and (a["plant"].get("city") or a["plant"].get("address"))), None)
+    weather_data = None
+    if weather_plant:
+        try:
+            weather_data = fetch_hourly_solar_weather(weather_plant, begin_dt.date(), end_dt.date())
+        except Exception:
+            weather_data = None
+
     result = compute_diagnostics(
         plant_histories=plant_histories,
         plant_meta=plant_meta,
@@ -1343,6 +1355,7 @@ def _build_diagnostics_payload(
         end_dt=end_dt,
         volt_threshold=volt_threshold,
         bin_width=bin_width,
+        weather_data=weather_data,
     )
     return _set_cached(cache_key, result)
 

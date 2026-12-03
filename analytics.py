@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -49,6 +50,183 @@ def diagnostic_variables(metrics: dict[str, Any]) -> list[str]:
     channels = [key for key in EVIDENCE_VARIABLES
                 if key[0] in phases or any(key == string + suffix for string in strings for suffix in ("Volt", "Current", "Power"))]
     return list(dict.fromkeys([*DIAGNOSTIC_VARIABLES, *optional, *channels]))
+
+
+_ORIENTATION_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\b(?:south[-\s]?east|se)\b", "South-East"),
+    (r"\b(?:south[-\s]?west|sw)\b", "South-West"),
+    (r"\b(?:north[-\s]?east|ne)\b", "North-East"),
+    (r"\b(?:north[-\s]?west|nw)\b", "North-West"),
+    (r"\beast(?:[-\s]?facing)?\b", "East"),
+    (r"\bwest(?:[-\s]?facing)?\b", "West"),
+    (r"\bsouth(?:[-\s]?facing)?\b", "South"),
+    (r"\bnorth(?:[-\s]?facing)?\b", "North"),
+    (r"\bflat\b", "Flat"),
+)
+
+
+def parse_array_spec(raw: str | None) -> dict[str, Any]:
+    """Extract structured panel count/wattage, orientation, tilt, and PV inputs from freeform arraySpec."""
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    parsed: dict[str, Any] = {"raw": text}
+
+    panel_m = re.search(r"(\d+)\s*[x×*]\s*(\d+(?:\.\d+)?)\s*w?\b", text, re.I)
+    if panel_m:
+        cnt = int(panel_m.group(1))
+        watts = float(panel_m.group(2))
+        if 1 <= cnt <= 200 and 50 <= watts <= 1500:
+            parsed["panelCount"] = cnt
+            parsed["panelWatts"] = watts
+            parsed["specCapacityKwp"] = round((cnt * watts) / 1000.0, 2)
+
+    for pat, label in _ORIENTATION_PATTERNS:
+        if re.search(pat, text, re.I):
+            parsed["orientation"] = label
+            break
+
+    tilt_m = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|deg\b)", text, re.I)
+    if tilt_m:
+        deg = float(tilt_m.group(1))
+        if 0 <= deg <= 90:
+            parsed["tiltDeg"] = deg
+
+    inputs = sorted({f"PV{m}" for m in re.findall(r"\bpv\s*(\d+)\b", text, re.I)}, key=lambda s: int(s[2:]))
+    if inputs:
+        parsed["mappedInputs"] = inputs
+
+    return parsed
+
+
+def _correlate_weather(
+    daytime_rows: list[dict[str, Any]],
+    hourly_profile: list[dict[str, Any]],
+    plant_names: list[str],
+    plant_stats: dict[str, dict[str, Any]],
+    reference_plant: str,
+    weather_data: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Correlate plant hourly output against local outdoor GHI & cloud cover."""
+    if not weather_data or not weather_data.get("hours"):
+        return None
+
+    wx_hours = [h for h in weather_data["hours"] if 6 <= h.get("hour", -1) <= 18]
+    if not wx_hours:
+        return None
+
+    wx_by_iso_hr = {h["isoHour"]: h for h in wx_hours}
+
+    # Enrich hourly_profile (06..18 avg across window) with mean GHI & cloud %
+    profile_ghi: dict[int, list[float]] = {}
+    profile_cloud: dict[int, list[float]] = {}
+    for h in wx_hours:
+        hr = h["hour"]
+        if h.get("ghiWm2") is not None:
+            profile_ghi.setdefault(hr, []).append(h["ghiWm2"])
+        if h.get("cloudPct") is not None:
+            profile_cloud.setdefault(hr, []).append(h["cloudPct"])
+
+    for entry in hourly_profile:
+        hr = entry["hour"]
+        if profile_ghi.get(hr):
+            entry["ghiWm2"] = round(sum(profile_ghi[hr]) / len(profile_ghi[hr]), 1)
+        if profile_cloud.get(hr):
+            entry["cloudPct"] = round(sum(profile_cloud[hr]) / len(profile_cloud[hr]), 0)
+
+    # Aggregate actual per-(date, hour) PV/AC mean kW per plant for exact outdoor pairing
+    hourly_actual: dict[str, dict[str, list[float]]] = {}
+    for row in daytime_rows:
+        iso_hr = f"{row['isoTime'][:13]}:00"
+        if iso_hr not in wx_by_iso_hr:
+            continue
+        p_map = hourly_actual.setdefault(iso_hr, {})
+        for p in plant_names:
+            pd = row["plants"].get(p, {})
+            pwr = pd.get("totalPvPower")
+            if pwr is None:
+                pwr = pd.get("generationPower")
+            if pwr is not None:
+                p_map.setdefault(p, []).append(pwr)
+
+    daytime_irrad_kwh_m2 = round(sum(max(0.0, h["ghiWm2"]) / 1000.0 for h in wx_hours if h.get("ghiWm2") is not None), 2)
+    ghi_vals = [h["ghiWm2"] for h in wx_hours if h.get("ghiWm2") is not None]
+    cloud_vals = [h["cloudPct"] for h in wx_hours if h.get("cloudPct") is not None]
+    temp_vals = [h["tempC"] for h in wx_hours if h.get("tempC") is not None]
+    am_ghi = [h["ghiWm2"] for h in wx_hours if 6 <= h["hour"] < 10 and h.get("ghiWm2") is not None]
+    mid_ghi = [h["ghiWm2"] for h in wx_hours if 10 <= h["hour"] < 14 and h.get("ghiWm2") is not None]
+    pm_ghi = [h["ghiWm2"] for h in wx_hours if 14 <= h["hour"] <= 18 and h.get("ghiWm2") is not None]
+    am_cloud = [h["cloudPct"] for h in wx_hours if 6 <= h["hour"] < 10 and h.get("cloudPct") is not None]
+    pm_cloud = [h["cloudPct"] for h in wx_hours if 14 <= h["hour"] <= 18 and h.get("cloudPct") is not None]
+
+    plant_wx: dict[str, dict[str, Any]] = {}
+    for p in plant_names:
+        xs_ghi: list[float] = []
+        ys_kw: list[float] = []
+        clear_kws: list[float] = []
+        cloudy_kws: list[float] = []
+        for iso_hr, wx_h in wx_by_iso_hr.items():
+            g = wx_h.get("ghiWm2")
+            c = wx_h.get("cloudPct")
+            vals = hourly_actual.get(iso_hr, {}).get(p)
+            if not vals or g is None or g < 20:
+                continue
+            mean_kw = sum(vals) / len(vals)
+            xs_ghi.append(g)
+            ys_kw.append(mean_kw)
+            if c is not None:
+                if c < 45:
+                    clear_kws.append(mean_kw)
+                elif c >= 65:
+                    cloudy_kws.append(mean_kw)
+
+        ps = plant_stats.get(p, {})
+        ac_kwh = ps.get("matchedAcKwh")
+        cap = ps.get("dcCapacityKwp")
+        pr_pct = (
+            round((ac_kwh / (cap * daytime_irrad_kwh_m2)) * 100.0, 1)
+            if ac_kwh is not None and cap and cap > 0 and daytime_irrad_kwh_m2 > 0
+            else None
+        )
+        plant_wx[p] = {
+            "ghiPearsonR": pearson_corr(xs_ghi, ys_kw),
+            "solarSamples": len(xs_ghi),
+            "performanceRatioPct": pr_pct,
+            "clearMeanKw": round(sum(clear_kws) / len(clear_kws), 2) if clear_kws else None,
+            "cloudyMeanKw": round(sum(cloudy_kws) / len(cloudy_kws), 2) if cloudy_kws else None,
+        }
+
+    ref_r = plant_wx.get(reference_plant, {}).get("ghiPearsonR")
+    mean_am_g = round(sum(am_ghi) / len(am_ghi)) if am_ghi else None
+    mean_pm_g = round(sum(pm_ghi) / len(pm_ghi)) if pm_ghi else None
+    mean_am_c = round(sum(am_cloud) / len(am_cloud)) if am_cloud else None
+    mean_pm_c = round(sum(pm_cloud) / len(pm_cloud)) if pm_cloud else None
+
+    loc = weather_data["location"]
+    loc_label = ", ".join(part for part in (loc.get("name"), loc.get("admin1")) if part)
+    note_parts = [
+        f"Local Open-Meteo sunlight in {loc_label} totaled {daytime_irrad_kwh_m2} kWh/m²"
+        + (f" (AM avg {mean_am_g} W/m² / {mean_am_c}% cloud vs PM avg {mean_pm_g} W/m² / {mean_pm_c}% cloud)." if mean_am_g is not None and mean_pm_g is not None else ".")
+    ]
+    if ref_r is not None:
+        note_parts.append(f"{reference_plant} tracked outdoor GHI with r = {ref_r}; local roof/array differences explain gaps below the reference curve under identical sky irradiance.")
+
+    return {
+        "source": weather_data.get("source", "Open-Meteo"),
+        "location": loc,
+        "locationLabel": loc_label,
+        "daytimeIrradiationKwhM2": daytime_irrad_kwh_m2,
+        "peakGhiWm2": round(max(ghi_vals)) if ghi_vals else None,
+        "meanCloudPct": round(sum(cloud_vals) / len(cloud_vals)) if cloud_vals else None,
+        "meanTempC": round(sum(temp_vals) / len(temp_vals), 1) if temp_vals else None,
+        "morningGhiWm2": mean_am_g,
+        "middayGhiWm2": round(sum(mid_ghi) / len(mid_ghi)) if mid_ghi else None,
+        "afternoonGhiWm2": mean_pm_g,
+        "morningCloudPct": mean_am_c,
+        "afternoonCloudPct": mean_pm_c,
+        "note": " ".join(note_parts),
+        "plants": plant_wx,
+    }
 
 
 def parse_foxess_time(time_str: str) -> datetime | None:
@@ -863,30 +1041,46 @@ def _diagnose_root_causes(
             reasons.append(f"Qualifying DC→AC conversion averaged {eff}% (vs {ref_eff}% on {reference_plant}).")
             actions.append("Check inverter cooling/airflow, AC breaker termination resistance, and FoxESS fault logs.")
         else:
+            parsed_spec = parse_array_spec(ps.get("arraySpec"))
+            spec_orient = parsed_spec.get("orientation")
             if am_ratio is not None and pm_ratio is not None and am_ratio < 0.72 and pm_ratio - am_ratio >= 0.18:
                 category = "morning_shade"
                 headline = "Recurring morning PV1 deficit"
                 observed_label = "Morning output drops (6:00–10:00 AM IST)"
-                possible_cause_label = "Possible morning shade or West-facing array tilt"
                 gap_timing = "morning"
+                if spec_orient and "West" in spec_orient:
+                    possible_cause_label = f"Configured {spec_orient} array angle + possible morning shade"
+                    actions.append(f"Confirmed alignment with {spec_orient} in Array spec (6:00–10:00 AM IST angle loss); also check East obstructions.")
+                elif spec_orient == "South":
+                    possible_cause_label = "Physical East-side shade (array spec faces South)"
+                    actions.append("Array spec faces South — East-West tilt ruled out; inspect physical shade 6:00–10:00 AM IST.")
+                else:
+                    possible_cause_label = "Possible morning shade or West-facing array tilt"
+                    actions.append("Check East-side obstructions (trees, parapets) 6:00–10:00 AM IST and record azimuth/tilt in Array spec.")
                 am_cov = period_cov.get("morning")
                 cov_note = f" (morning coverage {am_cov}%)" if am_cov is not None and am_cov < 80 else ""
                 reasons.append(
                     f"PV1 output is {round(am_ratio * 100)}% of {reference_plant} during 6:00–10:00 AM IST ({per.get('morning', {}).get('meanCurrent')} A avg){cov_note} before rising to {round(pm_ratio * 100)}% in the afternoon."
                 )
-                actions.append("Check East-side obstructions (trees, parapets) 6:00–10:00 AM IST and verify array azimuth/tilt.")
             elif pm_ratio is not None and am_ratio is not None and pm_ratio < 0.75 and am_ratio - pm_ratio >= 0.15:
                 category = "afternoon_shade"
                 headline = "Recurring afternoon PV1 deficit"
                 observed_label = "Afternoon output falls (1:30–6:30 PM IST)"
-                possible_cause_label = "Possible afternoon shade (verify fault logs separately)"
+                if spec_orient and "East" in spec_orient:
+                    possible_cause_label = f"Configured {spec_orient} array angle + possible afternoon shade"
+                    actions.append(f"Confirmed alignment with {spec_orient} in Array spec (1:30–6:30 PM IST angle drop); verify fault logs.")
+                elif spec_orient == "South":
+                    possible_cause_label = "Physical West-side shade (array spec faces South)"
+                    actions.append("Array spec faces South — East-West tilt ruled out; check West shade after 1:30 PM IST & fault logs.")
+                else:
+                    possible_cause_label = "Possible afternoon shade (verify fault logs separately)"
+                    actions.append("Check for West-side shade after 1:30 PM IST (1:30–6:30 PM window) and verify afternoon fault logs.")
                 gap_timing = "afternoon"
                 pm_cov = period_cov.get("afternoon")
                 cov_note = f" (afternoon coverage {pm_cov}%)" if pm_cov is not None and pm_cov < 80 else ""
                 reasons.append(
                     f"PV1 matches {reference_plant} in morning ({round(am_ratio * 100)}%) and drops to {round(pm_ratio * 100)}% during 1:30–6:30 PM IST{cov_note}."
                 )
-                actions.append("Check for West-side shade after 1:30 PM IST (1:30–6:30 PM window) and verify afternoon fault logs.")
             else:
                 category = "dc_derate"
                 headline = "Lower daytime PV1 string current"
@@ -898,6 +1092,15 @@ def _diagnose_root_causes(
                     f"Mean PV1 string current is lower ({ps.get('meanPvCurrent')} A vs {ref_s.get('meanPvCurrent')} A) {eff_note}"
                 )
                 actions.append("Inspect glass for dust/soiling, check midday shade (10:00 AM–1:30 PM IST), and verify panel/string specs.")
+
+            if parsed_spec.get("specCapacityKwp") and ps.get("dcCapacityKwp") and abs(parsed_spec["specCapacityKwp"] - ps["dcCapacityKwp"]) >= 0.15:
+                reasons.append(
+                    f"Array spec implies {parsed_spec['specCapacityKwp']} kWp ({parsed_spec['panelCount']}×{int(parsed_spec['panelWatts'])}W) vs {ps['dcCapacityKwp']} kWp rated."
+                )
+            if parsed_spec.get("mappedInputs") and set(parsed_spec["mappedInputs"]) != set(ps.get("activeStrings") or []):
+                reasons.append(
+                    f"Array spec lists {', '.join(parsed_spec['mappedInputs'])} while telemetry detected {', '.join(ps.get('activeStrings') or ['PV1'])}."
+                )
 
             if ref_voc and ex["vocMax"] and ex["vocMax"] - ref_voc >= 20:
                 reasons.append(
@@ -1163,6 +1366,7 @@ def compute_diagnostics(
     end_dt: datetime,
     volt_threshold: float = 245.0,
     bin_width: float = 0.5,
+    weather_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run full waveform, correlation, MPPT, event, batch, and finding analysis."""
     plant_names = list(plant_meta.keys())
@@ -1555,6 +1759,14 @@ def compute_diagnostics(
         volt_threshold=volt_threshold,
         comparison_plants=comparison["plants"],
     )
+    weather_corr = _correlate_weather(
+        daytime_rows=daytime_rows,
+        hourly_profile=hourly_profile,
+        plant_names=plant_names,
+        plant_stats=plant_stats,
+        reference_plant=reference_plant,
+        weather_data=weather_data,
+    )
 
     return {
         "referencePlant": reference_plant,
@@ -1572,12 +1784,14 @@ def compute_diagnostics(
         "devices": {
             name: {
                 **{key: meta.get(key) for key in ("id", "deviceSN", "deviceCount", "batteryFree", "dcCapacityKwp", "arraySpec", "pvSource", "historyUnavailable")},
+                "parsedSpec": parse_array_spec(meta.get("arraySpec")),
                 "activeStrings": plant_stats[name]["activeStrings"],
             }
             for name, meta in plant_meta.items()
         },
         "comparison": comparison,
         "dcComparison": dc_comparison,
+        "weather": weather_corr,
         "waveform": waveform_series,
         "regression": regression_summary,
         "periods": period_summary,
