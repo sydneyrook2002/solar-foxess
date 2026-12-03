@@ -4,15 +4,17 @@ import {
   CircleDot,
   GitCompare,
   LayoutDashboard,
+  LogOut,
   Moon,
   RefreshCw,
   Settings,
   Sun,
 } from 'lucide-react';
-import { getOverview } from './api';
+import { getAuthSession, getOverview, logoutDashboard } from './api';
 import { ThemeContext } from './theme';
 import AccountDetailView from './components/AccountDetailView';
 import ComparisonView from './components/ComparisonView';
+import LoginView from './components/LoginView';
 import PlantsSettingsView from './components/PlantsSettingsView';
 
 const REFRESH_INTERVAL = 5 * 60_000;
@@ -21,6 +23,7 @@ export default function App() {
   const [view, setView] = useState('account');
   const [comparisonOpened, setComparisonOpened] = useState(false);
   const [theme, setTheme] = useState(() => localStorage.getItem('solar-theme-v2') === 'light' ? 'light' : 'dark');
+  const [session, setSession] = useState(null);
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -49,6 +52,10 @@ export default function App() {
         );
         setView((current) => accounts.length === 0 && current === 'account' ? 'settings' : current);
       } catch (err) {
+        if (err.status === 401) {
+          setSession((prev) => ({ ...(prev || {}), authRequired: true, authenticated: false }));
+          return;
+        }
         if (background) setBackgroundError('Refresh failed. Showing the last available readings.');
         else setError(err.message || 'Failed to load FoxESS overview.');
       } finally {
@@ -60,10 +67,29 @@ export default function App() {
     []
   );
 
+  const refreshSessionAndLoad = useCallback(async () => {
+    try {
+      const s = await getAuthSession();
+      setSession(s);
+      if (!s.authRequired || s.authenticated) {
+        await loadData(false);
+      } else {
+        setLoading(false);
+      }
+    } catch {
+      await loadData(false);
+    }
+  }, [loadData]);
+
   useEffect(() => {
-    loadData(false);
+    refreshSessionAndLoad();
     const refreshVisible = () => {
-      if (!document.hidden && Date.now() - lastRequest.current >= REFRESH_INTERVAL) loadData(false, true);
+      if (!document.hidden && Date.now() - lastRequest.current >= REFRESH_INTERVAL) {
+        setSession((cur) => {
+          if (!cur?.authRequired || cur?.authenticated) loadData(false, true);
+          return cur;
+        });
+      }
     };
     const interval = window.setInterval(refreshVisible, REFRESH_INTERVAL);
     document.addEventListener('visibilitychange', refreshVisible);
@@ -71,7 +97,7 @@ export default function App() {
       window.clearInterval(interval);
       document.removeEventListener('visibilitychange', refreshVisible);
     };
-  }, [loadData]);
+  }, [loadData, refreshSessionAndLoad]);
 
   const accounts = overview?.accounts || [];
   const settings = overview?.settings || {
@@ -112,11 +138,32 @@ export default function App() {
   };
 
   const isLight = theme === 'light';
+  const toggleTheme = useCallback(() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light')), []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('solar-theme-v2', theme);
   }, [theme]);
+
+  const handleLogout = async () => {
+    await logoutDashboard().catch(() => {});
+    setOverview(null);
+    const s = await getAuthSession().catch(() => ({ authRequired: true, authenticated: false }));
+    setSession({ ...s, authenticated: false });
+  };
+
+  if (session?.authRequired && !session?.authenticated) {
+    return (
+      <ThemeContext.Provider value={{ theme, isLight, toggle: toggleTheme }}>
+        <LoginView
+          session={session}
+          onSuccess={async () => {
+            await refreshSessionAndLoad();
+          }}
+        />
+      </ThemeContext.Provider>
+    );
+  }
 
   const navItems = [
     { id: 'account', label: 'Single Plant', shortLabel: 'Overview', icon: LayoutDashboard },
@@ -131,7 +178,7 @@ export default function App() {
   );
 
   return (
-    <ThemeContext.Provider value={{ theme, isLight }}>
+    <ThemeContext.Provider value={{ theme, isLight, toggle: toggleTheme }}>
       <div className="solar-app dashboard-shell">
         <aside className="dashboard-sidebar">
           <div className="desktop-brand">{brand}</div>
@@ -157,12 +204,22 @@ export default function App() {
           <span className="dashboard-fleet-label">{subtitleText}</span>
           <div className="solar-header-actions">
             {overview?.fetchedAt && <span className="solar-updated" title={overview.fetchedAt}>Cloud sync {overview.fetchedAt.slice(11, 16)} IST</span>}
-            <button className="solar-icon" onClick={() => setTheme(isLight ? 'dark' : 'light')} aria-label={isLight ? 'Use dark theme' : 'Use light theme'}>
+            <button className="solar-icon" onClick={toggleTheme} aria-label={isLight ? 'Use dark theme' : 'Use light theme'}>
               {isLight ? <Moon size={18} /> : <Sun size={18} />}
             </button>
             <button className="solar-icon" onClick={() => loadData(true)} disabled={refreshing} aria-label="Refresh telemetry">
               <RefreshCw size={17} className={refreshing ? 'animate-spin' : ''} />
             </button>
+            {session?.authRequired && (
+              <button
+                className="solar-icon"
+                onClick={handleLogout}
+                title={`Signed in as ${session.username || 'user'} · Sign out`}
+                aria-label="Sign out"
+              >
+                <LogOut size={17} />
+              </button>
+            )}
           </div>
           </div>
         </header>
@@ -208,6 +265,8 @@ export default function App() {
                 <PlantsSettingsView
                   accounts={accounts}
                   settings={settings}
+                  session={session}
+                  onSessionUpdated={refreshSessionAndLoad}
                   onDataChanged={loadData}
                 />
               )}

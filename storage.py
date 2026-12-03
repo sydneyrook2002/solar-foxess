@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import re
 import sqlite3
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -57,17 +61,32 @@ def _parse_optional_float(raw: Any) -> float | None:
         return None
 
 
+def _normalized_db_url() -> str:
+    raw = os.getenv("DATABASE_URL", "").strip()
+    if raw.startswith("postgres://"):
+        return "postgresql://" + raw[len("postgres://") :]
+    return raw
+
+
 def get_storage_mode() -> str:
-    db_url = os.getenv("DATABASE_URL", "").strip()
-    if db_url and psycopg is not None:
+    if _normalized_db_url() and psycopg is not None:
         return "postgres"
     return "sqlite"
 
 
 def _connect():
-    db_url = os.getenv("DATABASE_URL", "").strip()
+    db_url = _normalized_db_url()
     if db_url and psycopg is not None:
-        return psycopg.connect(db_url, autocommit=True, row_factory=dict_row)
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                return psycopg.connect(db_url, autocommit=True, row_factory=dict_row, connect_timeout=10)
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.4)
+        if last_exc:
+            raise last_exc
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(SQLITE_PATH))
     conn.row_factory = sqlite3.Row
@@ -78,8 +97,25 @@ def _placeholder(mode: str) -> str:
     return "%s" if mode == "postgres" else "?"
 
 
+def _hash_password(password: str, salt_hex: str | None = None) -> str:
+    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
+    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${derived.hex()}"
+
+
+def _verify_password(password: str, encoded: str) -> bool:
+    try:
+        scheme, salt_hex, hash_hex = encoded.split("$", 2)
+        if scheme != "scrypt":
+            return False
+        candidate = _hash_password(password, salt_hex)
+        return hmac.compare_digest(candidate, encoded)
+    except Exception:
+        return False
+
+
 def init_storage() -> None:
-    """Create tables if missing and seed from .env when the accounts table is empty."""
+    """Create tables if missing and seed from .env/config env when empty."""
     load_dotenv(override=False)
     mode = get_storage_mode()
     conn = _connect()
@@ -106,6 +142,15 @@ def init_storage() -> None:
             )
             """
         )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         if mode == "sqlite":
             conn.commit()
 
@@ -127,6 +172,22 @@ def init_storage() -> None:
                     f"INSERT OR IGNORE INTO settings (key, value) VALUES ({ph}, {ph})",
                     (k, v),
                 )
+
+        # Seed initial dashboard user if SOLAR_WEB_PASSWORD is configured and users table is empty
+        env_pass = os.getenv("SOLAR_WEB_PASSWORD", "").strip()
+        env_user = (os.getenv("SOLAR_WEB_USERNAME", "solar").strip() or "solar").lower()
+        if env_pass:
+            cur.execute("SELECT COUNT(*) AS cnt FROM users")
+            u_row = cur.fetchone()
+            u_count = u_row["cnt"] if isinstance(u_row, dict) else u_row[0]
+            if u_count == 0:
+                ph = _placeholder(mode)
+                now_iso = datetime.now(timezone.utc).isoformat()
+                cur.execute(
+                    f"INSERT INTO users (username, password_hash, updated_at) VALUES ({ph}, {ph}, {ph})",
+                    (env_user, _hash_password(env_pass), now_iso),
+                )
+
         if mode == "sqlite":
             conn.commit()
     finally:
@@ -134,10 +195,60 @@ def init_storage() -> None:
 
 
 def _seed_from_env(cur: Any, mode: str) -> None:
-    load_dotenv(override=True)
+    load_dotenv(override=False)
     base_url = os.getenv("FOXESS_BASE_URL", "https://www.foxesscloud.com").strip() or "https://www.foxesscloud.com"
     now_iso = datetime.now(timezone.utc).isoformat()
     ph = _placeholder(mode)
+
+    # 1. Optional single-env JSON snapshot (FOXESS_CONFIG_JSON) for zero-DB Render persistence
+    raw_json = os.getenv("FOXESS_CONFIG_JSON", "").strip()
+    if raw_json:
+        try:
+            snap = json.loads(raw_json)
+            if isinstance(snap, dict):
+                s = snap.get("settings")
+                if isinstance(s, dict):
+                    mapping = {
+                        "currency_symbol": s.get("currencySymbol"),
+                        "currency_code": s.get("currencyCode"),
+                        "tariff_per_kwh": s.get("tariffPerKwh"),
+                        "co2_kg_per_kwh": s.get("co2KgPerKwh"),
+                    }
+                    for k, v in mapping.items():
+                        if v is None or v == "":
+                            continue
+                        if mode == "postgres":
+                            cur.execute(
+                                f"INSERT INTO settings (key, value) VALUES ({ph}, {ph}) ON CONFLICT (key) DO NOTHING",
+                                (k, str(v)),
+                            )
+                        else:
+                            cur.execute(
+                                f"INSERT OR IGNORE INTO settings (key, value) VALUES ({ph}, {ph})",
+                                (k, str(v)),
+                            )
+                seeded_json = 0
+                for idx, item in enumerate(snap.get("accounts") or [], start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get("apiKey") or item.get("api_key") or "").strip()
+                    if not key:
+                        continue
+                    name = str(item.get("name") or f"Plant {idx}").strip() or f"Plant {idx}"
+                    item_url = str(item.get("baseUrl") or item.get("base_url") or base_url).strip() or base_url
+                    dc_kwp = _parse_optional_float(item.get("dcCapacityKwp") or item.get("dc_capacity_kwp"))
+                    cur.execute(
+                        f"""
+                        INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at)
+                        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                        """,
+                        (f"account-{idx}", name, key, item_url, dc_kwp, idx, now_iso),
+                    )
+                    seeded_json += 1
+                if seeded_json > 0:
+                    return
+        except (ValueError, TypeError):
+            pass
 
     numbered_indices: list[int] = []
     for env_key in os.environ:
@@ -429,3 +540,78 @@ def import_config_snapshot(payload: dict[str, Any], replace: bool = False) -> di
         added += 1
 
     return {"added": added, "totalAccounts": len(list_stored_accounts())}
+
+
+def get_auth_user_count() -> int:
+    init_storage()
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) AS cnt FROM users")
+        row = cur.fetchone()
+        return int(row["cnt"] if isinstance(row, dict) else row[0])
+    finally:
+        conn.close()
+
+
+def verify_user_credentials(username: str, password: str) -> str | None:
+    """Validate dashboard login against stored DB users or env fallback, returning canonical username."""
+    clean_user = (username or "").strip().lower()
+    if not clean_user or not password:
+        return None
+    init_storage()
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        ph = _placeholder(get_storage_mode())
+        cur.execute(f"SELECT username, password_hash FROM users WHERE LOWER(username) = {ph}", (clean_user,))
+        row = cur.fetchone()
+        if row and _verify_password(password, row["password_hash"]):
+            return str(row["username"])
+    finally:
+        conn.close()
+
+    env_pass = os.getenv("SOLAR_WEB_PASSWORD", "").strip()
+    env_user = (os.getenv("SOLAR_WEB_USERNAME", "solar").strip() or "solar").lower()
+    if env_pass and hmac.compare_digest(clean_user, env_user) and hmac.compare_digest(password, env_pass):
+        return env_user
+    return None
+
+
+def upsert_user_credentials(username: str, password: str, replace_existing: bool = True) -> str:
+    """Create or replace dashboard sign-in user credentials in persistent storage."""
+    clean_user = (username or "").strip().lower()
+    if len(clean_user) < 2:
+        raise ValueError("Username must be at least 2 characters.")
+    if len(password or "") < 4:
+        raise ValueError("Password must be at least 4 characters.")
+
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    pw_hash = _hash_password(password)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        if replace_existing:
+            cur.execute("DELETE FROM users")
+        if mode == "postgres":
+            cur.execute(
+                f"""
+                INSERT INTO users (username, password_hash, updated_at)
+                VALUES ({ph}, {ph}, {ph})
+                ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = EXCLUDED.updated_at
+                """,
+                (clean_user, pw_hash, now_iso),
+            )
+        else:
+            cur.execute(
+                f"INSERT OR REPLACE INTO users (username, password_hash, updated_at) VALUES ({ph}, {ph}, {ph})",
+                (clean_user, pw_hash, now_iso),
+            )
+        if mode == "sqlite":
+            conn.commit()
+        return clean_user
+    finally:
+        conn.close()

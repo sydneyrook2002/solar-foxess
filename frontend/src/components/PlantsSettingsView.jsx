@@ -2,9 +2,11 @@ import { useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
+  Copy,
   Database,
   Download,
   Edit3,
+  Lock,
   Plus,
   RefreshCw,
   Save,
@@ -18,10 +20,12 @@ import {
   EXPORT_CONFIG_URL,
   createAccount,
   deleteAccount,
+  fetchConfigSnapshot,
   importConfigSnapshot,
   testAccountConnection,
   updateAccount,
   updateAppSettings,
+  updateDashboardCredentials,
 } from '../api';
 
 const CURRENCY_PRESETS = [
@@ -32,7 +36,7 @@ const CURRENCY_PRESETS = [
   { code: 'AUD', symbol: 'A$', defaultTariff: 0.3, label: 'AUD (A$/kWh)' },
 ];
 
-export default function PlantsSettingsView({ accounts, settings, onDataChanged }) {
+export default function PlantsSettingsView({ accounts, settings, session, onSessionUpdated, onDataChanged }) {
   const [name, setName] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('https://www.foxesscloud.com');
@@ -56,7 +60,15 @@ export default function PlantsSettingsView({ accounts, settings, onDataChanged }
   const [settingsMsg, setSettingsMsg] = useState('');
 
   const [importMsg, setImportMsg] = useState('');
+  const [copyMsg, setCopyMsg] = useState('');
   const fileInputRef = useRef(null);
+
+  const [curPw, setCurPw] = useState('');
+  const [loginUser, setLoginUser] = useState(session?.username && session.username !== 'local' ? session.username : 'solar');
+  const [newPw, setNewPw] = useState('');
+  const [savingAuth, setSavingAuth] = useState(false);
+  const [authMsg, setAuthMsg] = useState('');
+  const [authErr, setAuthErr] = useState('');
 
   const handleTestKey = async () => {
     if (!apiKey.trim()) {
@@ -194,6 +206,48 @@ export default function PlantsSettingsView({ accounts, settings, onDataChanged }
       setImportMsg(`Import failed: ${err.message}`);
     } finally {
       e.target.value = '';
+    }
+  };
+
+  const handleCopyEnvJson = async () => {
+    setCopyMsg('');
+    try {
+      const snap = await fetchConfigSnapshot();
+      const compact = JSON.stringify({
+        settings: {
+          currencySymbol: snap.settings?.currencySymbol,
+          currencyCode: snap.settings?.currencyCode,
+          tariffPerKwh: snap.settings?.tariffPerKwh,
+          co2KgPerKwh: snap.settings?.co2KgPerKwh,
+        },
+        accounts: snap.accounts || [],
+      });
+      await navigator.clipboard.writeText(compact);
+      setCopyMsg('Copied! Paste as FOXESS_CONFIG_JSON in Render Environment.');
+    } catch (err) {
+      setCopyMsg(`Could not copy: ${err.message}`);
+    }
+  };
+
+  const handleSaveAuth = async (e) => {
+    e.preventDefault();
+    setSavingAuth(true);
+    setAuthMsg('');
+    setAuthErr('');
+    try {
+      await updateDashboardCredentials({
+        currentPassword: curPw || undefined,
+        newUsername: loginUser.trim(),
+        newPassword: newPw,
+      });
+      setCurPw('');
+      setNewPw('');
+      setAuthMsg('Dashboard username & password updated. Auto-login refreshed for 30 days.');
+      if (onSessionUpdated) await onSessionUpdated();
+    } catch (err) {
+      setAuthErr(err.message);
+    } finally {
+      setSavingAuth(false);
     }
   };
 
@@ -427,19 +481,27 @@ export default function PlantsSettingsView({ accounts, settings, onDataChanged }
             </div>
             <p className="text-slate-400 leading-relaxed">
               {storageMode === 'postgres'
-                ? 'Plant settings are stored in PostgreSQL.'
+                ? 'Plant settings and login credentials are stored permanently in PostgreSQL.'
                 : settings?.temporaryStorage
-                  ? 'This Render instance uses temporary SQLite storage.'
-                  : 'Plant settings are stored on this server in SQLite.'}
+                  ? 'Render Free uses temporary local SQLite. Add a permanent $0/mo Neon Postgres DATABASE_URL — or paste FOXESS_CONFIG_JSON below into Render Environment so everything auto-restores on wake.'
+                  : 'Plant settings are stored locally in SQLite. For free Render persistence without 30-day expiry, link a free Neon Postgres DATABASE_URL or copy FOXESS_CONFIG_JSON.'}
             </p>
             <p className="mt-2 text-slate-400">Configuration backups contain FoxESS API keys. Keep exported files private.</p>
             <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={handleCopyEnvJson}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-amber-500/50"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                Copy Render Env (FOXESS_CONFIG_JSON)
+              </button>
               <a
                 href={EXPORT_CONFIG_URL}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-amber-500/50"
               >
                 <Download className="h-3.5 w-3.5" />
-                Export JSON Backup
+                Export JSON
               </a>
               <button
                 type="button"
@@ -447,7 +509,7 @@ export default function PlantsSettingsView({ accounts, settings, onDataChanged }
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-sky-500/50"
               >
                 <Upload className="h-3.5 w-3.5" />
-                Import Backup
+                Import JSON
               </button>
               <input
                 ref={fileInputRef}
@@ -457,7 +519,84 @@ export default function PlantsSettingsView({ accounts, settings, onDataChanged }
                 className="hidden"
               />
             </div>
+            {copyMsg && <p className="mt-2 text-emerald-400">{copyMsg}</p>}
             {importMsg && <p className="mt-2 text-emerald-400">{importMsg}</p>}
+          </div>
+
+          {/* Dashboard Login & 30-Day Auto-Login */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 text-xs">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-2 font-semibold text-slate-100">
+                <Lock className="h-4 w-4 text-amber-400" />
+                Dashboard sign-in &amp; auto-login
+              </span>
+              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                {session?.authRequired ? '30-day session' : 'Local open'}
+              </span>
+            </div>
+            <p className="mb-3 text-slate-400 leading-relaxed">
+              Set your own username and password for the sign-in page (saved hashed in {storageMode === 'postgres' ? 'PostgreSQL' : 'SQLite'}, or set <code className="font-mono">SOLAR_WEB_USERNAME</code> / <code className="font-mono">SOLAR_WEB_PASSWORD</code> in Render).
+            </p>
+            <form onSubmit={handleSaveAuth} className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="auth-username" className="mb-1 block text-xs text-slate-400">
+                    Dashboard username
+                  </label>
+                  <input
+                    id="auth-username"
+                    name="loginUsername"
+                    type="text"
+                    value={loginUser}
+                    onChange={(e) => setLoginUser(e.target.value)}
+                    placeholder="e.g. pugal or solar"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                  />
+                </div>
+                {session?.authRequired && (
+                  <div>
+                    <label htmlFor="auth-current-pw" className="mb-1 block text-xs text-slate-400">
+                      Current password
+                    </label>
+                    <input
+                      id="auth-current-pw"
+                      name="currentPassword"
+                      type="password"
+                      value={curPw}
+                      onChange={(e) => setCurPw(e.target.value)}
+                      placeholder="Current password"
+                      autoComplete="current-password"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                    />
+                  </div>
+                )}
+              </div>
+              <div>
+                <label htmlFor="auth-new-pw" className="mb-1 block text-xs text-slate-400">
+                  New password
+                </label>
+                <input
+                  id="auth-new-pw"
+                  name="newPassword"
+                  type="password"
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  placeholder="Minimum 4 characters"
+                  autoComplete="new-password"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                />
+              </div>
+              {authErr && <p className="text-rose-400">{authErr}</p>}
+              {authMsg && <p className="text-emerald-400">{authMsg}</p>}
+              <button
+                type="submit"
+                disabled={savingAuth || !loginUser.trim() || newPw.length < 4}
+                className="solar-button"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingAuth ? 'Updating…' : 'Save Sign-In Credentials'}
+              </button>
+            </form>
           </div>
         </div>
       </div>

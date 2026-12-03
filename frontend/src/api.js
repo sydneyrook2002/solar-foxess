@@ -1,5 +1,5 @@
 async function fetchJson(url, options = {}) {
-  const res = await fetch(url, options);
+  const res = await fetch(url, { credentials: 'same-origin', ...options });
   if (!res.ok) {
     let message = `Request failed with status ${res.status}`;
     try {
@@ -8,7 +8,9 @@ async function fetchJson(url, options = {}) {
     } catch {
       // ignore non-JSON error body
     }
-    throw new Error(message);
+    const err = new Error(message);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -19,6 +21,26 @@ function jsonRequest(url, method, body) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+}
+
+export function getAuthSession() {
+  return fetchJson('/api/auth/session');
+}
+
+export function loginDashboard(username, password, remember = true) {
+  return jsonRequest('/api/auth/login', 'POST', { username, password, remember });
+}
+
+export function setupDashboardAccount(username, password, remember = true) {
+  return jsonRequest('/api/auth/setup', 'POST', { username, password, remember });
+}
+
+export function logoutDashboard() {
+  return jsonRequest('/api/auth/logout', 'POST', {});
+}
+
+export function updateDashboardCredentials(payload) {
+  return jsonRequest('/api/auth/credentials', 'PUT', payload);
 }
 
 export function testAccountConnection(apiKey, baseUrl = 'https://www.foxesscloud.com') {
@@ -50,6 +72,10 @@ export function importConfigSnapshot(payload) {
 }
 
 export const EXPORT_CONFIG_URL = '/api/config/export';
+
+export function fetchConfigSnapshot() {
+  return fetchJson(EXPORT_CONFIG_URL);
+}
 
 export function getOverview(refresh = false) {
   return fetchJson(`/api/overview?refresh=${refresh ? 'true' : 'false'}`);

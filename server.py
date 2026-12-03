@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import base64
-import binascii
+import hashlib
 import hmac
+import json
 import os
 import time
 from collections import OrderedDict
@@ -28,12 +29,15 @@ from storage import (
     create_stored_account,
     delete_stored_account,
     export_config_snapshot,
+    get_auth_user_count,
     get_settings,
     get_storage_mode,
     import_config_snapshot,
     list_stored_accounts,
     update_settings,
     update_stored_account,
+    upsert_user_credentials,
+    verify_user_credentials,
 )
 
 load_dotenv()
@@ -42,6 +46,8 @@ CACHE_TTL_SECONDS = 120
 LIVE_CACHE_SECONDS = 270
 DEVICE_METADATA_SECONDS = 3600
 RUNNING_ON_RENDER = os.getenv("RENDER", "").lower() == "true"
+SESSION_COOKIE_NAME = "solar_session"
+SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600
 
 AccountConfig = StoredAccount
 
@@ -61,26 +67,80 @@ def get_account_or_404(account_id: str) -> AccountConfig:
 app = FastAPI(title="FoxESS Solar Monitor API", version="1.1.0")
 
 
-@app.middleware("http")
-async def require_dashboard_password(request: Request, call_next):
-    password = os.getenv("SOLAR_WEB_PASSWORD", "")
-    if request.url.path == "/api/health" or (not RUNNING_ON_RENDER and not password):
-        return await call_next(request)
-    if not password:
-        return Response("Set SOLAR_WEB_PASSWORD in the service environment.", status_code=503)
+def _session_secret() -> bytes:
+    seed = (
+        os.getenv("SESSION_SECRET", "").strip()
+        or os.getenv("SOLAR_WEB_PASSWORD", "").strip()
+        or os.getenv("DATABASE_URL", "").strip()
+        or "foxess-solar-monitor-session-key"
+    )
+    return hashlib.sha256(seed.encode("utf-8")).digest()
 
+
+def _make_session_token(username: str, ttl_seconds: int = SESSION_MAX_AGE_SECONDS) -> str:
+    payload = json.dumps({"u": username, "exp": int(time.time()) + ttl_seconds}, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+    sig = hmac.new(_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def _verify_session_token(token: str | None) -> str | None:
+    if not token or "." not in token:
+        return None
+    try:
+        b64, sig = token.split(".", 1)
+        expected = hmac.new(_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        padded = b64 + "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        user = str(data.get("u") or "").strip()
+        return user or None
+    except Exception:
+        return None
+
+
+def _auth_required() -> bool:
+    return RUNNING_ON_RENDER or bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip()) or get_auth_user_count() > 0
+
+
+def _current_session_user(request: Request) -> str | None:
+    cookie_user = _verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
+    if cookie_user:
+        return cookie_user
+    # Optional Basic Auth fallback for curl/API scripts (without triggering browser popup)
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    credentials = b""
     if scheme.lower() == "basic":
         try:
-            credentials = base64.b64decode(token, validate=True)
-        except (ValueError, binascii.Error):
+            decoded = base64.b64decode(token, validate=True).decode("utf-8")
+            if ":" in decoded:
+                u, p = decoded.split(":", 1)
+                return verify_user_credentials(u, p)
+        except Exception:
             pass
-    expected = f"solar:{password}".encode()
-    if not hmac.compare_digest(credentials, expected):
-        return Response("Sign in to Solar Monitor.", status_code=401,
-                        headers={"WWW-Authenticate": 'Basic realm="Solar Monitor", charset="UTF-8"',
-                                 "Cache-Control": "no-store"})
+    return None
+
+
+@app.middleware("http")
+async def require_dashboard_auth(request: Request, call_next):
+    path = request.url.path
+    # Serve SPA shell, static PWA files, health check, and auth routes openly so the React Login UI handles sign-in
+    if not path.startswith("/api/") or path == "/api/health" or path.startswith("/api/auth/"):
+        return await call_next(request)
+
+    if not _auth_required():
+        return await call_next(request)
+
+    user = _current_session_user(request)
+    if not user:
+        return JSONResponse(
+            {"detail": "Sign in required."},
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+    request.state.user = user
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -458,6 +518,102 @@ class ConfigImportPayload(BaseModel):
     replace: bool = False
 
 
+class LoginPayload(BaseModel):
+    username: str = Field(..., min_length=1, max_length=120)
+    password: str = Field(..., min_length=1, max_length=200)
+    remember: bool = True
+
+
+class SetupAuthPayload(BaseModel):
+    username: str = Field(..., min_length=2, max_length=120)
+    password: str = Field(..., min_length=4, max_length=200)
+    remember: bool = True
+
+
+class UpdateCredentialsPayload(BaseModel):
+    currentPassword: str | None = Field(None, max_length=200)
+    newUsername: str = Field(..., min_length=2, max_length=120)
+    newPassword: str = Field(..., min_length=4, max_length=200)
+
+
+def _set_session_cookie(response: JSONResponse, request: Request, username: str, remember: bool) -> None:
+    is_https = RUNNING_ON_RENDER or request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=_make_session_token(username),
+        max_age=SESSION_MAX_AGE_SECONDS if remember else None,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+
+
+@app.get("/api/auth/session")
+def get_auth_session(request: Request) -> dict[str, Any]:
+    required = _auth_required()
+    user_count = get_auth_user_count()
+    env_pw = bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip())
+    needs_setup = required and user_count == 0 and not env_pw
+    user = _current_session_user(request) if required else "local"
+    return {
+        "authRequired": required,
+        "authenticated": bool(not required or user),
+        "needsSetup": needs_setup,
+        "username": user,
+        "storageMode": get_storage_mode(),
+        "persistent": get_storage_mode() == "postgres",
+    }
+
+
+@app.post("/api/auth/login")
+def login_dashboard(payload: LoginPayload, request: Request) -> JSONResponse:
+    user = verify_user_credentials(payload.username, payload.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    resp = JSONResponse({"authenticated": True, "username": user, "remember": payload.remember})
+    _set_session_cookie(resp, request, user, payload.remember)
+    return resp
+
+
+@app.post("/api/auth/setup")
+def setup_dashboard_user(payload: SetupAuthPayload, request: Request) -> JSONResponse:
+    if get_auth_user_count() > 0 or bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip()):
+        raise HTTPException(status_code=409, detail="Dashboard sign-in is already configured. Sign in instead.")
+    try:
+        user = upsert_user_credentials(payload.username, payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    resp = JSONResponse({"authenticated": True, "username": user})
+    _set_session_cookie(resp, request, user, payload.remember)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def logout_dashboard() -> JSONResponse:
+    resp = JSONResponse({"authenticated": False})
+    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.put("/api/auth/credentials")
+def update_dashboard_credentials(payload: UpdateCredentialsPayload, request: Request) -> JSONResponse:
+    required = _auth_required()
+    current_user = _current_session_user(request) if required else "local"
+    if required and not current_user:
+        raise HTTPException(status_code=401, detail="Sign in required.")
+    if required and (get_auth_user_count() > 0 or os.getenv("SOLAR_WEB_PASSWORD", "").strip()):
+        if not payload.currentPassword or not verify_user_credentials(current_user or "", payload.currentPassword):
+            raise HTTPException(status_code=403, detail="Current password is incorrect.")
+    try:
+        updated_user = upsert_user_credentials(payload.newUsername, payload.newPassword)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    resp = JSONResponse({"authenticated": True, "username": updated_user})
+    _set_session_cookie(resp, request, updated_user, True)
+    return resp
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {
@@ -621,7 +777,11 @@ def get_overview(refresh: bool = Query(False)) -> dict[str, Any]:
         result = {
             "fetchedAt": datetime.now(SOLAR_TIMEZONE).isoformat(timespec="seconds"),
             "cacheTtlSeconds": LIVE_CACHE_SECONDS,
-            "settings": {**get_settings(), "temporaryStorage": RUNNING_ON_RENDER and get_storage_mode() == "sqlite"},
+            "settings": {
+                **get_settings(),
+                "temporaryStorage": RUNNING_ON_RENDER and get_storage_mode() == "sqlite",
+                "persistent": get_storage_mode() == "postgres",
+            },
             "accounts": snapshots,
             "cached": False,
         }

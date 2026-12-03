@@ -2084,3 +2084,139 @@ button:disabled { cursor: default; opacity: .55; }
     gap: 16px;
   }
 }
+
+/* =====================================================================
+   Sign-In View (.sp-login-*) — Dark & Light Solar Theme
+   ===================================================================== */
+.sp-login-page {
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  background:
+    radial-gradient(circle at 20% 10%, color-mix(in srgb, var(--solar-accent) 12%, transparent), transparent 44%),
+    radial-gradient(circle at 85% 90%, color-mix(in srgb, var(--solar-cyan) 12%, transparent), transparent 46%),
+    var(--solar-bg);
+  color: var(--solar-ink);
+}
+
+.sp-login-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  max-width: 1100px;
+  width: 100%;
+  margin-inline: auto;
+  padding: 16px 20px;
+}
+
+.sp-login-main {
+  display: grid;
+  place-items: center;
+  padding: 16px 16px 40px;
+}
+
+.sp-login-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 24px 22px;
+  display: grid;
+  gap: 18px;
+  box-shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.45);
+}
+
+.sp-login-head {
+  display: grid;
+  gap: 7px;
+}
+.sp-login-head h1 {
+  font-size: 1.38rem;
+  font-weight: 780;
+  letter-spacing: -0.02em;
+  color: var(--solar-ink);
+}
+
+.sp-login-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: var(--solar-tint);
+  color: var(--solar-accent);
+  border: 1px solid color-mix(in srgb, var(--solar-accent) 32%, var(--solar-line));
+}
+
+.sp-login-form {
+  display: grid;
+  gap: 13px;
+}
+
+.sp-pw-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.sp-pw-wrap input {
+  width: 100%;
+  padding-right: 38px;
+}
+.sp-pw-eye {
+  position: absolute;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--solar-muted);
+}
+.sp-pw-eye:hover {
+  color: var(--solar-ink);
+}
+
+.sp-remember-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: .8rem;
+  color: var(--solar-ink);
+  cursor: pointer;
+}
+.sp-remember-row input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--solar-accent);
+}
+
+.sp-login-error {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #f43f5e 40%, var(--solar-line));
+  background: color-mix(in srgb, #f43f5e 12%, var(--solar-paper));
+  color: #fb7185;
+  font-size: .79rem;
+}
+[data-theme="light"] .sp-login-error { color: #be123c; }
+
+.sp-login-submit {
+  width: 100%;
+  justify-content: center;
+  min-height: 42px;
+  font-size: .9rem;
+}
+
+.sp-login-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--solar-line);
+  font-size: .73rem;
+  line-height: 1.45;
+  color: var(--solar-muted);
+}
+.sp-login-foot svg {
+  color: var(--solar-cyan);
+  flex: none;
+  margin-top: 2px;
+}
