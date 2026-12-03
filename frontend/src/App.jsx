@@ -10,7 +10,7 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
-import { getAuthSession, getOverview, logoutDashboard } from './api';
+import { getAuthSession, getEncryptedVault, getOverview, logoutDashboard, restoreEncryptedVault } from './api';
 import { ThemeContext } from './theme';
 import AccountDetailView from './components/AccountDetailView';
 import ComparisonView from './components/ComparisonView';
@@ -32,6 +32,7 @@ export default function App() {
   const [selectedAccountId, setSelectedAccountId] = useState('');
   const pending = useRef(false);
   const lastRequest = useRef(0);
+  const vaultRestoreTried = useRef(false);
 
   const loadData = useCallback(
     async (force = false, background = false) => {
@@ -42,11 +43,39 @@ export default function App() {
       else if (!background) setLoading(true);
       if (!background) setError('');
       try {
-        const data = await getOverview(force);
+        let data = await getOverview(force);
+        let accounts = data.accounts || [];
+
+        // Dynamic cron-failure fallback: once on boot if server woke up with 0 plants, auto-restore from encrypted device vault
+        if (accounts.length === 0 && !vaultRestoreTried.current) {
+          vaultRestoreTried.current = true;
+          const savedVault = localStorage.getItem('solar-vault-v1');
+          if (savedVault) {
+            try {
+              const restored = await restoreEncryptedVault(savedVault);
+              if (restored?.totalAccounts > 0) {
+                data = await getOverview(true);
+                accounts = data.accounts || [];
+              }
+            } catch {
+              // ignore unverified/expired vault cleanly
+            }
+          }
+        } else if (accounts.length > 0) {
+          vaultRestoreTried.current = true;
+          // Keep encrypted recovery vault fresh whenever accounts are configured
+          getEncryptedVault()
+            .then((res) => {
+              if (res?.vault) localStorage.setItem('solar-vault-v1', res.vault);
+            })
+            .catch(() => {});
+        } else {
+          localStorage.removeItem('solar-vault-v1');
+        }
+
         setOverview(data);
         setError('');
         setBackgroundError('');
-        const accounts = data.accounts || [];
         setSelectedAccountId((current) =>
           accounts.some((a) => a.id === current) ? current : accounts[0]?.id || ''
         );

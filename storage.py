@@ -615,3 +615,56 @@ def upsert_user_credentials(username: str, password: str, replace_existing: bool
         return clean_user
     finally:
         conn.close()
+
+
+def export_vault_snapshot() -> dict[str, Any]:
+    """Export full snapshot (accounts, settings, hashed login users) for authenticated server-encrypted vault."""
+    snap = export_config_snapshot()
+    init_storage()
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT username, password_hash, updated_at FROM users")
+        snap["users"] = [
+            {"username": r["username"], "passwordHash": r["password_hash"], "updatedAt": r["updated_at"]}
+            for r in cur.fetchall()
+        ]
+    finally:
+        conn.close()
+    return snap
+
+
+def restore_vault_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    """Restore accounts, settings, and hashed login users from a decrypted vault when storage was wiped."""
+    res = import_config_snapshot(payload, replace=False)
+    users = payload.get("users") or []
+    if isinstance(users, list) and users:
+        init_storage()
+        mode = get_storage_mode()
+        ph = _placeholder(mode)
+        conn = _connect()
+        try:
+            cur = conn.cursor()
+            for u in users:
+                if not isinstance(u, dict):
+                    continue
+                uname = str(u.get("username") or "").strip().lower()
+                pw_hash = str(u.get("passwordHash") or "").strip()
+                updated_at = str(u.get("updatedAt") or datetime.now(timezone.utc).isoformat())
+                if not uname or not pw_hash.startswith("scrypt$"):
+                    continue
+                if mode == "postgres":
+                    cur.execute(
+                        f"INSERT INTO users (username, password_hash, updated_at) VALUES ({ph}, {ph}, {ph}) ON CONFLICT (username) DO NOTHING",
+                        (uname, pw_hash, updated_at),
+                    )
+                else:
+                    cur.execute(
+                        f"INSERT OR IGNORE INTO users (username, password_hash, updated_at) VALUES ({ph}, {ph}, {ph})",
+                        (uname, pw_hash, updated_at),
+                    )
+            if mode == "sqlite":
+                conn.commit()
+        finally:
+            conn.close()
+    return res

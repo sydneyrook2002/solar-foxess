@@ -77,6 +77,14 @@ export function fetchConfigSnapshot() {
   return fetchJson(EXPORT_CONFIG_URL);
 }
 
+export function getEncryptedVault() {
+  return fetchJson('/api/config/vault');
+}
+
+export function restoreEncryptedVault(vault) {
+  return jsonRequest('/api/config/restore-vault', 'POST', { vault });
+}
+
 export function getOverview(refresh = false) {
   return fetchJson(`/api/overview?refresh=${refresh ? 'true' : 'false'}`);
 }

@@ -29,11 +29,14 @@ from storage import (
     create_stored_account,
     delete_stored_account,
     export_config_snapshot,
+    export_vault_snapshot,
     get_auth_user_count,
     get_settings,
     get_storage_mode,
     import_config_snapshot,
+    init_storage,
     list_stored_accounts,
+    restore_vault_snapshot,
     update_settings,
     update_stored_account,
     upsert_user_credentials,
@@ -518,6 +521,58 @@ class ConfigImportPayload(BaseModel):
     replace: bool = False
 
 
+class VaultRestorePayload(BaseModel):
+    vault: str = Field(..., min_length=16)
+
+
+def _vault_keys() -> tuple[bytes, bytes]:
+    base = _session_secret()
+    enc_key = hashlib.sha256(base + b":vault-enc").digest()
+    mac_key = hashlib.sha256(base + b":vault-mac").digest()
+    return enc_key, mac_key
+
+
+def _xor_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    blocks = []
+    counter = 0
+    total = 0
+    while total < length:
+        blocks.append(hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest())
+        counter += 1
+        total += 32
+    return b"".join(blocks)[:length]
+
+
+def _encrypt_vault(data: dict[str, Any]) -> str:
+    enc_key, mac_key = _vault_keys()
+    nonce = os.urandom(16)
+    plaintext = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    stream = _xor_keystream(enc_key, nonce, len(plaintext))
+    ciphertext = bytes(a ^ b for a, b in zip(plaintext, stream))
+    blob = nonce + ciphertext
+    mac = hmac.new(mac_key, blob, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(blob + mac).decode("ascii")
+
+
+def _decrypt_vault(token: str) -> dict[str, Any] | None:
+    try:
+        raw = base64.urlsafe_b64decode(token.encode("ascii"))
+        if len(raw) < 16 + 32 + 2:
+            return None
+        enc_key, mac_key = _vault_keys()
+        blob, mac = raw[:-32], raw[-32:]
+        expected = hmac.new(mac_key, blob, hashlib.sha256).digest()
+        if not hmac.compare_digest(mac, expected):
+            return None
+        nonce, ciphertext = blob[:16], blob[16:]
+        stream = _xor_keystream(enc_key, nonce, len(ciphertext))
+        plaintext = bytes(a ^ b for a, b in zip(ciphertext, stream))
+        parsed = json.loads(plaintext.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 class LoginPayload(BaseModel):
     username: str = Field(..., min_length=1, max_length=120)
     password: str = Field(..., min_length=1, max_length=200)
@@ -616,10 +671,12 @@ def update_dashboard_credentials(payload: UpdateCredentialsPayload, request: Req
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    init_storage()
     return {
         "status": "ok",
         "timestamp": int(time.time() * 1000),
         "storageMode": get_storage_mode(),
+        "accountCount": len(list_stored_accounts()),
     }
 
 
@@ -760,6 +817,21 @@ def export_config() -> JSONResponse:
 @app.post("/api/config/import")
 def import_config(payload: ConfigImportPayload) -> dict[str, Any]:
     res = import_config_snapshot(payload.model_dump(), replace=payload.replace)
+    _clear_cache()
+    return res
+
+
+@app.get("/api/config/vault")
+def get_config_vault() -> dict[str, str]:
+    return {"vault": _encrypt_vault(export_vault_snapshot())}
+
+
+@app.post("/api/config/restore-vault")
+def post_restore_vault(payload: VaultRestorePayload) -> dict[str, Any]:
+    decoded = _decrypt_vault(payload.vault)
+    if not decoded:
+        raise HTTPException(status_code=400, detail="Saved device vault could not be verified.")
+    res = restore_vault_snapshot(decoded)
     _clear_cache()
     return res
 
