@@ -34,12 +34,15 @@ const EMPTY = [];
 const HOUR = 3_600_000;
 const number = (value) => Number(value.toFixed(2)).toLocaleString('en-IN');
 
-function EnergyHistory({ account, device, dataVersion, settings, focusDate }) {
-  const [dimension, setDimension] = useState('month');
+function EnergyHistory({ account, device, dataVersion, settings, focusDate, defaultDimension = 'day' }) {
+  const [override, setOverride] = useState(null);
   const [result, setResult] = useState(null);
   const { isLight } = useTheme();
   const todayStr = toSolarDatetimeInput(new Date()).slice(0, 10);
   const targetStr = focusDate || todayStr;
+  const syncKey = `${targetStr}:${defaultDimension}`;
+  const dimension = override?.key === syncKey ? override.dim : defaultDimension;
+  const setDimension = (dim) => setOverride({ key: syncKey, dim });
   const [reqYear, reqMonth, reqDay] = targetStr.split('-').map(Number);
   const isTodayFocus = targetStr === todayStr;
   const key = JSON.stringify([account.id, device.deviceSN, dimension, reqYear, reqMonth, reqDay]);
@@ -136,25 +139,23 @@ function EnergyHistory({ account, device, dataVersion, settings, focusDate }) {
             ? `${number(total)} kWh in reported intervals${estValue !== null ? ` · ${currency}${number(estValue)} est. value` : ''}`
             : undefined
         }
-        headerRight={
-          <select
-            id="single-energy-period"
-            name="energyPeriod"
-            className="diagnostic-select"
-            aria-label="Energy period"
-            value={dimension}
-            onChange={(event) => setDimension(event.target.value)}
-          >
+        lead={
+          <div className="plant-trace-tabs" aria-label="Energy breakdown">
             {Object.entries({
-              day: isTodayFocus ? 'Today' : `${reqDay}/${reqMonth}`,
+              day: isTodayFocus ? 'Today (hourly)' : `${reqDay}/${reqMonth} (hourly)`,
               month: isTodayFocus ? 'This month' : `${reqMonth}/${reqYear}`,
               year: isTodayFocus ? 'This year' : String(reqYear),
             }).map(([id, label]) => (
-              <option key={id} value={id}>
+              <button
+                type="button"
+                key={id}
+                aria-pressed={dimension === id}
+                onClick={() => setDimension(id)}
+              >
                 {label}
-              </option>
+              </button>
             ))}
-          </select>
+          </div>
         }
       >
         {!option && (
@@ -171,13 +172,40 @@ function EnergyHistory({ account, device, dataVersion, settings, focusDate }) {
   );
 }
 
-function PlantHistory({ account, device, dataVersion, settings, statusBadge, statusSubtext, live }) {
+function PlantHistory({ account, device, dataVersion, settings, statusBadge, statusSubtext, live, globalTime, onChangeGlobalTime }) {
   const todayStr = toSolarDatetimeInput(new Date()).slice(0, 10);
   const yesterdayStr = shiftSolarDate(todayStr, -1);
   const installDate = account?.plant?.createDate?.slice(0, 10) || '2024-01-01';
 
-  const [period, setPeriod] = useState('today');
-  const [selectedDate, setSelectedDate] = useState(todayStr);
+  const [localPeriod, setLocalPeriod] = useState('today');
+  const [localSelectedDate, setLocalSelectedDate] = useState(todayStr);
+
+  const period = globalTime
+    ? globalTime.preset === 'yesterday'
+      ? 'yesterday'
+      : globalTime.preset === 'date'
+        ? 'date'
+        : globalTime.preset === '48h' || globalTime.preset === 'recent' || globalTime.preset === '72h' || globalTime.preset === '168h'
+          ? '48h'
+          : 'today'
+    : localPeriod;
+  const selectedDate = globalTime?.focusDate || localSelectedDate;
+
+  const setPeriod = (nextPeriod) => {
+    if (onChangeGlobalTime) {
+      onChangeGlobalTime((cur) => ({ ...(cur || {}), preset: nextPeriod }));
+    } else {
+      setLocalPeriod(nextPeriod);
+    }
+  };
+  const setSelectedDate = (nextDate) => {
+    if (onChangeGlobalTime) {
+      onChangeGlobalTime((cur) => ({ ...(cur || {}), focusDate: nextDate }));
+    } else {
+      setLocalSelectedDate(nextDate);
+    }
+  };
+
   const [compareDate, setCompareDate] = useState('');
   const [rangeMode, setRangeMode] = useState('generation');
   const [result, setResult] = useState(null);
@@ -328,10 +356,13 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
   const chooseDate = (nextStr) => {
     if (!nextStr) return;
     const clamped = nextStr > todayStr ? todayStr : nextStr < installDate ? installDate : nextStr;
-    setSelectedDate(clamped);
-    if (clamped === todayStr) setPeriod('today');
-    else if (clamped === yesterdayStr) setPeriod('yesterday');
-    else setPeriod('date');
+    const nextPreset = clamped === todayStr ? 'today' : clamped === yesterdayStr ? 'yesterday' : 'date';
+    if (onChangeGlobalTime) {
+      onChangeGlobalTime((cur) => ({ ...(cur || {}), preset: nextPreset, focusDate: clamped }));
+    } else {
+      setSelectedDate(clamped);
+      setPeriod(nextPreset);
+    }
   };
 
   const recentFaults = recentFaultSummary?.key === recentKey ? recentFaultSummary.count : 0;
@@ -362,8 +393,9 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
         />
       </div>
 
-      <section className="sp-card sp-calendar-bar" aria-label="Calendar history and self-comparison controls">
+      <section className="sp-card sp-calendar-bar" aria-label="Global history and comparison time range">
         <div className="sp-calendar-group">
+          <span className="sp-compare-lbl">Global range:</span>
           <div className="plant-day-switch" aria-label="History quick window">
             {[
               ['today', 'Today', todayStr],
@@ -375,8 +407,12 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
                 key={value}
                 aria-pressed={period === value}
                 onClick={() => {
-                  setPeriod(value);
-                  setSelectedDate(dateVal);
+                  if (onChangeGlobalTime) {
+                    onChangeGlobalTime((cur) => ({ ...(cur || {}), preset: value, focusDate: dateVal }));
+                  } else {
+                    setPeriod(value);
+                    setSelectedDate(dateVal);
+                  }
                 }}
               >
                 {title}
@@ -476,6 +512,7 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
               dataVersion={dataVersion}
               settings={settings}
               focusDate={activeDayStr}
+              defaultDimension={period === '48h' ? 'month' : 'day'}
             />
             <LatestReadings account={account} device={device} />
           </div>
@@ -522,6 +559,8 @@ export default function AccountDetailView({
   dataVersion,
   onOpenSettings,
   settings,
+  globalTime,
+  onChangeGlobalTime,
 }) {
   const account = accounts.find((item) => item.id === selectedAccountId) || accounts[0];
   const devices = account?.devices || EMPTY;
@@ -647,6 +686,8 @@ export default function AccountDetailView({
           settings={settings}
           statusBadge={statusBadge}
           statusSubtext={statusSubtext}
+          globalTime={globalTime}
+          onChangeGlobalTime={onChangeGlobalTime}
         />
       ) : (
         <p className="solar-panel solar-message">

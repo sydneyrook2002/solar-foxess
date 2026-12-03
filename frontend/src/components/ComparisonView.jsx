@@ -2,7 +2,16 @@ import { useState } from 'react';
 import { CheckSquare, Plus, Square } from 'lucide-react';
 import DiagnosticsView from './DiagnosticsView';
 
-export default function ComparisonView({ accounts, settings, active, dataVersion, onSelectAccount, onOpenSettings }) {
+export default function ComparisonView({
+  accounts,
+  settings,
+  active,
+  dataVersion,
+  onSelectAccount,
+  onOpenSettings,
+  globalTime,
+  onChangeGlobalTime,
+}) {
   const [selection, setSelection] = useState(null);
   const selected = selection ? accounts.filter((a) => selection.includes(a.id)) : accounts;
 
@@ -29,7 +38,7 @@ export default function ComparisonView({ accounts, settings, active, dataVersion
               title={locked ? 'At least 2 plants must remain selected' : `Toggle ${account.name}`}
               onClick={() => togglePlant(account.id)}
             >
-              {checked ? <CheckSquare size={14} aria-hidden="true" /> : <Square size={14} aria-hidden="true" />}
+              {checked ? <CheckSquare size={15} aria-hidden="true" /> : <Square size={15} aria-hidden="true" />}
               <span>{account.name}</span>
               {account.dcCapacityKwp ? <small>{account.dcCapacityKwp} kWp</small> : null}
             </button>
@@ -68,6 +77,8 @@ export default function ComparisonView({ accounts, settings, active, dataVersion
           dataVersion={dataVersion}
           onSelectAccount={onSelectAccount}
           onOpenSettings={onOpenSettings}
+          globalTime={globalTime}
+          onChangeGlobalTime={onChangeGlobalTime}
         />
       ) : (
         <section className="sp-card">

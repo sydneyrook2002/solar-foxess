@@ -50,8 +50,8 @@ function buildRichOption(lines, unit, begin, end, color, events = [], opts = {})
       trigger: 'axis',
       valueFormatter: (value) => (value == null ? 'No sample' : `${fmt(value, 2)} ${unit}`),
     },
-    legend: lines.length > 1 ? { top: 0, left: 38 } : undefined,
-    grid: { left: 48, right: 20, top: lines.length > 1 ? 32 : 12, bottom: 26 },
+    legend: lines.length > 1 ? { top: 0, left: 16, right: 16, type: 'plain' } : undefined,
+    grid: { left: 48, right: 20, top: lines.length > 2 ? 60 : lines.length > 1 ? 42 : 12, bottom: 26 },
     xAxis: {
       type: 'time',
       min: begin,
@@ -345,7 +345,7 @@ export default function ElectricalHistoryPanel({
             onTimeSelect={onSelectTime}
             cursorTimestamp={selectedTime}
             heightClass="diagnostic-detail-plot"
-            headerRight={<StatPills stats={stats} unit={unit} digits={digits} />}
+            lead={<StatPills stats={stats} unit={unit} digits={digits} />}
           />
         ))}
         {!hasAny && <p className="solar-message">No inverter sensor history in this window.</p>}

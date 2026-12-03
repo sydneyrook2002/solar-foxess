@@ -11,6 +11,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { getAuthSession, getEncryptedVault, getOverview, logoutDashboard, restoreEncryptedVault } from './api';
+import { toSolarDatetimeInput } from './solarTime';
 import { ThemeContext } from './theme';
 import AccountDetailView from './components/AccountDetailView';
 import ComparisonView from './components/ComparisonView';
@@ -30,6 +31,11 @@ export default function App() {
   const [error, setError] = useState('');
   const [backgroundError, setBackgroundError] = useState('');
   const [selectedAccountId, setSelectedAccountId] = useState('');
+  const [globalTime, setGlobalTime] = useState(() => ({
+    preset: 'today',
+    focusDate: toSolarDatetimeInput(new Date()).slice(0, 10),
+    customRange: null,
+  }));
   const pending = useRef(false);
   const lastRequest = useRef(0);
   const vaultRestoreTried = useRef(false);
@@ -276,6 +282,8 @@ export default function App() {
                   settings={settings}
                   dataVersion={overview?.fetchedAt}
                   onOpenSettings={() => openView('settings')}
+                  globalTime={globalTime}
+                  onChangeGlobalTime={setGlobalTime}
                 />
               )}
               {comparisonOpened && (
@@ -287,6 +295,8 @@ export default function App() {
                     dataVersion={overview?.fetchedAt}
                     onSelectAccount={handleSelectAccount}
                     onOpenSettings={() => openView('settings')}
+                    globalTime={globalTime}
+                    onChangeGlobalTime={setGlobalTime}
                   />
                 </div>
               )}

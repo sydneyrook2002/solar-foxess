@@ -96,7 +96,7 @@ function tuneChart(option, isLight, description) {
       query: { maxWidth: 460 },
       option: {
         xAxis: mapAxis(option.xAxis, (axis) => ({
-          splitNumber: 4,
+          splitNumber: axis?.type === 'category' ? undefined : 3,
           axisLabel: { ...axis.axisLabel, fontSize: 11, hideOverlap: true },
           nameTextStyle: { fontSize: 11 },
         })),
@@ -223,13 +223,13 @@ export function ChartCard({
       <div className="solar-chart-card">
         {headerLeft && lead}
         <div className="solar-chart-header">
-          <div className={headerLeft ? 'sr-only' : 'flex items-center gap-2.5'}>
+          <div className={headerLeft ? 'sr-only' : 'solar-chart-header-main'}>
             {Icon && (
               <div className="solar-chart-icon">
                 <Icon className="h-4 w-4" />
               </div>
             )}
-            <div>
+            <div className="solar-chart-title-wrap">
               <h3>{title}</h3>
               {subtitle && <p className="solar-chart-description">{subtitle}</p>}
             </div>

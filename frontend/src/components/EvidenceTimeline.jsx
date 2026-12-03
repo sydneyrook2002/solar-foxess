@@ -70,11 +70,12 @@ function useFaults(plants, begin, end, autoLoad = false) {
 
 function makeOption(lines, unit, begin, end, guide, color, faults = EMPTY, options = {}) {
   if (!lines.length) return null;
+  const topPad = options.labelled ? 9 : lines.length > 2 ? 62 : 42;
   return {
     color,
     tooltip: { trigger: 'axis', valueFormatter: (value) => value == null ? 'No sample' : `${number(value)} ${unit}` },
     legend: options.labelled ? undefined : { top: 0, left: 16, right: 16, type: 'plain' },
-    grid: { left: 47, right: 31, top: options.labelled ? 9 : 42, bottom: 26 },
+    grid: { left: 47, right: 31, top: topPad, bottom: 26 },
     xAxis: { type: 'time', min: begin, max: end,
       axisLabel: { formatter: options.clock ? formatSolarClock : formatSolarTime, showMinLabel: true, showMaxLabel: true },
       splitLine: { show: false } },
@@ -264,16 +265,41 @@ export default function EvidenceTimeline({
     if (!comparison || !Number.isFinite(time)) return [];
     return plants.map((plant, idx) => {
       const row = plant.rows.find((r) => r.timestamp === time);
-      const nearFault = events.find((ev) => ev.name === plant.name && Math.abs(ev.timestamp - time) <= 600_000);
+      const nearFaults = events
+        .filter((ev) => ev.name === plant.name && Math.abs(ev.timestamp - time) <= 1_800_000)
+        .sort((a, b) => Math.abs(a.timestamp - time) - Math.abs(b.timestamp - time));
+      const nearFault = nearFaults[0] || null;
+      const deltaMin = nearFault ? Math.round((nearFault.timestamp - time) / 60_000) : null;
+      const relTime =
+        deltaMin == null
+          ? null
+          : deltaMin === 0
+            ? 'at this reading'
+            : deltaMin > 0
+              ? `${deltaMin} min after this reading`
+              : `${Math.abs(deltaMin)} min before this reading`;
+      const dcKw = row ? dcPower(row) : null;
+      const acKw = row ? acPower(row) : null;
+      const missingReading = !row || (dcKw === null && acKw === null);
+      const reportedZero = !missingReading && (acKw === 0 || (acKw != null && acKw <= 0.02)) && !nearFault;
+
       return {
         name: plant.name,
         color: colorMap?.[plant.name] || palette[idx % palette.length],
-        dcKw: row ? dcPower(row) : null,
+        missingReading,
+        reportedZero,
+        dcKw,
         pvAmps: row ? readingNumber(row.pv1Current) : null,
         pvVolts: row ? readingNumber(row.pv1Volt) : null,
-        acKw: row ? acPower(row) : null,
+        acKw,
         gridVolts: row ? readingNumber(row.RVolt) : null,
-        fault: nearFault ? `${nearFault.message}${nearFault.code ? ` (${nearFault.code})` : ''}` : null,
+        fault: nearFault
+          ? {
+              label: `${nearFault.message}${nearFault.code ? ` (${nearFault.code})` : ''}`,
+              relTime,
+              ts: nearFault.timestamp,
+            }
+          : null,
       };
     });
   }, [comparison, time, plants, events, colorMap, palette]);
@@ -292,34 +318,94 @@ export default function EvidenceTimeline({
           ? faultReadingContext(plants, currentEvents[0]) : powerFinding(primary.rows, primaryIndex)}</p>}
 
         {comparison && pairedTimestampRows.length > 0 ? (
-          <div className="sp-dip-table-wrap">
-            <table className="sp-dip-table">
-              <thead>
-                <tr>
-                  <th>Plant</th>
-                  <th>PV DC</th>
-                  <th>PV1 A</th>
-                  <th>PV1 V</th>
-                  <th>AC</th>
-                  <th>Grid V</th>
-                  <th>Recorded fault</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pairedTimestampRows.map((row) => (
-                  <tr key={row.name}>
-                    <td><span className="sp-rank-dot" style={{ background: row.color }} />{row.name}</td>
-                    <td>{row.dcKw != null ? `${number(row.dcKw)} kW` : '—'}</td>
-                    <td>{row.pvAmps != null ? `${number(row.pvAmps)} A` : '—'}</td>
-                    <td>{row.pvVolts != null ? `${Math.round(row.pvVolts)} V` : '—'}</td>
-                    <td>{row.acKw != null ? `${number(row.acKw)} kW` : '—'}</td>
-                    <td className={row.gridVolts >= guide ? 'sp-text-warn' : ''}>{row.gridVolts != null && row.gridVolts > 0 ? `${Math.round(row.gridVolts)} V` : '—'}</td>
-                    <td>{row.fault ? <span className="sp-text-warn">{row.fault}</span> : (replies ? 'None logged' : 'Unchecked')}</td>
+          <>
+            <div className="sp-dip-table-wrap">
+              <table className="sp-dip-table">
+                <thead>
+                  <tr>
+                    <th>Plant</th>
+                    <th>PV DC</th>
+                    <th>PV1 A</th>
+                    <th>PV1 V</th>
+                    <th>AC</th>
+                    <th>Grid V</th>
+                    <th>Status / Fault</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {pairedTimestampRows.map((row) => (
+                    <tr key={row.name}>
+                      <td><span className="sp-rank-dot" style={{ background: row.color }} />{row.name}</td>
+                      <td>{row.missingReading ? <small className="sp-muted-tag">No reading</small> : row.dcKw != null ? `${number(row.dcKw)} kW` : '—'}</td>
+                      <td>{row.missingReading ? '—' : row.pvAmps != null ? `${number(row.pvAmps)} A` : '—'}</td>
+                      <td>{row.missingReading ? '—' : row.pvVolts != null ? `${Math.round(row.pvVolts)} V` : '—'}</td>
+                      <td>{row.missingReading ? <small className="sp-muted-tag">No reading</small> : row.acKw != null ? `${number(row.acKw)} kW` : '—'}</td>
+                      <td className={row.gridVolts >= guide ? 'sp-text-warn' : ''}>{row.gridVolts != null && row.gridVolts > 0 ? `${Math.round(row.gridVolts)} V` : '—'}</td>
+                      <td>
+                        {row.fault ? (
+                          <button
+                            type="button"
+                            className="sp-fault-jump-link"
+                            onClick={() => select(row.fault.ts, true)}
+                          >
+                            {row.fault.label} · {row.fault.relTime}
+                          </button>
+                        ) : row.missingReading ? (
+                          <span className="sp-muted-tag">No reading</span>
+                        ) : row.reportedZero ? (
+                          <span className="sp-muted-tag">Reported 0 kW ({replies ? 'no fault' : 'faults unchecked'})</span>
+                        ) : (
+                          replies ? 'None logged' : 'Faults unchecked'
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="sp-dip-mobile-list">
+              {pairedTimestampRows.map((row) => (
+                <div className="sp-dip-mobile-card" key={`mob-${row.name}`}>
+                  <div className="sp-dip-mob-head">
+                    <span><span className="sp-rank-dot" style={{ background: row.color }} /><strong>{row.name}</strong></span>
+                    {row.fault ? (
+                      <button
+                        type="button"
+                        className="sp-pill sp-pill-warn sp-fault-jump-btn"
+                        onClick={() => select(row.fault.ts, true)}
+                      >
+                        {row.fault.label} · {row.fault.relTime}
+                      </button>
+                    ) : (
+                      <span className="sp-pill">
+                        {row.missingReading
+                          ? 'No reading'
+                          : row.reportedZero
+                            ? `Reported 0 kW (${replies ? 'no fault' : 'unchecked'})`
+                            : replies
+                              ? 'No fault logged'
+                              : 'Faults unchecked'}
+                      </span>
+                    )}
+                  </div>
+                  <dl className="sp-dip-mob-grid">
+                    <div><dt>PV input</dt><dd>{row.missingReading ? 'No reading' : row.dcKw != null ? `${number(row.dcKw)} kW` : '—'}</dd></div>
+                    <div><dt>AC output</dt><dd>{row.missingReading ? 'No reading' : row.acKw != null ? `${number(row.acKw)} kW` : '—'}</dd></div>
+                    <div><dt>Grid voltage</dt><dd className={row.gridVolts >= guide ? 'sp-text-warn' : ''}>{row.gridVolts != null && row.gridVolts > 0 ? `${Math.round(row.gridVolts)} V` : '—'}</dd></div>
+                  </dl>
+                  {(row.pvAmps != null || row.pvVolts != null) && (
+                    <details className="sp-dip-more">
+                      <summary>More readings (PV1 voltage / current)</summary>
+                      <div className="sp-dip-more-vals">
+                        <span>PV1 voltage: <b>{row.pvVolts != null ? `${Math.round(row.pvVolts)} V` : '—'}</b></span>
+                        <span>PV1 current: <b>{row.pvAmps != null ? `${number(row.pvAmps)} A` : '—'}</b></span>
+                      </div>
+                    </details>
+                  )}
+                </div>
+              ))}
+            </div>
+          </>
         ) : (
           <>
             {plants.map((plant) => {

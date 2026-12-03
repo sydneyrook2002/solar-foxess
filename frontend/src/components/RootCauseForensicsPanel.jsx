@@ -84,7 +84,7 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
         valueFormatter: (v) => (v == null ? '—' : `${fmt(v, ch.id === 'pvVolt' ? 0 : 2)} ${ch.unit}`),
       },
       legend: { top: 0, left: 16, right: 16, type: 'plain' },
-      grid: { left: 48, right: 16, top: 44, bottom: 26 },
+      grid: { left: 48, right: 16, top: orderedNames.length > 2 ? 64 : 44, bottom: 26 },
       xAxis: { type: 'category', data: labels },
       yAxis: {
         type: 'value',
@@ -256,44 +256,51 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
         })}
       </div>
 
-      {/* Interactive Forensic Charts: Solar Day Profile + Monthly Drift */}
-      <div className="sp-forensic-charts">
-        <ChartCard
-          title={`Solar day shape (06:00–18:00) · ${activeHourChannel.label}`}
-          subtitle="Hourly average across window — spots morning shade vs afternoon drop vs tilt"
-          icon={Clock}
-          option={hourlyOption}
-          heightClass="sp-forensic-plot"
-          lead={
-            <div className="plant-trace-tabs" aria-label="Hourly forensic channel">
-              {HOUR_CHANNELS.map(({ id, label, icon: Icon }) => (
-                <button
-                  type="button"
-                  key={id}
-                  aria-pressed={hourMetric === id}
-                  onClick={() => setHourMetric(id)}
-                >
-                  <Icon size={14} aria-hidden="true" /> {label}
-                </button>
-              ))}
-            </div>
-          }
-        />
+      {/* Interactive Forensic Chart synced to Global Compare Range */}
+      <ChartCard
+        title={`Solar day shape (06:00–18:00) · ${activeHourChannel.label}`}
+        subtitle="Hourly average across global window — spots morning shade vs afternoon drop vs tilt"
+        icon={Clock}
+        option={hourlyOption}
+        heightClass="sp-forensic-plot"
+        lead={
+          <div className="plant-trace-tabs" aria-label="Hourly forensic channel">
+            {HOUR_CHANNELS.map(({ id, label, icon: Icon }) => (
+              <button
+                type="button"
+                key={id}
+                aria-pressed={hourMetric === id}
+                onClick={() => setHourMetric(id)}
+              >
+                <Icon size={14} aria-hidden="true" /> {label}
+              </button>
+            ))}
+          </div>
+        }
+      />
 
-        <ChartCard
-          title={`Monthly yield history (${monthlyData?.year || 2026})`}
-          subtitle="Reveals whether plants were equal at installation or drifted gradually from dust/shading"
-          icon={CalendarRange}
-          option={monthlyOption}
-          heightClass="sp-forensic-plot"
-        >
-          {!monthlyOption && (
-            <p className="solar-message diagnostic-empty">
-              {monthlyRes?.error ? 'Monthly comparison report is temporarily unavailable.' : 'Loading multi-month energy history…'}
-            </p>
-          )}
-        </ChartCard>
-      </div>
+      {/* Long-Term Archive (not scoped to short Compare window) */}
+      <details className="solar-disclosure sp-hypotheses-box">
+        <summary>
+          <CalendarRange size={15} aria-hidden="true" />
+          <span>Long-term seasonal archive · Monthly yield history ({monthlyData?.year || 2026}, all months)</span>
+        </summary>
+        <div style={{ marginTop: 10 }}>
+          <ChartCard
+            title={`Monthly yield history (${monthlyData?.year || 2026})`}
+            subtitle="Full-year multi-month archive — shows whether plants started equal or drifted over seasons"
+            icon={CalendarRange}
+            option={monthlyOption}
+            heightClass="sp-forensic-plot"
+          >
+            {!monthlyOption && (
+              <p className="solar-message diagnostic-empty">
+                {monthlyRes?.error ? 'Monthly comparison report is temporarily unavailable.' : 'Loading multi-month energy history…'}
+              </p>
+            )}
+          </ChartCard>
+        </div>
+      </details>
 
       {/* Scientific Hypothesis Checks */}
       {hypotheses.length > 0 && (
