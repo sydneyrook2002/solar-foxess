@@ -225,53 +225,70 @@ def fetch_hourly_solar_weather(
         params["azimuth"] = om_az
 
     payload: dict[str, Any] | None = None
-    try:
-        raw = _http_get_json(endpoint, params, timeout=6.0)
-        hourly = raw.get("hourly") or {}
-        times = hourly.get("time") or []
-        ghi = hourly.get("shortwave_radiation") or []
-        gti = hourly.get("global_tilted_irradiance") or []
-        direct = hourly.get("direct_radiation") or []
-        diffuse = hourly.get("diffuse_radiation") or []
-        clouds = hourly.get("cloud_cover") or []
-        temps = hourly.get("temperature_2m") or []
-
-        hours: list[dict[str, Any]] = []
-        for idx, t_str in enumerate(times):
-            # Format: YYYY-MM-DDTHH:MM
-            if not isinstance(t_str, str) or len(t_str) < 16:
-                continue
-            ghi_v = float(ghi[idx]) if idx < len(ghi) and ghi[idx] is not None else None
-            gti_v = float(gti[idx]) if use_tilted and idx < len(gti) and gti[idx] is not None else None
-            hours.append({
-                "isoHour": t_str.replace("T", " "),
-                "date": t_str[:10],
-                "hour": int(t_str[11:13]),
-                "ghiWm2": ghi_v,
-                "gtiWm2": gti_v if gti_v is not None else ghi_v,
-                "tilted": bool(use_tilted and gti_v is not None),
-                "directWm2": float(direct[idx]) if idx < len(direct) and direct[idx] is not None else None,
-                "diffuseWm2": float(diffuse[idx]) if idx < len(diffuse) and diffuse[idx] is not None else None,
-                "cloudPct": float(clouds[idx]) if idx < len(clouds) and clouds[idx] is not None else None,
-                "tempC": float(temps[idx]) if idx < len(temps) and temps[idx] is not None else None,
-            })
-
-        payload = {
-            "source": "Open-Meteo",
-            "location": geo,
-            "tiltedPlane": use_tilted,
-            "tiltDeg": tilt_val if use_tilted else None,
-            "compassFacingDeg": compass_facing_deg if use_tilted else None,
-            "gridLatitude": raw.get("latitude"),
-            "gridLongitude": raw.get("longitude"),
-            "elevationM": raw.get("elevation"),
-            "startDate": b_str,
-            "endDate": e_str,
-            "hours": hours,
+    attempts: list[tuple[dict[str, Any], bool]] = [(params, use_tilted)]
+    if use_tilted:
+        fallback_params = {
+            "latitude": geo["latitude"],
+            "longitude": geo["longitude"],
+            "hourly": hourly_fields,
+            "start_date": b_str,
+            "end_date": e_str,
+            "timezone": "Asia/Kolkata",
         }
-    except Exception:
-        payload = None
+        attempts.append((fallback_params, False))
+    else:
+        attempts.append((params, False))
 
-    with _lock:
-        _wx_cache[cache_key] = (now, payload)
+    for req_params, req_tilted in attempts:
+        try:
+            raw = _http_get_json(endpoint, req_params, timeout=9.0)
+            hourly = raw.get("hourly") or {}
+            times = hourly.get("time") or []
+            ghi = hourly.get("shortwave_radiation") or []
+            gti = hourly.get("global_tilted_irradiance") or []
+            direct = hourly.get("direct_radiation") or []
+            diffuse = hourly.get("diffuse_radiation") or []
+            clouds = hourly.get("cloud_cover") or []
+            temps = hourly.get("temperature_2m") or []
+
+            hours: list[dict[str, Any]] = []
+            for idx, t_str in enumerate(times):
+                if not isinstance(t_str, str) or len(t_str) < 16:
+                    continue
+                ghi_v = float(ghi[idx]) if idx < len(ghi) and ghi[idx] is not None else None
+                gti_v = float(gti[idx]) if req_tilted and idx < len(gti) and gti[idx] is not None else None
+                hours.append({
+                    "isoHour": t_str.replace("T", " "),
+                    "date": t_str[:10],
+                    "hour": int(t_str[11:13]),
+                    "ghiWm2": ghi_v,
+                    "gtiWm2": gti_v if gti_v is not None else ghi_v,
+                    "tilted": bool(req_tilted and gti_v is not None),
+                    "directWm2": float(direct[idx]) if idx < len(direct) and direct[idx] is not None else None,
+                    "diffuseWm2": float(diffuse[idx]) if idx < len(diffuse) and diffuse[idx] is not None else None,
+                    "cloudPct": float(clouds[idx]) if idx < len(clouds) and clouds[idx] is not None else None,
+                    "tempC": float(temps[idx]) if idx < len(temps) and temps[idx] is not None else None,
+                })
+
+            if hours:
+                payload = {
+                    "source": "Open-Meteo",
+                    "location": geo,
+                    "tiltedPlane": req_tilted,
+                    "tiltDeg": tilt_val if req_tilted else None,
+                    "compassFacingDeg": compass_facing_deg if req_tilted else None,
+                    "gridLatitude": raw.get("latitude"),
+                    "gridLongitude": raw.get("longitude"),
+                    "elevationM": raw.get("elevation"),
+                    "startDate": b_str,
+                    "endDate": e_str,
+                    "hours": hours,
+                }
+                break
+        except Exception:
+            payload = None
+
+    if payload is not None:
+        with _lock:
+            _wx_cache[cache_key] = (now, payload)
     return payload

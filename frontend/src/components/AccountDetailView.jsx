@@ -352,22 +352,26 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
     return best;
   }, [rows, todayWindow.begin, todayWindow.end]);
 
+  const [wxRetryTick, setWxRetryTick] = useState(0);
   const wxDay = period === 'today' ? todayStr : period === 'yesterday' ? yesterdayStr : selectedDate;
-  const wxKey = JSON.stringify([account.id, period, wxDay, dataVersion, account.arraySpec, account.dcCapacityKwp]);
+  const wxKey = JSON.stringify([account.id, period, wxDay, dataVersion, account.arraySpec, account.dcCapacityKwp, wxRetryTick]);
   useEffect(() => {
     let cancelled = false;
-    const opts = period === '48h' ? { hours: 48 } : { startDate: wxDay, endDate: wxDay };
+    const opts = {
+      ...(period === '48h' ? { hours: 48 } : { startDate: wxDay, endDate: wxDay }),
+      ...(wxRetryTick > 0 ? { refresh: true } : {}),
+    };
     getAccountWeather(account.id, opts)
       .then((data) => {
         if (!cancelled) setWeatherState({ key: wxKey, data });
       })
       .catch(() => {
-        if (!cancelled) setWeatherState({ key: wxKey, data: null });
+        if (!cancelled) setWeatherState({ key: wxKey, data: { available: false } });
       });
     return () => {
       cancelled = true;
     };
-  }, [account.id, period, wxDay, wxKey]);
+  }, [account.id, period, wxDay, wxKey, wxRetryTick]);
 
   const weatherSummary = weatherState?.key === wxKey ? weatherState.data : null;
 
@@ -517,6 +521,31 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
           settings={settings}
           onChangeCompareDate={setCompareDate}
         />
+      )}
+
+      {weatherSummary && !weatherSummary.available && (
+        <section className="sp-card sp-overview-weather" aria-label="Local outdoor sunlight unavailable">
+          <div className="sp-flow-head">
+            <div>
+              <h2 className="sp-card-title">
+                <Sun size={16} aria-hidden="true" /> Outdoor sunlight &amp; Open-Meteo estimate unavailable
+              </h2>
+              <p className="sp-muted-line">
+                Could not reach Open-Meteo sky irradiance for this window or site location yet.
+              </p>
+            </div>
+            <div className="sp-flow-badges">
+              <button type="button" className="solar-button" onClick={() => setWxRetryTick((n) => n + 1)}>
+                Retry weather
+              </button>
+              {onOpenSettings && (
+                <button type="button" className="solar-button" onClick={onOpenSettings}>
+                  <Edit3 size={13} aria-hidden="true" /> Pin roof &amp; angle
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
       )}
 
       {weatherSummary?.available && (

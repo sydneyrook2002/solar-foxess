@@ -211,25 +211,25 @@ export default function EvidenceTimeline({
       { name: plants.length > 1 ? `${plant.name} DC` : 'PV input', lineColor: colorMap?.[plant.name], data: historyLine(plant.rows, dcPower), dashed: true },
     ].filter(({ data }) => data.some(([timestamp, value]) => timestamp >= begin && timestamp <= end && value !== null)));
   }, [plants, begin, end, comparison, cmpPowerMode, colorMap]);
-  const expectedLine = useMemo(() => {
-    if (comparison || !Array.isArray(weatherHourly) || !weatherHourly.length) return null;
-    const pts = weatherHourly
-      .map((item) => {
-        if (!item?.isoHour || item.expectedKw == null) return null;
-        // Open-Meteo hourly solar represents the preceding hour average; plot at midpoint (-30 min)
-        const ts = Date.parse(`${item.isoHour.replace(' ', 'T')}:00+05:30`) - 1_800_000;
-        if (!Number.isFinite(ts) || ts < begin || ts > end) return null;
-        return [ts, item.expectedKw];
-      })
-      .filter(Boolean);
-    if (!pts.length) return null;
-    return {
-      name: 'Expected (~78% PR)',
-      data: pts,
-      dashed: true,
-      lineColor: '#94a3b8',
-    };
-  }, [comparison, weatherHourly, begin, end]);
+  const [expectedAcLine, expectedDcLine] = useMemo(() => {
+    if (comparison || !Array.isArray(weatherHourly) || !weatherHourly.length) return [null, null];
+    const expColor = isLight ? '#475569' : '#e2e8f0';
+    const acPts = [];
+    const dcPts = [];
+    for (const item of weatherHourly) {
+      if (!item?.isoHour || item.expectedKw == null) continue;
+      // Open-Meteo hourly solar represents the preceding hour average; plot at midpoint (-30 min)
+      const ts = Date.parse(`${item.isoHour.replace(' ', 'T')}:00+05:30`) - 1_800_000;
+      if (!Number.isFinite(ts) || ts < begin || ts > end) continue;
+      acPts.push([ts, item.expectedKw]);
+      dcPts.push([ts, Math.round((item.expectedKw / 0.95) * 1000) / 1000]);
+    }
+    if (!acPts.length) return [null, null];
+    return [
+      { name: 'Expected (~78% PR)', data: acPts, dashed: true, lineColor: expColor },
+      { name: 'Expected (~82% DC)', data: dcPts, dashed: true, lineColor: expColor },
+    ];
+  }, [comparison, weatherHourly, begin, end, isLight]);
 
   const palette = useMemo(() => isLight ? ['#a55b08', '#7955a8', '#00728e', '#28765c'] : ['#ffc264', '#c8abff', '#55d4ef', '#72d7ab'], [isLight]);
   const [mainOption, dcOption] = useMemo(() => {
@@ -237,20 +237,33 @@ export default function EvidenceTimeline({
       const cmpPalette = mainLines.map((l, idx) => l.lineColor || palette[idx % palette.length]);
       return [makeOption(mainLines, 'kW', begin, end, null, cmpPalette, events, { clock: end - begin <= 24 * HOUR }), null];
     }
+    const expColor = isLight ? '#475569' : '#e2e8f0';
     const baseAcLines = mainLines.filter((line) => !line.dashed);
-    const acLines = showExpected && expectedLine && baseAcLines.length
-      ? [...baseAcLines, expectedLine]
+    const acLines = showExpected && expectedAcLine && baseAcLines.length
+      ? [...baseAcLines, expectedAcLine]
       : baseAcLines;
-    const dcLines = mainLines.filter((line) => line.dashed).map((line) => ({ ...line, dashed: false }));
-    const max = [...mainLines, ...(showExpected && expectedLine ? [expectedLine] : [])]
+    const baseDcLines = mainLines.filter((line) => line.dashed).map((line) => ({ ...line, dashed: false }));
+    const dcLines = showExpected && expectedDcLine && baseDcLines.length
+      ? [...baseDcLines, expectedDcLine]
+      : baseDcLines;
+    const max = [...mainLines, ...(showExpected && expectedDcLine ? [expectedDcLine] : [])]
       .reduce((value, series) => series.data.reduce((peak, [, point]) => Math.max(peak, point ?? 0), value), 0);
-    const options = { labelled: acLines.length <= 1, clock: end - begin <= 24 * HOUR, powerMax: Math.max(1, Math.ceil(max)) };
+    const clock = end - begin <= 24 * HOUR;
+    const powerMax = Math.max(1, Math.ceil(max));
     const empty = { name: 'Inverter AC', data: [[begin, null], [end, null]] };
     return [
-      makeOption(acLines.length ? acLines : [empty], 'kW', begin, end, null, [palette[2], '#94a3b8'], events, options),
-      makeOption(dcLines, 'kW', begin, end, null, [palette[0]], EMPTY, { ...options, labelled: true }),
+      makeOption(acLines.length ? acLines : [empty], 'kW', begin, end, null, [palette[2], expColor], events, {
+        labelled: acLines.length <= 1,
+        clock,
+        powerMax,
+      }),
+      makeOption(dcLines, 'kW', begin, end, null, [palette[0], expColor], EMPTY, {
+        labelled: dcLines.length <= 1,
+        clock,
+        powerMax,
+      }),
     ];
-  }, [mainLines, comparison, begin, end, palette, events, showExpected, expectedLine]);
+  }, [mainLines, comparison, begin, end, palette, events, showExpected, expectedAcLine, expectedDcLine, isLight]);
   const views = useMemo(() => Object.entries(CHANNELS).map(([id, [label, channels]]) => ({
     id, label, graphs: channels.map(([title, unit, expression]) => {
       const lines = fieldLines(plants, expression, colorMap);
@@ -505,20 +518,20 @@ export default function EvidenceTimeline({
                 <Activity size={14} aria-hidden="true" /> Inverter AC output (kW)
               </button>
             </div>
-          ) : ((traces.length > 1 || expectedLine) && <div className="plant-trace-tabs" aria-label="Chart measurement">
+          ) : ((traces.length > 1 || expectedAcLine) && <div className="plant-trace-tabs" aria-label="Chart measurement">
             {traces.map(({ id, label, icon: Icon }) => (
               <button type="button" key={id} aria-pressed={currentTrace.id === id} onClick={() => setTrace(id)}>
                 <Icon size={15} aria-hidden="true" /> {label}
               </button>
             ))}
-            {expectedLine && currentTrace?.id === 'ac' && (
+            {expectedAcLine && (currentTrace?.id === 'ac' || currentTrace?.id === 'dc') && (
               <button
                 type="button"
                 aria-pressed={showExpected}
                 onClick={() => setShowExpected((v) => !v)}
-                title="Toggle Open-Meteo expected rooftop AC (~78% PR)"
+                title="Toggle Open-Meteo expected rooftop curve"
               >
-                <Sun size={14} aria-hidden="true" /> Expected (~78%)
+                <Sun size={14} aria-hidden="true" /> {currentTrace?.id === 'dc' ? 'Expected (~82%)' : 'Expected (~78%)'}
               </button>
             )}
           </div>)}>

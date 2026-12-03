@@ -1078,7 +1078,9 @@ def get_account_weather(
         end_ms=end_ms,
         today_generation_kwh=today_gen if begin_dt.date() == end_dt.date() == datetime.now(SOLAR_TIMEZONE).date() else None,
     )
-    return _set_cached(cache_key, summary or {"available": False, "siteProfile": profile})
+    if summary and summary.get("available"):
+        return _set_cached(cache_key, summary)
+    return summary or {"available": False, "siteProfile": profile}
 
 
 @app.get("/api/accounts/{account_id}/devices/{sn}/faults")
@@ -1604,4 +1606,4 @@ if FRONTEND_DIST_DIR.is_dir():
             and FRONTEND_DIST_DIR.resolve() in candidate.parents
         ):
             return FileResponse(candidate)
-        return FileResponse(FRONTEND_DIST_DIR / "index.html")
+        return FileResponse(FRONTEND_DIST_DIR / "index.html", headers={"Cache-Control": "no-store"})
