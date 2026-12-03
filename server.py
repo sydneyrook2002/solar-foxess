@@ -22,9 +22,17 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from analytics import SOLAR_TIMEZONE, compute_diagnostics, diagnostic_variables, export_timeline_csv, parse_array_spec
+from analytics import (
+    SOLAR_TIMEZONE,
+    compute_diagnostics,
+    diagnostic_variables,
+    export_timeline_csv,
+    parse_array_spec,
+    resolve_site_profile,
+    summarize_single_plant_weather,
+)
 from foxess_client import FoxESSClient, FoxESSError
-from weather_client import fetch_hourly_solar_weather
+from weather_client import fetch_hourly_solar_weather, resolve_location_query
 from storage import (
     StoredAccount,
     create_stored_account,
@@ -226,6 +234,7 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         "baseUrl": acc.base_url,
         "dcCapacityKwp": acc.dc_capacity_kwp,
         "arraySpec": acc.array_spec,
+        "siteMeta": acc.site_meta,
         "keyPreview": acc.key_preview,
         "status": "ok",
         "error": None,
@@ -455,8 +464,10 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         if isinstance(cap_val, (int, float)) and cap_val > 0:
             plant_dc_kwp = float(cap_val)
 
-    parsed_spec = parse_array_spec(acc.array_spec)
-    effective_dc_kwp = acc.dc_capacity_kwp or plant_dc_kwp or parsed_spec.get("specCapacityKwp")
+    site_prof = resolve_site_profile(acc.site_meta, acc.array_spec)
+    effective_dc_kwp = acc.dc_capacity_kwp or plant_dc_kwp or site_prof.get("specCapacityKwp")
+    if site_prof.get("specCapacityKwp") and acc.dc_capacity_kwp is None:
+        effective_dc_kwp = site_prof["specCapacityKwp"]
     if effective_dc_kwp:
         account_data["dcCapacityKwp"] = effective_dc_kwp
         account_data["totals"]["dcCapacityKwp"] = effective_dc_kwp
@@ -499,6 +510,7 @@ class AccountPayload(BaseModel):
     baseUrl: str = Field("https://www.foxesscloud.com")
     dcCapacityKwp: float | None = Field(None, gt=0)
     arraySpec: str | None = Field(None, max_length=200)
+    siteMeta: dict[str, Any] | None = None
 
 
 class AccountUpdatePayload(BaseModel):
@@ -509,6 +521,12 @@ class AccountUpdatePayload(BaseModel):
     clearDcCapacity: bool = False
     arraySpec: str | None = Field(None, max_length=200)
     clearArraySpec: bool = False
+    siteMeta: dict[str, Any] | None = None
+    clearSiteMeta: bool = False
+
+
+class LocationResolvePayload(BaseModel):
+    query: str = Field(..., min_length=2, max_length=500)
 
 
 class AccountTestPayload(BaseModel):
@@ -688,22 +706,29 @@ def health() -> dict[str, Any]:
     }
 
 
+def _serialize_account_summary(acc: AccountConfig) -> dict[str, Any]:
+    return {
+        "id": acc.id,
+        "name": acc.name,
+        "baseUrl": acc.base_url,
+        "dcCapacityKwp": acc.dc_capacity_kwp,
+        "arraySpec": acc.array_spec,
+        "siteMeta": acc.site_meta,
+        "keyPreview": acc.key_preview,
+    }
+
+
 @app.get("/api/accounts")
 def list_accounts() -> dict[str, Any]:
-    accounts = load_accounts()
-    return {
-        "accounts": [
-            {
-                "id": a.id,
-                "name": a.name,
-                "baseUrl": a.base_url,
-                "dcCapacityKwp": a.dc_capacity_kwp,
-                "arraySpec": a.array_spec,
-                "keyPreview": a.key_preview,
-            }
-            for a in accounts
-        ]
-    }
+    return {"accounts": [_serialize_account_summary(a) for a in load_accounts()]}
+
+
+@app.post("/api/location/resolve")
+def resolve_location(payload: LocationResolvePayload) -> dict[str, Any]:
+    res = resolve_location_query(payload.query)
+    if not res:
+        raise HTTPException(status_code=422, detail="Could not find coordinates for that link, coordinate pair, or town.")
+    return {"ok": True, **res}
 
 
 @app.post("/api/accounts/test")
@@ -758,16 +783,10 @@ def add_account(payload: AccountPayload) -> dict[str, Any]:
         base_url=payload.baseUrl,
         dc_capacity_kwp=payload.dcCapacityKwp,
         array_spec=payload.arraySpec,
+        site_meta=payload.siteMeta,
     )
     _clear_cache()
-    return {
-        "id": created.id,
-        "name": created.name,
-        "baseUrl": created.base_url,
-        "dcCapacityKwp": created.dc_capacity_kwp,
-        "arraySpec": created.array_spec,
-        "keyPreview": created.key_preview,
-    }
+    return _serialize_account_summary(created)
 
 
 @app.put("/api/accounts/{account_id}")
@@ -781,18 +800,13 @@ def edit_account(account_id: str, payload: AccountUpdatePayload) -> dict[str, An
         clear_dc_capacity=payload.clearDcCapacity,
         array_spec=payload.arraySpec,
         clear_array_spec=payload.clearArraySpec,
+        site_meta=payload.siteMeta,
+        clear_site_meta=payload.clearSiteMeta,
     )
     if not updated:
         raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
     _clear_cache()
-    return {
-        "id": updated.id,
-        "name": updated.name,
-        "baseUrl": updated.base_url,
-        "dcCapacityKwp": updated.dc_capacity_kwp,
-        "arraySpec": updated.array_spec,
-        "keyPreview": updated.key_preview,
-    }
+    return _serialize_account_summary(updated)
 
 
 @app.delete("/api/accounts/{account_id}")
@@ -967,6 +981,104 @@ def get_device_history(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return _set_cached(cache_key, {"hours": hours, "begin": begin_ms, "end": end_ms, "data": data})
+
+
+def _fleet_weather_fallback(acc_list: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, float | None, float | None, str | None]:
+    """Find best fleet location fallback from any pinned plant coordinates or FoxESS plant address."""
+    for a in acc_list:
+        prof = resolve_site_profile(a.get("siteMeta"), a.get("arraySpec"))
+        if prof.get("latitude") is not None and prof.get("longitude") is not None:
+            return a.get("plant"), prof["latitude"], prof["longitude"], prof.get("locationLabel")
+    wx_plant = next(
+        (a.get("plant") for a in acc_list if isinstance(a.get("plant"), dict) and (a["plant"].get("city") or a["plant"].get("address"))),
+        None,
+    )
+    return wx_plant, None, None, None
+
+
+@app.get("/api/accounts/{account_id}/weather")
+def get_account_weather(
+    account_id: str,
+    hours: int = Query(24, ge=1, le=72),
+    start_date: str | None = Query(None),
+    end_date: str | None = Query(None),
+    refresh: bool = Query(False),
+) -> dict[str, Any]:
+    acc = get_account_or_404(account_id)
+    overview = get_overview(refresh=False)
+    acc_list = overview.get("accounts", [])
+    acc_snap = next((a for a in acc_list if a["id"] == account_id), None)
+    if not acc_snap:
+        raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
+
+    if start_date:
+        begin_dt, end_dt = _resolve_window(start_date, end_date or start_date, days=1)
+        begin_ms = int(begin_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+        end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+    else:
+        now_dt = datetime.now(SOLAR_TIMEZONE).replace(tzinfo=None)
+        end_dt = now_dt
+        begin_dt = now_dt - timedelta(hours=hours)
+        end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+        begin_ms = end_ms - hours * 3600 * 1000
+
+    cache_key = repr(("account-weather", account_id, begin_dt.date(), end_dt.date(), begin_ms // 60_000, end_ms // 60_000))
+    cached = _get_cached(cache_key, force_refresh=refresh)
+    if cached is not None:
+        return cached
+
+    profile = resolve_site_profile(acc.site_meta, acc.array_spec)
+    fb_plant, fb_lat, fb_lon, fb_label = _fleet_weather_fallback(acc_list)
+    lat = profile.get("latitude") if profile.get("latitude") is not None else fb_lat
+    lon = profile.get("longitude") if profile.get("longitude") is not None else fb_lon
+    loc_label = profile.get("locationLabel") or fb_label
+    plant_geo = acc_snap.get("plant") or fb_plant
+
+    weather_data = None
+    try:
+        weather_data = fetch_hourly_solar_weather(
+            plant_geo,
+            begin_dt.date(),
+            end_dt.date(),
+            latitude=lat,
+            longitude=lon,
+            location_label=loc_label,
+            tilt_deg=profile.get("tiltDeg"),
+            compass_facing_deg=profile.get("facingDeg"),
+        )
+    except Exception:
+        weather_data = None
+
+    # Fetch lightweight AC/PV series for Expected vs Actual & PR in Overview
+    history_series: list[dict[str, Any]] = []
+    devs = acc_snap.get("devices") or []
+    sn = devs[0].get("deviceSN") if devs else None
+    today_gen = devs[0].get("generation", {}).get("today") if devs else None
+    if sn:
+        var_list = ["generationPower", "pvPower", "pv1Power"]
+        h_key = f"weather-hist:{account_id}:{sn}:{begin_ms // 60_000}:{end_ms // 60_000}"
+        history_series = _get_cached(h_key, force_refresh=refresh) or []
+        if not history_series:
+            try:
+                client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
+                res = client.get_history_data(sn=sn, variables=var_list, begin_ms=begin_ms, end_ms=end_ms)
+                history_series = res[0].get("datas", []) if isinstance(res, list) and res else []
+                _set_cached(h_key, history_series)
+            except Exception:
+                history_series = []
+
+    dc_kwp = acc_snap.get("dcCapacityKwp") or acc_snap.get("totals", {}).get("dcCapacityKwp")
+    summary = summarize_single_plant_weather(
+        history_series,
+        weather_data,
+        dc_kwp,
+        site_meta=acc.site_meta,
+        array_spec=acc.array_spec,
+        begin_ms=begin_ms,
+        end_ms=end_ms,
+        today_generation_kwh=today_gen if begin_dt.date() == end_dt.date() == datetime.now(SOLAR_TIMEZONE).date() else None,
+    )
+    return _set_cached(cache_key, summary or {"available": False, "siteProfile": profile})
 
 
 @app.get("/api/accounts/{account_id}/devices/{sn}/faults")
@@ -1299,6 +1411,7 @@ def _build_diagnostics_payload(
             "name": acc_name,
             "dcCapacityKwp": dc_cap,
             "arraySpec": acc_snap.get("arraySpec"),
+            "siteMeta": acc_snap.get("siteMeta"),
             "inverterCapacityKw": inv_cap,
             "deviceSN": sn,
             "deviceType": dev.get("deviceType"),
@@ -1339,13 +1452,73 @@ def _build_diagnostics_payload(
             plant_histories[acc_name] = []
             plant_meta[acc_name]["historyUnavailable"] = True
 
-    weather_plant = next((a.get("plant") for a in acc_list if isinstance(a.get("plant"), dict) and (a["plant"].get("city") or a["plant"].get("address"))), None)
+    fb_plant, fb_lat, fb_lon, fb_label = _fleet_weather_fallback(acc_list)
+    plant_weather_map: dict[str, dict[str, Any]] = {}
+    unique_specs: dict[tuple[Any, ...], dict[str, Any]] = {}
+    plant_req_keys: dict[str, tuple[Any, ...]] = {}
+    for acc_snap in acc_list:
+        acc_name = names[acc_snap["id"]]
+        prof = resolve_site_profile(acc_snap.get("siteMeta"), acc_snap.get("arraySpec"))
+        lat = prof.get("latitude") if prof.get("latitude") is not None else fb_lat
+        lon = prof.get("longitude") if prof.get("longitude") is not None else fb_lon
+        loc_label = prof.get("locationLabel") or fb_label
+        plant_geo = acc_snap.get("plant") or fb_plant
+        tilt = prof.get("tiltDeg")
+        facing = prof.get("facingDeg")
+        if lat is None and lon is None and not plant_geo:
+            continue
+        spec_key = (round(lat, 4) if lat is not None else None, round(lon, 4) if lon is not None else None, tilt, facing)
+        unique_specs[spec_key] = {
+            "plant": plant_geo,
+            "lat": lat,
+            "lon": lon,
+            "label": loc_label,
+            "tilt": tilt,
+            "facing": facing,
+        }
+        plant_req_keys[acc_name] = spec_key
+
+    fetched_wx: dict[tuple[Any, ...], dict[str, Any] | None] = {}
+    if unique_specs:
+        def _fetch_wx(item: tuple[tuple[Any, ...], dict[str, Any]]) -> tuple[tuple[Any, ...], dict[str, Any] | None]:
+            k, cfg = item
+            try:
+                return k, fetch_hourly_solar_weather(
+                    cfg["plant"],
+                    begin_dt.date(),
+                    end_dt.date(),
+                    latitude=cfg["lat"],
+                    longitude=cfg["lon"],
+                    location_label=cfg["label"],
+                    tilt_deg=cfg["tilt"],
+                    compass_facing_deg=cfg["facing"],
+                )
+            except Exception:
+                return k, None
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for k, wx_res in executor.map(_fetch_wx, unique_specs.items()):
+                fetched_wx[k] = wx_res
+
+    for acc_name, k in plant_req_keys.items():
+        if fetched_wx.get(k):
+            plant_weather_map[acc_name] = fetched_wx[k]  # type: ignore[assignment]
+
     weather_data = None
-    if weather_plant:
+    if fb_lat is not None or fb_plant:
         try:
-            weather_data = fetch_hourly_solar_weather(weather_plant, begin_dt.date(), end_dt.date())
+            weather_data = fetch_hourly_solar_weather(
+                fb_plant,
+                begin_dt.date(),
+                end_dt.date(),
+                latitude=fb_lat,
+                longitude=fb_lon,
+                location_label=fb_label,
+            )
         except Exception:
             weather_data = None
+    if weather_data is None and plant_weather_map:
+        weather_data = next(iter(plant_weather_map.values()))
 
     result = compute_diagnostics(
         plant_histories=plant_histories,
@@ -1356,6 +1529,7 @@ def _build_diagnostics_payload(
         volt_threshold=volt_threshold,
         bin_width=bin_width,
         weather_data=weather_data,
+        plant_weather_map=plant_weather_map,
     )
     return _set_cached(cache_key, result)
 

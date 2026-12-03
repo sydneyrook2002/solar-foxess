@@ -141,6 +141,22 @@ export function getDeviceReport(accountId, sn, dimension = 'month', dateParts = 
   );
 }
 
+export function resolveLocation(query) {
+  return jsonRequest('/api/location/resolve', 'POST', { query });
+}
+
+export function getAccountWeather(accountId, opts = {}) {
+  const params = new URLSearchParams();
+  if (opts.startDate) {
+    params.set('start_date', opts.startDate);
+    params.set('end_date', opts.endDate || opts.startDate);
+  } else {
+    params.set('hours', String(opts.hours ?? 24));
+  }
+  if (opts.refresh) params.set('refresh', 'true');
+  return fetchJson(`/api/accounts/${encodeURIComponent(accountId)}/weather?${params.toString()}`);
+}
+
 export function getDeviceFaults(accountId, sn, day) {
   return fetchJson(`/api/accounts/${encodeURIComponent(accountId)}/devices/${encodeURIComponent(sn)}/faults?day=${day}`);
 }

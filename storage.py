@@ -44,12 +44,159 @@ class StoredAccount:
     dc_capacity_kwp: float | None
     sort_order: int = 0
     array_spec: str | None = None
+    site_meta: dict[str, Any] | None = None
 
     @property
     def key_preview(self) -> str:
         if len(self.api_key) <= 6:
             return "****"
         return f"{self.api_key[:4]}...{self.api_key[-4:]}"
+
+
+_SLOPE_DEGREES: dict[str, float] = {
+    "flat": 0.0,
+    "low": 6.0,
+    "medium": 15.0,
+    "steep": 25.0,
+}
+
+_CARDINAL_DEGREES: dict[str, float] = {
+    "N": 0.0,
+    "NE": 45.0,
+    "E": 90.0,
+    "SE": 135.0,
+    "S": 180.0,
+    "SW": 225.0,
+    "W": 270.0,
+    "NW": 315.0,
+}
+
+
+def _compass_cardinal(deg: float) -> str:
+    dirs = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+    return dirs[int(((deg % 360) + 22.5) // 45) % 8]
+
+
+def normalize_site_meta(raw: Any) -> dict[str, Any] | None:
+    """Sanitize and normalize optional site/array metadata dict or JSON string."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, dict):
+        return None
+
+    clean: dict[str, Any] = {}
+    lat, lon = raw.get("latitude"), raw.get("longitude")
+    try:
+        if lat is not None and lat != "" and lon is not None and lon != "":
+            lat_f, lon_f = float(lat), float(lon)
+            if -90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0:
+                clean["latitude"] = round(lat_f, 6)
+                clean["longitude"] = round(lon_f, 6)
+    except (ValueError, TypeError):
+        pass
+
+    loc_label = str(raw.get("locationLabel") or "").strip()
+    if loc_label:
+        clean["locationLabel"] = loc_label[:120]
+
+    try:
+        cnt = int(raw["panelCount"]) if raw.get("panelCount") not in (None, "") else None
+        watts = float(raw["panelWatts"]) if raw.get("panelWatts") not in (None, "") else None
+        if cnt is not None and 1 <= cnt <= 500:
+            clean["panelCount"] = cnt
+        if watts is not None and 50 <= watts <= 1500:
+            clean["panelWatts"] = round(watts, 1)
+    except (ValueError, TypeError):
+        pass
+
+    cardinal = str(raw.get("facingCardinal") or "").strip().upper()
+    if cardinal in _CARDINAL_DEGREES:
+        clean["facingCardinal"] = cardinal
+
+    try:
+        if raw.get("facingDeg") not in (None, ""):
+            deg = float(raw["facingDeg"]) % 360.0
+            clean["facingDeg"] = round(deg, 1)
+            if "facingCardinal" not in clean:
+                clean["facingCardinal"] = _compass_cardinal(deg)
+    except (ValueError, TypeError):
+        pass
+
+    if "facingCardinal" in clean and "facingDeg" not in clean:
+        clean["facingDeg"] = _CARDINAL_DEGREES[clean["facingCardinal"]]
+
+    preset = str(raw.get("slopePreset") or "").strip().lower()
+    if preset in _SLOPE_DEGREES:
+        clean["slopePreset"] = preset
+
+    try:
+        if raw.get("tiltDeg") not in (None, ""):
+            tilt = float(raw["tiltDeg"])
+            if 0.0 <= tilt <= 90.0:
+                clean["tiltDeg"] = round(tilt, 1)
+    except (ValueError, TypeError):
+        pass
+
+    if "slopePreset" in clean and "tiltDeg" not in clean:
+        clean["tiltDeg"] = _SLOPE_DEGREES[clean["slopePreset"]]
+
+    raw_inputs = raw.get("mappedInputs")
+    if isinstance(raw_inputs, list):
+        valid_inputs = sorted(
+            {
+                f"PV{int(str(item).upper().replace('PV', '').strip())}"
+                for item in raw_inputs
+                if str(item).upper().replace("PV", "").strip().isdigit()
+            },
+            key=lambda s: int(s[2:]),
+        )
+        if valid_inputs:
+            clean["mappedInputs"] = valid_inputs
+
+    note = str(raw.get("note") or "").strip()
+    if note:
+        clean["note"] = note[:160]
+
+    return clean or None
+
+
+def format_array_spec(site_meta: dict[str, Any] | None) -> str | None:
+    """Build a concise human-readable array summary string from site metadata."""
+    if not site_meta:
+        return None
+    parts: list[str] = []
+    cnt, watts = site_meta.get("panelCount"), site_meta.get("panelWatts")
+    if cnt and watts:
+        w_str = str(int(watts)) if float(watts).is_integer() else str(watts)
+        parts.append(f"{cnt}x{w_str}W")
+
+    card = site_meta.get("facingCardinal")
+    deg = site_meta.get("facingDeg")
+    if card and deg is not None:
+        deg_str = str(int(round(deg)))
+        parts.append(f"{card} {deg_str}°")
+    elif card:
+        parts.append(card)
+
+    preset = site_meta.get("slopePreset")
+    tilt = site_meta.get("tiltDeg")
+    if preset == "flat":
+        parts.append("Flat")
+    elif preset and tilt is not None:
+        parts.append(f"{preset.title()} (~{int(round(tilt))}°)")
+    elif tilt is not None:
+        parts.append(f"{int(round(tilt))}° tilt")
+
+    summary = " ".join(parts)
+    inputs = site_meta.get("mappedInputs") or []
+    if inputs:
+        summary = f"{summary} - {'/'.join(inputs)}" if summary else "/".join(inputs)
+    return summary or None
 
 
 def _parse_optional_float(raw: Any) -> float | None:
@@ -132,18 +279,22 @@ def init_storage() -> None:
                 dc_capacity_kwp DOUBLE PRECISION,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
-                array_spec TEXT
+                array_spec TEXT,
+                site_meta TEXT
             )
             """
         )
         try:
             if mode == "postgres":
                 cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS array_spec TEXT")
+                cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS site_meta TEXT")
             else:
                 cur.execute("PRAGMA table_info(accounts)")
                 cols = {r["name"] for r in cur.fetchall()}
                 if "array_spec" not in cols:
                     cur.execute("ALTER TABLE accounts ADD COLUMN array_spec TEXT")
+                if "site_meta" not in cols:
+                    cur.execute("ALTER TABLE accounts ADD COLUMN site_meta TEXT")
         except Exception:
             pass
         cur.execute(
@@ -185,6 +336,22 @@ def init_storage() -> None:
                     (k, v),
                 )
 
+        # One-time backfill of verified owner site metadata when upgrading existing accounts
+        ph = _placeholder(mode)
+        cur.execute(f"SELECT value FROM settings WHERE key = {ph}", ("seeded_known_site_meta_v1",))
+        if not cur.fetchone():
+            _seed_known_site_defaults(cur, mode)
+            if mode == "postgres":
+                cur.execute(
+                    f"INSERT INTO settings (key, value) VALUES ({ph}, {ph}) ON CONFLICT (key) DO NOTHING",
+                    ("seeded_known_site_meta_v1", "1"),
+                )
+            else:
+                cur.execute(
+                    f"INSERT OR IGNORE INTO settings (key, value) VALUES ({ph}, {ph})",
+                    ("seeded_known_site_meta_v1", "1"),
+                )
+
         # Seed initial dashboard user if SOLAR_WEB_PASSWORD is configured and users table is empty
         env_pass = os.getenv("SOLAR_WEB_PASSWORD", "").strip()
         env_user = (os.getenv("SOLAR_WEB_USERNAME", "solar").strip() or "solar").lower()
@@ -204,6 +371,57 @@ def init_storage() -> None:
             conn.commit()
     finally:
         conn.close()
+
+
+def _seed_known_site_defaults(cur: Any, mode: str) -> None:
+    """Populate initial owner-verified coordinates and facing directions only where array info is empty."""
+    ph = _placeholder(mode)
+    presets = {
+        "pugal": {
+            "latitude": 11.672828,
+            "longitude": 78.052574,
+            "locationLabel": "Maramangalathupatti, Salem",
+            "panelCount": 6,
+            "panelWatts": 610,
+            "facingDeg": 38.0,
+            "facingCardinal": "NE",
+            "slopePreset": "low",
+            "tiltDeg": 6.0,
+            "mappedInputs": ["PV1"],
+        },
+        "thirumalaisamy": {
+            "latitude": 11.672828,
+            "longitude": 78.052574,
+            "locationLabel": "Maramangalathupatti, Salem",
+            "panelCount": 6,
+            "panelWatts": 610,
+            "facingDeg": 214.0,
+            "facingCardinal": "SW",
+            "slopePreset": "low",
+            "tiltDeg": 5.0,
+            "mappedInputs": ["PV1"],
+        },
+    }
+    try:
+        cur.execute("SELECT id, name, dc_capacity_kwp, array_spec, site_meta FROM accounts")
+        for row in cur.fetchall():
+            if row["site_meta"] or row["array_spec"]:
+                continue
+            low_name = str(row["name"] or "").strip().lower()
+            meta = presets.get(low_name)
+            if meta is None and low_name.startswith("thirumalay"):
+                meta = presets["thirumalaisamy"]
+            if not meta:
+                continue
+            clean_meta = normalize_site_meta(meta)
+            spec = format_array_spec(clean_meta)
+            dc_kwp = row["dc_capacity_kwp"] or round((meta["panelCount"] * meta["panelWatts"]) / 1000.0, 2)
+            cur.execute(
+                f"UPDATE accounts SET dc_capacity_kwp = {ph}, array_spec = {ph}, site_meta = {ph} WHERE id = {ph}",
+                (dc_kwp, spec, json.dumps(clean_meta, separators=(",", ":")), row["id"]),
+            )
+    except Exception:
+        pass
 
 
 def _seed_from_env(cur: Any, mode: str) -> None:
@@ -249,12 +467,16 @@ def _seed_from_env(cur: Any, mode: str) -> None:
                     name = str(item.get("name") or f"Plant {idx}").strip() or f"Plant {idx}"
                     item_url = str(item.get("baseUrl") or item.get("base_url") or base_url).strip() or base_url
                     dc_kwp = _parse_optional_float(item.get("dcCapacityKwp") or item.get("dc_capacity_kwp"))
+                    raw_site = normalize_site_meta(item.get("siteMeta") or item.get("site_meta"))
+                    site_json = json.dumps(raw_site, separators=(",", ":")) if raw_site else None
+                    raw_spec = item.get("arraySpec") or item.get("array_spec")
+                    spec_val = (str(raw_spec).strip() if raw_spec else None) or format_array_spec(raw_site)
                     cur.execute(
                         f"""
-                        INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at)
-                        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                        INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at, array_spec, site_meta)
+                        VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
                         """,
-                        (f"account-{idx}", name, key, item_url, dc_kwp, idx, now_iso),
+                        (f"account-{idx}", name, key, item_url, dc_kwp, idx, now_iso, spec_val, site_json),
                     )
                     seeded_json += 1
                 if seeded_json > 0:
@@ -306,7 +528,7 @@ def list_stored_accounts() -> list[StoredAccount]:
     try:
         cur = conn.cursor()
         cur.execute(
-            "SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec FROM accounts ORDER BY sort_order ASC, created_at ASC"
+            "SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec, site_meta FROM accounts ORDER BY sort_order ASC, created_at ASC"
         )
         rows = cur.fetchall()
         return [
@@ -318,6 +540,7 @@ def list_stored_accounts() -> list[StoredAccount]:
                 dc_capacity_kwp=r["dc_capacity_kwp"],
                 sort_order=r["sort_order"],
                 array_spec=r["array_spec"],
+                site_meta=normalize_site_meta(r["site_meta"]),
             )
             for r in rows
         ]
@@ -331,6 +554,7 @@ def create_stored_account(
     base_url: str = "https://www.foxesscloud.com",
     dc_capacity_kwp: float | None = None,
     array_spec: str | None = None,
+    site_meta: dict[str, Any] | None = None,
 ) -> StoredAccount:
     init_storage()
     mode = get_storage_mode()
@@ -344,13 +568,18 @@ def create_stored_account(
         acc_id = f"plant-{uuid.uuid4().hex[:8]}"
         now_iso = datetime.now(timezone.utc).isoformat()
         clean_url = base_url.strip().rstrip("/") or "https://www.foxesscloud.com"
-        clean_spec = array_spec.strip() if array_spec and array_spec.strip() else None
+        clean_meta = normalize_site_meta(site_meta)
+        site_json = json.dumps(clean_meta, separators=(",", ":")) if clean_meta else None
+        clean_spec = (array_spec.strip() if array_spec and array_spec.strip() else None) or format_array_spec(clean_meta)
+        eff_dc = dc_capacity_kwp
+        if eff_dc is None and clean_meta and clean_meta.get("panelCount") and clean_meta.get("panelWatts"):
+            eff_dc = round((clean_meta["panelCount"] * clean_meta["panelWatts"]) / 1000.0, 2)
         cur.execute(
             f"""
-            INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at, array_spec)
-            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at, array_spec, site_meta)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             """,
-            (acc_id, name.strip(), api_key.strip(), clean_url, dc_capacity_kwp, next_order, now_iso, clean_spec),
+            (acc_id, name.strip(), api_key.strip(), clean_url, eff_dc, next_order, now_iso, clean_spec, site_json),
         )
         if mode == "sqlite":
             conn.commit()
@@ -359,9 +588,10 @@ def create_stored_account(
             name=name.strip(),
             api_key=api_key.strip(),
             base_url=clean_url,
-            dc_capacity_kwp=dc_capacity_kwp,
+            dc_capacity_kwp=eff_dc,
             sort_order=next_order,
             array_spec=clean_spec,
+            site_meta=clean_meta,
         )
     finally:
         conn.close()
@@ -377,6 +607,8 @@ def update_stored_account(
     clear_dc_capacity: bool = False,
     array_spec: str | None = None,
     clear_array_spec: bool = False,
+    site_meta: dict[str, Any] | None = None,
+    clear_site_meta: bool = False,
 ) -> StoredAccount | None:
     init_storage()
     mode = get_storage_mode()
@@ -385,7 +617,7 @@ def update_stored_account(
     try:
         cur = conn.cursor()
         cur.execute(
-            f"SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec FROM accounts WHERE id = {ph}",
+            f"SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec, site_meta FROM accounts WHERE id = {ph}",
             (account_id,),
         )
         existing = cur.fetchone()
@@ -396,19 +628,35 @@ def update_stored_account(
         new_key = api_key.strip() if api_key and api_key.strip() else existing["api_key"]
         new_url = base_url.strip().rstrip("/") if base_url and base_url.strip() else existing["base_url"]
         new_dc = None if clear_dc_capacity else (dc_capacity_kwp if dc_capacity_kwp is not None else existing["dc_capacity_kwp"])
-        new_spec = (
-            None
-            if clear_array_spec
-            else (array_spec.strip() if array_spec is not None and array_spec.strip() else existing["array_spec"])
-        )
 
+        existing_meta = normalize_site_meta(existing["site_meta"])
+        if clear_site_meta:
+            new_meta = None
+        elif site_meta is not None:
+            new_meta = normalize_site_meta(site_meta)
+        else:
+            new_meta = existing_meta
+
+        if clear_array_spec:
+            new_spec = None
+        elif array_spec is not None and array_spec.strip():
+            new_spec = array_spec.strip()
+        elif site_meta is not None or clear_site_meta:
+            new_spec = format_array_spec(new_meta)
+        else:
+            new_spec = existing["array_spec"]
+
+        if not clear_dc_capacity and dc_capacity_kwp is None and site_meta is not None and new_meta and new_meta.get("panelCount") and new_meta.get("panelWatts"):
+            new_dc = round((new_meta["panelCount"] * new_meta["panelWatts"]) / 1000.0, 2)
+
+        site_json = json.dumps(new_meta, separators=(",", ":")) if new_meta else None
         cur.execute(
             f"""
             UPDATE accounts
-            SET name = {ph}, api_key = {ph}, base_url = {ph}, dc_capacity_kwp = {ph}, array_spec = {ph}
+            SET name = {ph}, api_key = {ph}, base_url = {ph}, dc_capacity_kwp = {ph}, array_spec = {ph}, site_meta = {ph}
             WHERE id = {ph}
             """,
-            (new_name, new_key, new_url, new_dc, new_spec, account_id),
+            (new_name, new_key, new_url, new_dc, new_spec, site_json, account_id),
         )
         if mode == "sqlite":
             conn.commit()
@@ -420,6 +668,7 @@ def update_stored_account(
             dc_capacity_kwp=new_dc,
             sort_order=existing["sort_order"],
             array_spec=new_spec,
+            site_meta=new_meta,
         )
     finally:
         conn.close()
@@ -518,6 +767,7 @@ def export_config_snapshot() -> dict[str, Any]:
                 "baseUrl": a.base_url,
                 "dcCapacityKwp": a.dc_capacity_kwp,
                 "arraySpec": a.array_spec,
+                "siteMeta": a.site_meta,
             }
             for a in accounts
         ],
@@ -560,9 +810,10 @@ def import_config_snapshot(payload: dict[str, Any], replace: bool = False) -> di
         dc_kwp = _parse_optional_float(item.get("dcCapacityKwp") or item.get("dc_capacity_kwp"))
         raw_spec = item.get("arraySpec") or item.get("array_spec")
         array_spec = str(raw_spec).strip() if raw_spec else None
+        raw_site = normalize_site_meta(item.get("siteMeta") or item.get("site_meta"))
         if not key or (not replace and key in existing_keys):
             continue
-        create_stored_account(name=name, api_key=key, base_url=base_url, dc_capacity_kwp=dc_kwp, array_spec=array_spec)
+        create_stored_account(name=name, api_key=key, base_url=base_url, dc_capacity_kwp=dc_kwp, array_spec=array_spec, site_meta=raw_site)
         existing_keys.add(key)
         added += 1
 

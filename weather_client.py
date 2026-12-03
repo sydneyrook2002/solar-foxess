@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -90,13 +91,101 @@ def geocode_plant_location(plant: dict[str, Any] | None) -> dict[str, Any] | Non
     return resolved
 
 
+_MAPS_HOSTS = {"maps.app.goo.gl", "goo.gl", "www.google.com", "google.com", "maps.google.com"}
+_LAT_LON_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$")
+
+
+def _extract_coords_from_maps_url(url: str) -> tuple[float, float] | None:
+    """Extract (lat, lon) from Google Maps URL path or query parameters."""
+    for pat in (
+        r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)",
+        r"@(-?\d+\.\d+),(-?\d+\.\d+)",
+        r"[?&](?:q|ll|destination|center)=(-?\d+\.\d+),(-?\d+\.\d+)",
+    ):
+        m = re.search(pat, url)
+        if m:
+            lat, lon = float(m.group(1)), float(m.group(2))
+            if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                return round(lat, 6), round(lon, 6)
+    return None
+
+
+def resolve_location_query(query: str) -> dict[str, Any] | None:
+    """Resolve coordinates, a Google Maps share link, or a city/town query to {latitude, longitude, label}."""
+    text = str(query or "").strip()
+    if not text:
+        return None
+
+    m = _LAT_LON_RE.match(text)
+    if m:
+        lat, lon = float(m.group(1)), float(m.group(2))
+        if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+            return {"latitude": round(lat, 6), "longitude": round(lon, 6), "label": f"Pinned ({lat:.4f}, {lon:.4f})"}
+
+    parsed_url = urllib.parse.urlparse(text)
+    if parsed_url.scheme in ("http", "https") and parsed_url.netloc.lower() in _MAPS_HOSTS:
+        coords = _extract_coords_from_maps_url(text)
+        if not coords:
+            try:
+                req = urllib.request.Request(text, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    final_url = resp.geturl()
+                final_parsed = urllib.parse.urlparse(final_url)
+                if final_parsed.netloc.lower() in _MAPS_HOSTS or final_parsed.netloc.lower().endswith(".google.com"):
+                    coords = _extract_coords_from_maps_url(final_url)
+            except Exception:
+                coords = None
+        if coords:
+            lat, lon = coords
+            return {"latitude": lat, "longitude": lon, "label": f"Pinned ({lat:.4f}, {lon:.4f})"}
+        return None
+
+    try:
+        data = _http_get_json(_GEO_URL, {"name": text, "count": 5, "language": "en", "format": "json"}, timeout=5.0)
+        results = data.get("results") or []
+        if results:
+            top = results[0]
+            label = ", ".join(p for p in (top.get("name"), top.get("admin1")) if p) or text
+            return {
+                "latitude": round(float(top["latitude"]), 6),
+                "longitude": round(float(top["longitude"]), 6),
+                "label": label,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def compass_to_open_meteo_azimuth(compass_deg: float) -> float:
+    """Convert clockwise compass facing (0=N, 90=E, 180=S, 270=W) to Open-Meteo azimuth (0=S, +90=W, -90=E)."""
+    om = (float(compass_deg) - 180.0) % 360.0
+    if om > 180.0:
+        om -= 360.0
+    return round(om, 1)
+
+
 def fetch_hourly_solar_weather(
     plant: dict[str, Any] | None,
     begin_date: date,
     end_date: date,
+    *,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    location_label: str | None = None,
+    tilt_deg: float | None = None,
+    compass_facing_deg: float | None = None,
 ) -> dict[str, Any] | None:
-    """Fetch hourly GHI, direct/diffuse radiation, cloud cover, and temp (IST) for a date range."""
-    geo = geocode_plant_location(plant)
+    """Fetch hourly GHI, optional tilted GTI, direct/diffuse radiation, cloud cover, and temp (IST)."""
+    if latitude is not None and longitude is not None:
+        geo = {
+            "name": location_label or "Pinned Roof",
+            "admin1": None,
+            "country": "",
+            "latitude": float(latitude),
+            "longitude": float(longitude),
+        }
+    else:
+        geo = geocode_plant_location(plant)
     if not geo:
         return None
 
@@ -105,9 +194,13 @@ def fetch_hourly_solar_weather(
     if clamped_end < begin_date:
         return None
 
+    use_tilted = tilt_deg is not None and compass_facing_deg is not None and tilt_deg >= 0
+    om_az = compass_to_open_meteo_azimuth(compass_facing_deg) if use_tilted else 0.0
+    tilt_val = round(float(tilt_deg), 1) if use_tilted else 0.0
+
     b_str = begin_date.isoformat()
     e_str = clamped_end.isoformat()
-    cache_key = f"{geo['latitude']:.3f},{geo['longitude']:.3f}:{b_str}:{e_str}"
+    cache_key = f"{geo['latitude']:.4f},{geo['longitude']:.4f}:{tilt_val}:{om_az}:{b_str}:{e_str}"
     now = time.monotonic()
     with _lock:
         hit = _wx_cache.get(cache_key)
@@ -117,14 +210,19 @@ def fetch_hourly_solar_weather(
     # Use forecast API for recent ~60 days (includes near-real-time hourly radiation), archive for older dates
     use_archive = (today_ist - begin_date).days > 60
     endpoint = _ARCHIVE_URL if use_archive else _FORECAST_URL
-    params = {
+    hourly_fields = "shortwave_radiation,direct_radiation,diffuse_radiation,cloud_cover,temperature_2m"
+    params: dict[str, Any] = {
         "latitude": geo["latitude"],
         "longitude": geo["longitude"],
-        "hourly": "shortwave_radiation,direct_radiation,diffuse_radiation,cloud_cover,temperature_2m",
+        "hourly": hourly_fields,
         "start_date": b_str,
         "end_date": e_str,
         "timezone": "Asia/Kolkata",
     }
+    if use_tilted:
+        params["hourly"] = f"{hourly_fields},global_tilted_irradiance"
+        params["tilt"] = tilt_val
+        params["azimuth"] = om_az
 
     payload: dict[str, Any] | None = None
     try:
@@ -132,6 +230,7 @@ def fetch_hourly_solar_weather(
         hourly = raw.get("hourly") or {}
         times = hourly.get("time") or []
         ghi = hourly.get("shortwave_radiation") or []
+        gti = hourly.get("global_tilted_irradiance") or []
         direct = hourly.get("direct_radiation") or []
         diffuse = hourly.get("diffuse_radiation") or []
         clouds = hourly.get("cloud_cover") or []
@@ -142,11 +241,15 @@ def fetch_hourly_solar_weather(
             # Format: YYYY-MM-DDTHH:MM
             if not isinstance(t_str, str) or len(t_str) < 16:
                 continue
+            ghi_v = float(ghi[idx]) if idx < len(ghi) and ghi[idx] is not None else None
+            gti_v = float(gti[idx]) if use_tilted and idx < len(gti) and gti[idx] is not None else None
             hours.append({
                 "isoHour": t_str.replace("T", " "),
                 "date": t_str[:10],
                 "hour": int(t_str[11:13]),
-                "ghiWm2": float(ghi[idx]) if idx < len(ghi) and ghi[idx] is not None else None,
+                "ghiWm2": ghi_v,
+                "gtiWm2": gti_v if gti_v is not None else ghi_v,
+                "tilted": bool(use_tilted and gti_v is not None),
                 "directWm2": float(direct[idx]) if idx < len(direct) and direct[idx] is not None else None,
                 "diffuseWm2": float(diffuse[idx]) if idx < len(diffuse) and diffuse[idx] is not None else None,
                 "cloudPct": float(clouds[idx]) if idx < len(clouds) and clouds[idx] is not None else None,
@@ -156,6 +259,12 @@ def fetch_hourly_solar_weather(
         payload = {
             "source": "Open-Meteo",
             "location": geo,
+            "tiltedPlane": use_tilted,
+            "tiltDeg": tilt_val if use_tilted else None,
+            "compassFacingDeg": compass_facing_deg if use_tilted else None,
+            "gridLatitude": raw.get("latitude"),
+            "gridLongitude": raw.get("longitude"),
+            "elevationM": raw.get("elevation"),
             "startDate": b_str,
             "endDate": e_str,
             "hours": hours,

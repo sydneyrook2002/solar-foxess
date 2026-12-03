@@ -165,10 +165,11 @@ function faultReadingContext(plants, event) {
 export default function EvidenceTimeline({
   plants, begin, end, selectedAt, onSelect, guide = 245, tools, comparison, periodLabel,
   emptyMessage, pairedEvidence, supporting, recentFaultNotice, onViewRecentFaults,
-  colorMap, autoCheckFaults = false,
+  colorMap, autoCheckFaults = false, weatherHourly = null,
 }) {
   const [view, setView] = useState('pv');
   const [trace, setTrace] = useState('ac');
+  const [showExpected, setShowExpected] = useState(true);
   const [cmpPowerMode, setCmpPowerMode] = useState('dc');
   const [localSelection, setLocalSelection] = useState(null);
   const workspace = useRef(null);
@@ -210,22 +211,46 @@ export default function EvidenceTimeline({
       { name: plants.length > 1 ? `${plant.name} DC` : 'PV input', lineColor: colorMap?.[plant.name], data: historyLine(plant.rows, dcPower), dashed: true },
     ].filter(({ data }) => data.some(([timestamp, value]) => timestamp >= begin && timestamp <= end && value !== null)));
   }, [plants, begin, end, comparison, cmpPowerMode, colorMap]);
+  const expectedLine = useMemo(() => {
+    if (comparison || !Array.isArray(weatherHourly) || !weatherHourly.length) return null;
+    const pts = weatherHourly
+      .map((item) => {
+        if (!item?.isoHour || item.expectedKw == null) return null;
+        // Open-Meteo hourly solar represents the preceding hour average; plot at midpoint (-30 min)
+        const ts = Date.parse(`${item.isoHour.replace(' ', 'T')}:00+05:30`) - 1_800_000;
+        if (!Number.isFinite(ts) || ts < begin || ts > end) return null;
+        return [ts, item.expectedKw];
+      })
+      .filter(Boolean);
+    if (!pts.length) return null;
+    return {
+      name: 'Expected (~78% PR)',
+      data: pts,
+      dashed: true,
+      lineColor: '#94a3b8',
+    };
+  }, [comparison, weatherHourly, begin, end]);
+
   const palette = useMemo(() => isLight ? ['#a55b08', '#7955a8', '#00728e', '#28765c'] : ['#ffc264', '#c8abff', '#55d4ef', '#72d7ab'], [isLight]);
   const [mainOption, dcOption] = useMemo(() => {
     if (comparison) {
       const cmpPalette = mainLines.map((l, idx) => l.lineColor || palette[idx % palette.length]);
       return [makeOption(mainLines, 'kW', begin, end, null, cmpPalette, events, { clock: end - begin <= 24 * HOUR }), null];
     }
-    const max = mainLines.reduce((value, series) => series.data.reduce((peak, [, point]) => Math.max(peak, point ?? 0), value), 0);
-    const options = { labelled: true, clock: end - begin <= 24 * HOUR, powerMax: Math.max(1, Math.ceil(max)) };
-    const acLines = mainLines.filter((line) => !line.dashed);
+    const baseAcLines = mainLines.filter((line) => !line.dashed);
+    const acLines = showExpected && expectedLine && baseAcLines.length
+      ? [...baseAcLines, expectedLine]
+      : baseAcLines;
     const dcLines = mainLines.filter((line) => line.dashed).map((line) => ({ ...line, dashed: false }));
+    const max = [...mainLines, ...(showExpected && expectedLine ? [expectedLine] : [])]
+      .reduce((value, series) => series.data.reduce((peak, [, point]) => Math.max(peak, point ?? 0), value), 0);
+    const options = { labelled: acLines.length <= 1, clock: end - begin <= 24 * HOUR, powerMax: Math.max(1, Math.ceil(max)) };
     const empty = { name: 'Inverter AC', data: [[begin, null], [end, null]] };
     return [
-      makeOption(acLines.length ? acLines : [empty], 'kW', begin, end, null, [palette[2]], events, options),
-      makeOption(dcLines, 'kW', begin, end, null, [palette[0]], EMPTY, options),
+      makeOption(acLines.length ? acLines : [empty], 'kW', begin, end, null, [palette[2], '#94a3b8'], events, options),
+      makeOption(dcLines, 'kW', begin, end, null, [palette[0]], EMPTY, { ...options, labelled: true }),
     ];
-  }, [mainLines, comparison, begin, end, palette, events]);
+  }, [mainLines, comparison, begin, end, palette, events, showExpected, expectedLine]);
   const views = useMemo(() => Object.entries(CHANNELS).map(([id, [label, channels]]) => ({
     id, label, graphs: channels.map(([title, unit, expression]) => {
       const lines = fieldLines(plants, expression, colorMap);
@@ -480,12 +505,22 @@ export default function EvidenceTimeline({
                 <Activity size={14} aria-hidden="true" /> Inverter AC output (kW)
               </button>
             </div>
-          ) : (traces.length > 1 && <div className="plant-trace-tabs" aria-label="Chart measurement">
+          ) : ((traces.length > 1 || expectedLine) && <div className="plant-trace-tabs" aria-label="Chart measurement">
             {traces.map(({ id, label, icon: Icon }) => (
               <button type="button" key={id} aria-pressed={currentTrace.id === id} onClick={() => setTrace(id)}>
                 <Icon size={15} aria-hidden="true" /> {label}
               </button>
             ))}
+            {expectedLine && currentTrace?.id === 'ac' && (
+              <button
+                type="button"
+                aria-pressed={showExpected}
+                onClick={() => setShowExpected((v) => !v)}
+                title="Toggle Open-Meteo expected rooftop AC (~78% PR)"
+              >
+                <Sun size={14} aria-hidden="true" /> Expected (~78%)
+              </button>
+            )}
           </div>)}>
           {emptyMessage || (!mainOption && <p className="solar-message diagnostic-empty">No power samples in this window.</p>)}
           {!comparison && mainLines.length > 0 && !mainLines.some((line) => !line.dashed) && <p className="solar-message">FoxESS returned PV input without AC samples in this period.</p>}

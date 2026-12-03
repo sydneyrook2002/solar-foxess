@@ -330,11 +330,15 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
                   <div className="sp-forensic-name">
                     <span className="sp-rank-dot" style={{ background: colorMap[name] || '#55d4ef' }} />
                     <strong>{name}</strong>
+                    {pw.facingLabel && <span className="sp-muted-tag">· {pw.facingLabel}</span>}
                   </div>
                   <div className="sp-weather-metrics">
-                    <span>GHI corr r: <b>{pw.ghiPearsonR != null ? pw.ghiPearsonR.toFixed(2) : '—'}</b></span>
+                    <span>{pw.tilted ? 'Tilted sun:' : 'Sky sun:'} <b>{pw.irradKwhM2 != null ? `${pw.irradKwhM2} kWh/m²` : '—'}</b></span>
+                    {pw.expectedAcKwh != null && (
+                      <span>Exp (~78%): <b>~{fmt(pw.expectedAcKwh, 1)} kWh</b>{pw.actualVsExpectedPct != null ? ` (${pw.actualVsExpectedPct}%)` : ''}</span>
+                    )}
+                    <span>Corr r: <b>{pw.ghiPearsonR != null ? pw.ghiPearsonR.toFixed(2) : '—'}</b></span>
                     <span>Weather PR: <b>{pw.performanceRatioPct != null ? `${pw.performanceRatioPct}%` : '—'}</b></span>
-                    {pw.clearMeanKw != null && <span>Clear: <b>{fmt(pw.clearMeanKw, 2)} kW</b></span>}
                   </div>
                 </div>
               );

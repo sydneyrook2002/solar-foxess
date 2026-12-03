@@ -2784,3 +2784,262 @@ button:disabled { cursor: default; opacity: .55; }
     grid-column: 1 / -1;
   }
 }
+
+/* =====================================================================
+   Site Setup Editor, Interactive Pin Map & Overview Sunlight Card
+   ===================================================================== */
+.sp-site-editor {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--solar-line);
+  background: color-mix(in srgb, var(--solar-bg) 60%, var(--solar-paper));
+}
+.sp-connect-site-box {
+  border: 1px solid var(--solar-line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--solar-bg) 45%, var(--solar-paper));
+}
+.sp-connect-site-box summary {
+  font-size: .8rem;
+  font-weight: 650;
+  color: var(--solar-ink);
+  cursor: pointer;
+}
+.sp-edit-plant-drawer {
+  width: 100%;
+  display: grid;
+  gap: 12px;
+}
+.sp-edit-plant-top {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+.sp-site-block {
+  display: grid;
+  gap: 6px;
+}
+.sp-site-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.sp-site-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .78rem;
+  font-weight: 650;
+  color: var(--solar-ink);
+}
+.sp-site-label svg {
+  color: var(--solar-cyan);
+}
+.sp-site-sub {
+  font-size: .71rem;
+  font-weight: 600;
+  color: var(--solar-muted);
+}
+.sp-site-hint {
+  font-size: .73rem;
+  color: var(--solar-muted);
+  line-height: 1.4;
+}
+.sp-site-badge {
+  font-size: .71rem;
+  font-weight: 650;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--solar-cyan) 14%, transparent);
+  color: var(--solar-cyan);
+}
+.sp-link-btn {
+  border: none;
+  background: none;
+  padding: 2px 4px;
+  font-size: .74rem;
+  font-weight: 650;
+  color: var(--solar-cyan);
+  cursor: pointer;
+}
+.sp-link-btn:hover {
+  text-decoration: underline;
+}
+.sp-site-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px;
+}
+.sp-site-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.sp-site-input,
+.sp-map-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--solar-line);
+  background: var(--solar-paper);
+  color: var(--solar-ink);
+  font-size: .8rem;
+}
+.sp-site-input:focus,
+.sp-map-input:focus {
+  outline: none;
+  border-color: var(--solar-cyan);
+}
+.sp-pill-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.sp-pill-picker button {
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--solar-line);
+  background: var(--solar-paper);
+  color: var(--solar-muted);
+  font-size: .74rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s;
+}
+.sp-pill-picker button[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--solar-cyan) 65%, var(--solar-line));
+  background: color-mix(in srgb, var(--solar-cyan) 15%, var(--solar-paper));
+  color: var(--solar-ink);
+}
+.sp-deg-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--solar-line);
+  background: var(--solar-paper);
+  font-size: .74rem;
+  color: var(--solar-muted);
+}
+.sp-deg-input input {
+  width: 40px;
+  border: none;
+  background: transparent;
+  color: var(--solar-ink);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+}
+.sp-deg-input input:focus {
+  outline: none;
+}
+
+.sp-map-box {
+  display: grid;
+  gap: 8px;
+}
+.sp-map-search-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sp-map-search-row .sp-map-input {
+  flex: 1 1 200px;
+}
+.sp-map-canvas {
+  width: 100%;
+  height: 195px;
+  border-radius: 10px;
+  border: 1px solid var(--solar-line);
+  overflow: hidden;
+  z-index: 1;
+}
+.sp-map-error {
+  font-size: .73rem;
+  color: #f87171;
+}
+.sp-map-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: .73rem;
+  color: var(--solar-muted);
+}
+.sp-map-meta svg {
+  display: inline;
+  color: var(--solar-cyan);
+  vertical-align: -2px;
+}
+.sp-map-pin-wrapper {
+  position: relative;
+  width: 24px;
+  height: 24px;
+}
+.sp-map-pin-dot {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 13px;
+  height: 13px;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: #0ea5e9;
+  border: 2.5px solid #fff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.sp-map-pin-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.28);
+}
+
+.sp-overview-weather {
+  display: grid;
+  gap: 10px;
+}
+.sp-overview-wx-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.sp-overview-wx-cell {
+  display: grid;
+  gap: 2px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--solar-line);
+  background: color-mix(in srgb, var(--solar-bg) 52%, var(--solar-paper));
+}
+.sp-overview-wx-cell span {
+  font-size: .69rem;
+  font-weight: 600;
+  color: var(--solar-muted);
+}
+.sp-overview-wx-cell strong {
+  font-size: .95rem;
+  font-weight: 720;
+  color: var(--solar-ink);
+  font-variant-numeric: tabular-nums;
+}
+.sp-overview-wx-cell strong small {
+  font-size: .75rem;
+  font-weight: 500;
+  color: var(--solar-muted);
+}
+.sp-overview-wx-cell em {
+  font-style: normal;
+  font-size: .71rem;
+  color: var(--solar-muted);
+}

@@ -287,6 +287,7 @@ export default function ComparisonInvestigation({ diag, accounts = [], settings,
             const behind = acGap != null && acGap <= -10;
             const cov = rc.coveragePct ?? diag.comparison?.plants?.[name]?.coveragePct;
             const pvBadge = st.pvSource === 'pv1Only' ? 'PV1 only' : (st.activeStrings || ['PV1']).join('+');
+            const facingLabel = diag.devices?.[name]?.parsedSpec?.facingLabel;
             return (
               <article
                 className={`sp-summary-row ${behind ? 'is-warn' : ''} ${peer === name ? 'is-focused' : ''}`}
@@ -297,6 +298,7 @@ export default function ComparisonInvestigation({ diag, accounts = [], settings,
                     <span className="sp-rank-dot" style={{ background: colorMap[name] || '#55d4ef' }} />
                     <strong>{name}</strong>
                     <span className="sp-muted-tag">{pvBadge}</span>
+                    {facingLabel && <span className="sp-muted-tag">· {facingLabel}</span>}
                     {cov != null && <span className="sp-muted-tag">· {Math.round(cov)}% cov</span>}
                   </div>
                   <div className="sp-flow-badges">

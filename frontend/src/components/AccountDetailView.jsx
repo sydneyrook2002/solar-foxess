@@ -5,12 +5,14 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  Compass,
+  Edit3,
   MapPin,
   Plus,
   Sun,
   Wifi,
 } from 'lucide-react';
-import { getDeviceFaults, getDeviceHistory, getDeviceReport } from '../api';
+import { getAccountWeather, getDeviceFaults, getDeviceHistory, getDeviceReport } from '../api';
 import { acPower, deviceChannels, historyRows, nonnegative, productionWindow, runningState } from '../diagnosticReadings';
 import {
   formatSolarClock,
@@ -172,7 +174,7 @@ function EnergyHistory({ account, device, dataVersion, settings, focusDate, defa
   );
 }
 
-function PlantHistory({ account, device, dataVersion, settings, statusBadge, statusSubtext, live, globalTime, onChangeGlobalTime }) {
+function PlantHistory({ account, device, dataVersion, settings, statusBadge, statusSubtext, live, globalTime, onChangeGlobalTime, onOpenSettings }) {
   const todayStr = toSolarDatetimeInput(new Date()).slice(0, 10);
   const yesterdayStr = shiftSolarDate(todayStr, -1);
   const installDate = account?.plant?.createDate?.slice(0, 10) || '2024-01-01';
@@ -211,6 +213,7 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
   const [result, setResult] = useState(null);
   const [customResult, setCustomResult] = useState(null);
   const [recentFaultSummary, setRecentFaultSummary] = useState(null);
+  const [weatherState, setWeatherState] = useState(null);
   const hours = 48;
   const channels = [
     ...deviceChannels(device),
@@ -348,6 +351,25 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
     }
     return best;
   }, [rows, todayWindow.begin, todayWindow.end]);
+
+  const wxDay = period === 'today' ? todayStr : period === 'yesterday' ? yesterdayStr : selectedDate;
+  const wxKey = JSON.stringify([account.id, period, wxDay, dataVersion, account.arraySpec, account.dcCapacityKwp]);
+  useEffect(() => {
+    let cancelled = false;
+    const opts = period === '48h' ? { hours: 48 } : { startDate: wxDay, endDate: wxDay };
+    getAccountWeather(account.id, opts)
+      .then((data) => {
+        if (!cancelled) setWeatherState({ key: wxKey, data });
+      })
+      .catch(() => {
+        if (!cancelled) setWeatherState({ key: wxKey, data: null });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [account.id, period, wxDay, wxKey]);
+
+  const weatherSummary = weatherState?.key === wxKey ? weatherState.data : null;
 
   const dcKwp = Number(account?.dcCapacityKwp || account?.plant?.capacityKwp || 0);
   const monthKwh = nonnegative(device.generation?.month);
@@ -497,6 +519,83 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
         />
       )}
 
+      {weatherSummary?.available && (
+        <section className="sp-card sp-overview-weather" aria-label="Local outdoor sunlight and expected output">
+          <div className="sp-flow-head">
+            <div>
+              <h2 className="sp-card-title">
+                <Sun size={16} aria-hidden="true" /> Outdoor sunlight &amp; Open-Meteo estimate · {weatherSummary.locationLabel}
+              </h2>
+              <p className="sp-muted-line">
+                {weatherSummary.tiltedPlane && weatherSummary.siteProfile?.facingLabel
+                  ? `${weatherSummary.siteProfile.facingLabel} (tilted irradiance) · `
+                  : 'Horizontal sky GHI · '}
+                Regional ~9 km Open-Meteo sky benchmark (±15% cloud variance), not a revenue meter.
+              </p>
+            </div>
+            <div className="sp-flow-badges">
+              {weatherSummary.actualVsExpectedPct != null && (
+                <span
+                  className={`sp-pill ${
+                    weatherSummary.actualVsExpectedPct >= 82
+                      ? 'sp-pill-emerald'
+                      : weatherSummary.actualVsExpectedPct >= 65
+                        ? 'sp-pill-accent'
+                        : 'sp-pill-warn'
+                  }`}
+                >
+                  {weatherSummary.actualVsExpectedPct}% of ~{number(weatherSummary.expectedAcKwh)} kWh expected
+                </span>
+              )}
+              {onOpenSettings && (
+                <button type="button" className="solar-button" onClick={onOpenSettings}>
+                  <Edit3 size={13} aria-hidden="true" />
+                  {account.siteMeta?.latitude != null ? 'Site pin & angle' : 'Pin roof & angle'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="sp-overview-wx-grid">
+            <div className="sp-overview-wx-cell">
+              <span>Actual vs Expected (~78% PR)</span>
+              <strong>
+                {weatherSummary.actualAcKwh != null ? `${number(weatherSummary.actualAcKwh)} kWh` : '—'}
+                {weatherSummary.expectedAcKwh != null && (
+                  <small> / ~{number(weatherSummary.expectedAcKwh)} kWh</small>
+                )}
+              </strong>
+              {period === 'today' &&
+                weatherSummary.expectedFullDayAcKwh != null &&
+                Math.abs(weatherSummary.expectedFullDayAcKwh - (weatherSummary.expectedAcKwh ?? 0)) >= 0.3 && (
+                  <em>Full-day sky est ~{number(weatherSummary.expectedFullDayAcKwh)} kWh</em>
+                )}
+            </div>
+            <div className="sp-overview-wx-cell">
+              <span>{weatherSummary.tiltedPlane ? 'Tilted sunlight (GTI)' : 'Sky sunlight (GHI)'}</span>
+              <strong>{number(weatherSummary.daytimeIrradiationKwhM2)} kWh/m²</strong>
+              {weatherSummary.peakWm2 != null && <em>Peak {weatherSummary.peakWm2} W/m²</em>}
+            </div>
+            <div className="sp-overview-wx-cell">
+              <span>Sky &amp; temp</span>
+              <strong>
+                {weatherSummary.meanCloudPct != null ? `${weatherSummary.meanCloudPct}% cloud` : '—'}
+              </strong>
+              {weatherSummary.meanTempC != null && <em>{weatherSummary.meanTempC}°C ambient</em>}
+            </div>
+            <div className="sp-overview-wx-cell">
+              <span>Weather PR &amp; sky fit</span>
+              <strong>
+                {weatherSummary.performanceRatioPct != null ? `${weatherSummary.performanceRatioPct}% PR` : '—'}
+              </strong>
+              {weatherSummary.solarCorrelationR != null && (
+                <em>Hour fit r = {weatherSummary.solarCorrelationR.toFixed(2)}</em>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
       <EvidenceTimeline
         plants={plants}
         begin={chartBegin}
@@ -504,6 +603,7 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
         periodLabel={label}
         recentFaultNotice={recentFaultNotice}
         onViewRecentFaults={() => setPeriod('48h')}
+        weatherHourly={weatherSummary?.hourly}
         supporting={
           <div className="sp-report-grid">
             <EnergyHistory
@@ -624,14 +724,20 @@ export default function AccountDetailView({
         <div>
           <h1>{device?.stationName || account.name}</h1>
           <p className="page-subtitle home-location">
-            {account.plant?.city && (
+            {(account.siteMeta?.locationLabel || account.plant?.city) && (
               <>
                 <MapPin size={14} aria-hidden="true" />
-                <span>{account.plant.city}</span>
+                <span>{account.siteMeta?.locationLabel || account.plant.city}</span>
               </>
             )}
             {capacity > 0 && <span>{number(capacity)} kWp DC</span>}
             {acCap > 0 && <span className="home-ac-capacity">{number(acCap)} kW AC</span>}
+            {account.arraySpec && (
+              <span className="home-ac-capacity">
+                <Compass size={12} className="inline align-text-bottom mr-1" aria-hidden="true" />
+                {account.arraySpec}
+              </span>
+            )}
             {logger?.softVersion && (
               <span className="home-ac-capacity">
                 <Wifi size={12} className="inline align-text-bottom mr-1" aria-hidden="true" />
@@ -688,6 +794,7 @@ export default function AccountDetailView({
           statusSubtext={statusSubtext}
           globalTime={globalTime}
           onChangeGlobalTime={onChangeGlobalTime}
+          onOpenSettings={onOpenSettings}
         />
       ) : (
         <p className="solar-panel solar-message">

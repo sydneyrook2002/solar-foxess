@@ -27,6 +27,7 @@ import {
   updateAppSettings,
   updateDashboardCredentials,
 } from '../api';
+import SiteSetupEditor, { buildArraySpecSummary } from './SiteSetupEditor';
 
 const CURRENCY_PRESETS = [
   { code: 'INR', symbol: '₹', defaultTariff: 8.0, label: 'INR (₹/kWh)' },
@@ -41,7 +42,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
   const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('https://www.foxesscloud.com');
   const [dcCapacityKwp, setDcCapacityKwp] = useState('');
-  const [arraySpec, setArraySpec] = useState('');
+  const [siteMeta, setSiteMeta] = useState(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [savingPlant, setSavingPlant] = useState(false);
@@ -51,7 +52,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
   const [editingId, setEditingId] = useState(null);
   const [editName, setEditName] = useState('');
   const [editDc, setEditDc] = useState('');
-  const [editSpec, setEditSpec] = useState('');
+  const [editSiteMeta, setEditSiteMeta] = useState(null);
   const [editKey, setEditKey] = useState('');
 
   const [currencyCode, setCurrencyCode] = useState(settings?.currencyCode || 'INR');
@@ -115,17 +116,19 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
         if (!connection.deviceCount) throw new Error('This FoxESS key has no visible inverters.');
       }
       const dcVal = dcCapacityKwp.trim() ? Number(dcCapacityKwp) : null;
+      const specSummary = buildArraySpecSummary(siteMeta);
       await createAccount({
         name: name.trim(),
         apiKey: apiKey.trim(),
         baseUrl: baseUrl.trim() || 'https://www.foxesscloud.com',
         dcCapacityKwp: dcVal && dcVal > 0 ? dcVal : null,
-        arraySpec: arraySpec.trim() || null,
+        arraySpec: specSummary || null,
+        siteMeta: siteMeta || null,
       });
       setName('');
       setApiKey('');
       setDcCapacityKwp('');
-      setArraySpec('');
+      setSiteMeta(null);
       setTestResult(null);
       setPlantSuccess('Plant added and telemetry refreshed.');
       await onDataChanged(true);
@@ -140,7 +143,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
     setEditingId(acc.id);
     setEditName(acc.name || '');
     setEditDc(acc.dcCapacityKwp ? String(acc.dcCapacityKwp) : '');
-    setEditSpec(acc.arraySpec || '');
+    setEditSiteMeta(acc.siteMeta || null);
     setEditKey('');
   };
 
@@ -149,14 +152,16 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
     setPlantError('');
     try {
       const dcTrim = editDc.trim();
-      const specTrim = editSpec.trim();
+      const specSummary = buildArraySpecSummary(editSiteMeta);
       await updateAccount(accId, {
         name: editName.trim() || undefined,
         apiKey: editKey.trim() || undefined,
         dcCapacityKwp: dcTrim ? Number(dcTrim) : null,
         clearDcCapacity: !dcTrim,
-        arraySpec: specTrim || null,
-        clearArraySpec: !specTrim,
+        arraySpec: specSummary || null,
+        clearArraySpec: !specSummary,
+        siteMeta: editSiteMeta || null,
+        clearSiteMeta: !editSiteMeta,
       });
       setEditingId(null);
       setPlantSuccess('Plant updated.');
@@ -316,23 +321,17 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
               </div>
             </div>
 
-            <div>
-              <label htmlFor="add-plant-spec" className="mb-1 block text-xs font-medium text-slate-300">
-                Panel setup &amp; string mapping (count, model, direction/tilt, input)
-              </label>
-              <input
-                id="add-plant-spec"
-                name="arraySpec"
-                type="text"
-                value={arraySpec}
-                onChange={(e) => setArraySpec(e.target.value)}
-                placeholder="e.g. 6×610W South 15° · PV1"
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
-              />
-              <p className="mt-1 text-[11px] text-slate-400">
-                Optional — automatically parsed to cross-check East/West vs physical shade, rated kWp, and PV1/PV2 channel mapping.
-              </p>
-            </div>
+            <details className="solar-disclosure sp-connect-site-box">
+              <summary>Map pin, panel count &amp; facing direction (optional)</summary>
+              <div className="mt-3">
+                <SiteSetupEditor
+                  siteMeta={siteMeta}
+                  dcCapacityKwp={dcCapacityKwp}
+                  onChangeMeta={setSiteMeta}
+                  onChangeDc={setDcCapacityKwp}
+                />
+              </div>
+            </details>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="sm:col-span-2">
@@ -707,66 +706,78 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
             const connection = acc.error ? 'Connection unavailable' : devices.length ? `${connected} online · ${coverage ? 'Readings received' : 'Awaiting readings'}` : 'No inverters found';
             const isEditing = editingId === acc.id;
 
+            const detectedStrings = devices[0]?.metricMap
+              ? Object.keys(devices[0].metricMap)
+                  .filter((k) => /^pv\d+(Power|Volt|Current)$/.test(k) && Number(devices[0].metricMap[k]?.value) > 0)
+                  .map((k) => k.match(/^pv\d+/)[0].toUpperCase())
+                  .filter((v, i, arr) => arr.indexOf(v) === i)
+              : [];
+
             return (
               <div key={acc.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
                 {isEditing ? (
-                  <div className="flex flex-1 flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={editName}
-                      onChange={(e) => setEditName(e.target.value)}
-                      placeholder="Plant name"
-                      aria-label="Edit plant name"
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  <div className="sp-edit-plant-drawer">
+                    <div className="sp-edit-plant-top">
+                      <div>
+                        <label className="sp-site-sub" htmlFor={`edit-name-${acc.id}`}>Plant name</label>
+                        <input
+                          id={`edit-name-${acc.id}`}
+                          type="text"
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          placeholder="Plant name"
+                          className="sp-site-input"
+                        />
+                      </div>
+                      <div>
+                        <label className="sp-site-sub" htmlFor={`edit-key-${acc.id}`}>New API key (optional)</label>
+                        <input
+                          id={`edit-key-${acc.id}`}
+                          type="password"
+                          value={editKey}
+                          onChange={(e) => setEditKey(e.target.value)}
+                          placeholder="Keep current key"
+                          autoComplete="off"
+                          className="sp-site-input font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <SiteSetupEditor
+                      siteMeta={editSiteMeta}
+                      dcCapacityKwp={editDc}
+                      detectedStrings={detectedStrings}
+                      onChangeMeta={setEditSiteMeta}
+                      onChangeDc={setEditDc}
+                      defaultMapOpen
                     />
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={editDc}
-                      onChange={(e) => setEditDc(e.target.value)}
-                      placeholder="Auto DC kWp"
-                      aria-label="Edit DC kWp"
-                      className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                    />
-                    <input
-                      type="text"
-                      value={editSpec}
-                      onChange={(e) => setEditSpec(e.target.value)}
-                      placeholder="Array spec (e.g. 6x550W South · PV1)"
-                      aria-label="Array spec"
-                      className="w-56 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                    />
-                    <input
-                      type="password"
-                      value={editKey}
-                      onChange={(e) => setEditKey(e.target.value)}
-                      placeholder="New API key (optional)"
-                      aria-label="New API key"
-                      className="w-48 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleSaveEdit(acc.id)}
-                      className="rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950"
-                    >
-                      Save
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingId(null)}
-                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300"
-                    >
-                      Cancel
-                    </button>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSaveEdit(acc.id)}
+                        disabled={savingPlant}
+                        className="rounded-lg bg-emerald-500 px-3.5 py-1.5 font-semibold text-slate-950"
+                      >
+                        {savingPlant ? 'Saving…' : 'Save changes'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingId(null)}
+                        className="rounded-lg border border-slate-700 px-3.5 py-1.5 text-slate-300"
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <>
                     <div className="space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-semibold text-slate-100">{acc.name}</span>
-                        {acc.plant?.city && (
+                        {(acc.siteMeta?.locationLabel || acc.plant?.city) && (
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
-                            {acc.plant.city}
+                            {acc.siteMeta?.locationLabel || acc.plant.city}
                           </span>
                         )}
                         {acc.arraySpec && (
