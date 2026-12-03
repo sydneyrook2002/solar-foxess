@@ -1,0 +1,1229 @@
+"""Engineering diagnostics and statistical analysis for multi-plant FoxESS telemetry."""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+SOLAR_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
+BUCKET_MS = 5 * 60 * 1000
+
+DIAGNOSTIC_VARIABLES = [
+    "pvPower",
+    "pv1Power",
+    "pv1Volt",
+    "pv1Current",
+    "generationPower",
+    "RVolt",
+    "RCurrent",
+    "RFreq",
+    "invTemperation",
+    "boostTemperation",
+    "ambientTemperation",
+    "runningState",
+]
+
+EVIDENCE_VARIABLES = {
+    **{f"pv{index}{metric}": (unit, f"PV{index} {label}")
+       for index in range(1, 25) for metric, unit, label in
+       [("Volt", "V", "voltage"), ("Current", "A", "current"), ("Power", "kW", "power")]},
+    **{f"{phase}{metric}": (unit, f"Phase {phase} {label}")
+       for phase in "RST" for metric, unit, label in
+       [("Volt", "V", "voltage"), ("Current", "A", "current"), ("Freq", "Hz", "frequency"), ("Power", "kW", "power")]},
+}
+
+
+def diagnostic_variables(metrics: dict[str, Any]) -> list[str]:
+    optional = [
+        key for key in EVIDENCE_VARIABLES
+        if key in metrics and isinstance(metrics[key].get("value"), (int, float))
+        and metrics[key]["value"] != 0
+    ]
+    # Ask for all three electrical readings on a string confirmed by any one channel.
+    strings = {key[:next(index for index, char in enumerate(key[2:], 2) if not char.isdigit())]
+               for key in optional if key.startswith("pv")}
+    phases = {key[0] for key in optional if key[0] in "RST"}
+    channels = [key for key in EVIDENCE_VARIABLES
+                if key[0] in phases or any(key == string + suffix for string in strings for suffix in ("Volt", "Current", "Power"))]
+    return list(dict.fromkeys([*DIAGNOSTIC_VARIABLES, *optional, *channels]))
+
+
+def parse_foxess_time(time_str: str) -> datetime | None:
+    """Parse FoxESS timestamp like '2026-12-01 06:21:29 IST+0530' into naive local datetime."""
+    if not time_str or len(time_str) < 19:
+        return None
+    try:
+        dt = datetime.fromisoformat(time_str[:19])
+        offset = time_str[-6:] if time_str[-6:-5] in ("+", "-") else time_str[-5:]
+        if time_str.endswith("Z"):
+            dt = dt.replace(tzinfo=timezone.utc)
+        elif offset[:1] in ("+", "-"):
+            dt = dt.replace(tzinfo=datetime.strptime(offset, "%z").tzinfo)
+        if dt.tzinfo is not None:
+            return dt.astimezone(SOLAR_TIMEZONE).replace(tzinfo=None)
+        return dt
+    except ValueError:
+        return None
+
+
+def bucket_5min(dt: datetime) -> datetime:
+    """Floor datetime to the nearest 5-minute boundary."""
+    minute = (dt.minute // 5) * 5
+    return dt.replace(minute=minute, second=0, microsecond=0)
+
+
+def _rank_array(values: list[float]) -> list[float]:
+    """Compute average ranks (1-based) for Spearman correlation."""
+    n = len(values)
+    indexed = sorted(enumerate(values), key=lambda x: x[1])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and indexed[j + 1][1] == indexed[i][1]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[indexed[k][0]] = avg_rank
+        i = j + 1
+    return ranks
+
+
+def pearson_corr(xs: list[float], ys: list[float]) -> float | None:
+    """Compute Pearson correlation coefficient for paired samples."""
+    n = len(xs)
+    if n < 3:
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = sum((x - mx) ** 2 for x in xs)
+    dy = sum((y - my) ** 2 for y in ys)
+    denom = math.sqrt(dx * dy)
+    if denom == 0:
+        return None
+    return round(num / denom, 4)
+
+
+def spearman_corr(xs: list[float], ys: list[float]) -> float | None:
+    """Compute Spearman rank correlation coefficient for paired samples."""
+    if len(xs) < 3:
+        return None
+    return pearson_corr(_rank_array(xs), _rank_array(ys))
+
+
+def paired_correlation(
+    xs: list[float | None],
+    ys: list[float | None],
+    total_possible: int,
+) -> dict[str, Any]:
+    """Compute Pearson, Spearman, sample count, and coverage over non-null pairs."""
+    pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if x is not None and y is not None]
+    n = len(pairs)
+    px = [p[0] for p in pairs]
+    py = [p[1] for p in pairs]
+    coverage = round((n / total_possible) * 100.0, 1) if total_possible > 0 else 0.0
+    return {
+        "pearson": pearson_corr(px, py),
+        "spearman": spearman_corr(px, py),
+        "n": n,
+        "coveragePct": coverage,
+    }
+
+
+def linear_regression(xs: list[float], ys: list[float]) -> dict[str, Any]:
+    """Ordinary least squares y = slope * x + intercept with R^2 and RMSE."""
+    n = len(xs)
+    if n < 3:
+        return {"n": n, "slope": None, "intercept": None, "r2": None, "rmse": None, "meanResidual": None}
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        return {"n": n, "slope": None, "intercept": None, "r2": None, "rmse": None, "meanResidual": None}
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    slope = sxy / sxx
+    intercept = my - slope * mx
+    residuals = [y - (slope * x + intercept) for x, y in zip(xs, ys)]
+    ss_res = sum(r ** 2 for r in residuals)
+    ss_tot = sum((y - my) ** 2 for y in ys)
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else None
+    rmse = math.sqrt(ss_res / n)
+    return {
+        "n": n,
+        "slope": round(slope, 4),
+        "intercept": round(intercept, 4),
+        "r2": round(r2, 4) if r2 is not None else None,
+        "rmse": round(rmse, 4),
+        "meanResidual": round(sum(residuals) / n, 4),
+    }
+
+
+def _quantiles(values: list[float]) -> dict[str, float | None]:
+    """Compute min, Q1, median, Q3, max, and IQR for sorted numeric samples."""
+    if not values:
+        return {"min": None, "q1": None, "median": None, "q3": None, "max": None, "iqr": None}
+    s = sorted(values)
+    n = len(s)
+
+    def _pct(p: float) -> float:
+        idx = p * (n - 1)
+        lo = int(math.floor(idx))
+        hi = int(math.ceil(idx))
+        if lo == hi:
+            return s[lo]
+        return s[lo] + (s[hi] - s[lo]) * (idx - lo)
+
+    q1 = _pct(0.25)
+    med = _pct(0.50)
+    q3 = _pct(0.75)
+    return {
+        "min": round(s[0], 3),
+        "q1": round(q1, 3),
+        "median": round(med, 3),
+        "q3": round(q3, 3),
+        "max": round(s[-1], 3),
+        "iqr": round(q3 - q1, 3),
+    }
+
+
+def _compute_condition_bins(
+    daytime_rows: list[dict[str, Any]],
+    plant_names: list[str],
+    reference_plant: str,
+    bin_width: float = 0.5,
+    exclude_disturbed: bool = False,
+    period_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    """Group matched timestamps into 0.25 or 0.5 kW reference generation bins."""
+    max_kw = 4.0
+    bin_defs: list[tuple[float, float, str]] = []
+    lo = 0.0
+    while lo < max_kw - 1e-9:
+        hi = round(lo + bin_width, 2)
+        bin_defs.append((round(lo, 2), hi, f"{lo:.2f}-{hi:.2f} kW"))
+        lo = hi
+    bin_defs.append((max_kw, 10.0, f"{max_kw:.2f}+ kW"))
+
+    results: list[dict[str, Any]] = []
+
+    for lo, hi, label in bin_defs:
+        bin_rows = []
+        for r in daytime_rows:
+            if period_filter == "morning" and r["period"] != "morning":
+                continue
+            if period_filter == "afternoon" and r["period"] not in ("afternoon", "midday"):
+                continue
+            if period_filter == "pm_only" and int(r["isoTime"][11:13]) < 12:
+                continue
+            if period_filter == "am_only" and int(r["isoTime"][11:13]) >= 12:
+                continue
+            rp = r["plants"].get(reference_plant, {}).get("pv1Power")
+            if rp is not None and lo <= rp < hi:
+                bin_rows.append(r)
+
+        ref_count = len(bin_rows)
+        if ref_count == 0:
+            continue
+
+        ref_powers = [r["plants"][reference_plant]["pv1Power"] for r in bin_rows]
+        ref_med_p = _quantiles(ref_powers)["median"] or 0.0
+
+        plants_in_bin: dict[str, Any] = {}
+        for p in plant_names:
+            matched_pairs = []
+            for r in bin_rows:
+                pd = r["plants"].get(p, {})
+                ref_pd = r["plants"].get(reference_plant, {})
+                pp = pd.get("pv1Power")
+                rp = ref_pd.get("pv1Power")
+                if pp is None or rp is None:
+                    continue
+                if exclude_disturbed:
+                    rv = pd.get("RVolt")
+                    if (rv is not None and rv >= 250.0) or (rp >= 0.30 and pp <= 0.05):
+                        continue
+                matched_pairs.append((pd, ref_pd))
+
+            n = len(matched_pairs)
+            cov = round((n / ref_count) * 100.0, 1) if ref_count > 0 else 0.0
+
+            p_vals = [m[0]["pv1Power"] for m in matched_pairs if m[0].get("pv1Power") is not None]
+            v_vals = [m[0]["pv1Volt"] for m in matched_pairs if m[0].get("pv1Volt") is not None]
+            i_vals = [m[0]["pv1Current"] for m in matched_pairs if m[0].get("pv1Current") is not None]
+            rv_vals = [m[0]["RVolt"] for m in matched_pairs if m[0].get("RVolt") is not None]
+            t_vals = [m[0]["invTemperation"] for m in matched_pairs if m[0].get("invTemperation") is not None]
+
+            ratios = [m[0]["pv1Power"] / m[1]["pv1Power"] for m in matched_pairs if m[1].get("pv1Power", 0) >= 0.15]
+            dv_vals = [m[0]["pv1Volt"] - m[1]["pv1Volt"] for m in matched_pairs if m[0].get("pv1Volt") is not None and m[1].get("pv1Volt") is not None]
+            di_vals = [m[0]["pv1Current"] - m[1]["pv1Current"] for m in matched_pairs if m[0].get("pv1Current") is not None and m[1].get("pv1Current") is not None]
+            drv_vals = [m[0]["RVolt"] - m[1]["RVolt"] for m in matched_pairs if m[0].get("RVolt") is not None and m[1].get("RVolt") is not None]
+            dt_vals = [m[0]["invTemperation"] - m[1]["invTemperation"] for m in matched_pairs if m[0].get("invTemperation") is not None and m[1].get("invTemperation") is not None]
+
+            pq = _quantiles(p_vals)
+            vq = _quantiles(v_vals)
+            iq = _quantiles(i_vals)
+            rvq = _quantiles(rv_vals)
+            tq = _quantiles(t_vals)
+
+            deficit_pct = (
+                round(((pq["median"] - ref_med_p) / ref_med_p) * 100.0, 2)
+                if pq["median"] is not None and ref_med_p > 0
+                else None
+            )
+
+            plants_in_bin[p] = {
+                "n": n,
+                "coveragePct": cov,
+                "medianVolt": vq["median"],
+                "iqrVolt": vq["iqr"],
+                "voltBox": [vq["min"], vq["q1"], vq["median"], vq["q3"], vq["max"]] if vq["median"] is not None else None,
+                "medianCurrent": iq["median"],
+                "iqrCurrent": iq["iqr"],
+                "currentBox": [iq["min"], iq["q1"], iq["median"], iq["q3"], iq["max"]] if iq["median"] is not None else None,
+                "medianPower": pq["median"],
+                "iqrPower": pq["iqr"],
+                "powerBox": [pq["min"], pq["q1"], pq["median"], pq["q3"], pq["max"]] if pq["median"] is not None else None,
+                "relativeDeficitPct": deficit_pct,
+                "medianRatio": _quantiles(ratios)["median"],
+                "medianDeltaVolt": _quantiles(dv_vals)["median"],
+                "medianDeltaCurrent": _quantiles(di_vals)["median"],
+                "medianDeltaGridVolt": _quantiles(drv_vals)["median"],
+                "medianDeltaTemp": _quantiles(dt_vals)["median"],
+                "medianGridVolt": rvq["median"],
+                "medianInvTemp": tq["median"],
+            }
+
+        results.append({
+            "bin": label,
+            "minKw": lo,
+            "maxKw": hi,
+            "refSamples": ref_count,
+            "refMedianPower": ref_med_p,
+            "plants": plants_in_bin,
+        })
+
+    return results
+
+
+def _detect_plateau_and_nonlinearity(
+    bins: list[dict[str, Any]],
+    plant_names: list[str],
+    reference_plant: str,
+) -> dict[str, Any]:
+    """Detect whether current or power plateaus / drops nonlinearly at higher reference power."""
+    summary: dict[str, Any] = {}
+    low_bins = [b for b in bins if b["maxKw"] <= 1.25]
+    high_bins = [b for b in bins if b["minKw"] >= 1.5]
+
+    for p in plant_names:
+        low_ratios = [b["plants"][p]["medianRatio"] for b in low_bins if b["plants"].get(p, {}).get("medianRatio") is not None]
+        high_ratios = [b["plants"][p]["medianRatio"] for b in high_bins if b["plants"].get(p, {}).get("medianRatio") is not None]
+        high_currents = [b["plants"][p]["medianCurrent"] for b in high_bins if b["plants"].get(p, {}).get("medianCurrent") is not None]
+        high_powers = [b["plants"][p]["medianPower"] for b in high_bins if b["plants"].get(p, {}).get("medianPower") is not None]
+
+        low_r = round(sum(low_ratios) / len(low_ratios), 3) if low_ratios else None
+        high_r = round(sum(high_ratios) / len(high_ratios), 3) if high_ratios else None
+
+        pattern = "Proportional / Reference-Aligned"
+        if p != reference_plant and low_r is not None and high_r is not None:
+            if low_r - high_r >= 0.15:
+                pattern = "High-Generation Divergence / Current Plateau"
+            elif high_r - low_r >= 0.15:
+                pattern = "Low-Generation Deficit / High-Power Recovery"
+            elif high_r < 0.85:
+                pattern = "Broad Amplitude Reduction"
+
+        summary[p] = {
+            "lowPowerMeanRatio": low_r,
+            "highPowerMeanRatio": high_r,
+            "maxBinMedianCurrent": max(high_currents) if high_currents else None,
+            "maxBinMedianPower": max(high_powers) if high_powers else None,
+            "pattern": pattern,
+        }
+    return summary
+
+
+def _compute_weighted_regimes(
+    daytime_rows: list[dict[str, Any]],
+    plant_names: list[str],
+    volt_threshold: float,
+) -> dict[str, dict[str, Any]]:
+    """Compute sample, time-weighted, and energy-weighted operating regime statistics."""
+    regimes: dict[str, dict[str, Any]] = {}
+    max_dt_hours = 0.25  # Cap interval weight at 15 min across missing gaps
+
+    for p in plant_names:
+        pts: list[dict[str, Any]] = []
+        for idx, r in enumerate(daytime_rows):
+            pd = r["plants"].get(p, {})
+            v = pd.get("pv1Volt")
+            i = pd.get("pv1Current")
+            pw = pd.get("pv1Power")
+            if v is not None and i is not None and pw is not None and pw >= 0.05:
+                if idx + 1 < len(daytime_rows):
+                    dt_h = min((daytime_rows[idx + 1]["ts"] - r["ts"]) / 3_600_000.0, max_dt_hours)
+                else:
+                    dt_h = 5.0 / 60.0
+                dt_h = max(dt_h, 0.0)
+                pts.append({"v": v, "i": i, "p": pw, "dtH": dt_h, "eKwh": pw * dt_h})
+
+        total_n = len(pts)
+        total_h = sum(pt["dtH"] for pt in pts)
+        total_kwh = sum(pt["eKwh"] for pt in pts)
+
+        high = [pt for pt in pts if pt["v"] >= volt_threshold]
+        low = [pt for pt in pts if pt["v"] < volt_threshold]
+
+        high_h = sum(pt["dtH"] for pt in high)
+        high_kwh = sum(pt["eKwh"] for pt in high)
+
+        regimes[p] = {
+            "voltThreshold": volt_threshold,
+            "totalPoints": total_n,
+            "totalHours": round(total_h, 2),
+            "totalEnergyKwh": round(total_kwh, 2),
+            "medianVolt": _quantiles([pt["v"] for pt in pts])["median"],
+            "medianCurrent": _quantiles([pt["i"] for pt in pts])["median"],
+            "highVoltSharePct": round((len(high) / total_n) * 100.0, 1) if total_n else 0.0,
+            "highVoltTimeWeightedPct": round((high_h / total_h) * 100.0, 1) if total_h > 0 else 0.0,
+            "highVoltEnergyWeightedPct": round((high_kwh / total_kwh) * 100.0, 1) if total_kwh > 0 else 0.0,
+            "highVoltMeanPower": round(sum(pt["p"] for pt in high) / len(high), 3) if high else None,
+            "nominalVoltMeanPower": round(sum(pt["p"] for pt in low) / len(low), 3) if low else None,
+        }
+    return regimes
+
+
+def _compute_voltage_drop_transitions(
+    daytime_rows: list[dict[str, Any]],
+    plant_names: list[str],
+    reference_plant: str,
+    plant_meta: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Detect transitions where PV voltage drops while current & power increase significantly."""
+    transitions: list[dict[str, Any]] = []
+    for p in plant_names:
+        meta = plant_meta.get(p, {})
+        for idx in range(1, len(daytime_rows)):
+            prev_pd = daytime_rows[idx - 1]["plants"].get(p, {})
+            curr_pd = daytime_rows[idx]["plants"].get(p, {})
+            prev_ref = daytime_rows[idx - 1]["plants"].get(reference_plant, {}).get("pv1Power")
+            curr_ref = daytime_rows[idx]["plants"].get(reference_plant, {}).get("pv1Power")
+
+            v0, v1 = prev_pd.get("pv1Volt"), curr_pd.get("pv1Volt")
+            i0, i1 = prev_pd.get("pv1Current"), curr_pd.get("pv1Current")
+            p0, p1 = prev_pd.get("pv1Power"), curr_pd.get("pv1Power")
+
+            if None in (v0, v1, i0, i1, p0, p1):
+                continue
+
+            dv = round(v1 - v0, 1)
+            di = round(i1 - i0, 2)
+            dp = round(p1 - p0, 3)
+
+            if dv <= -15.0 and di >= 0.5 and dp >= 0.25:
+                rv0, rv1 = prev_pd.get("RVolt"), curr_pd.get("RVolt")
+                t0, t1 = prev_pd.get("invTemperation"), curr_pd.get("invTemperation")
+                d_ref = round(curr_ref - prev_ref, 3) if (prev_ref is not None and curr_ref is not None) else None
+                d_rvolt = round(rv1 - rv0, 1) if (rv0 is not None and rv1 is not None) else None
+                d_temp = round(t1 - t0, 1) if (t0 is not None and t1 is not None) else None
+                transitions.append({
+                    "plant": p,
+                    "ts": daytime_rows[idx]["ts"],
+                    "time": daytime_rows[idx]["isoTime"],
+                    "pv1VoltBefore": v0,
+                    "pv1VoltAfter": v1,
+                    "deltaVolt": dv,
+                    "pv1CurrentBefore": i0,
+                    "pv1CurrentAfter": i1,
+                    "deltaCurrent": di,
+                    "pv1PowerBefore": p0,
+                    "pv1PowerAfter": p1,
+                    "deltaPower": dp,
+                    "deltaRefPower": d_ref,
+                    "deltaGridVolt": d_rvolt,
+                    "deltaInvTemp": d_temp,
+                    "runningState": meta.get("runningState"),
+                    "faultCount": meta.get("faultCount"),
+                })
+    return sorted(transitions, key=lambda x: x["ts"], reverse=True)[:50]
+
+
+def _compute_period_separation(
+    daytime_rows: list[dict[str, Any]],
+    plant_names: list[str],
+    reference_plant: str,
+) -> dict[str, Any]:
+    """Separate fault-free operating periods from shutdown/reconnection & >=250V grid periods."""
+    sep: dict[str, Any] = {}
+    for p in plant_names:
+        fault_free_ratios: list[float] = []
+        disturbed_ratios: list[float] = []
+        disturbed_count = 0
+        fault_free_count = 0
+
+        for r in daytime_rows:
+            pd = r["plants"].get(p, {})
+            rp = r["plants"].get(reference_plant, {}).get("pv1Power")
+            pp = pd.get("pv1Power")
+            rv = pd.get("RVolt")
+            if pp is None:
+                continue
+
+            is_disturbed = (rv is not None and rv >= 250.0) or (
+                rp is not None and rp >= 0.30 and pp <= 0.05
+            )
+            if is_disturbed:
+                disturbed_count += 1
+                if rp is not None and rp >= 0.30:
+                    disturbed_ratios.append(pp / rp)
+            else:
+                fault_free_count += 1
+                if rp is not None and rp >= 0.30:
+                    fault_free_ratios.append(pp / rp)
+
+        sep[p] = {
+            "faultFreeSamples": fault_free_count,
+            "shutdownOrOvervoltSamples": disturbed_count,
+            "faultFreeMeanRatioVsRef": round(sum(fault_free_ratios) / len(fault_free_ratios), 3)
+            if fault_free_ratios
+            else None,
+            "disturbedMeanRatioVsRef": round(sum(disturbed_ratios) / len(disturbed_ratios), 3)
+            if disturbed_ratios
+            else None,
+        }
+    return sep
+
+
+def _compute_firmware_serial_comparison(plant_meta: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Compare firmware versions and serial-number prefixes generically across plants."""
+    rows = []
+    for p, m in plant_meta.items():
+        sn = m.get("deviceSN") or ""
+        sn_group = sn[:8] if len(sn) >= 8 else (sn or "Unknown")
+        rows.append({
+            "plant": p,
+            "serialGroup": sn_group,
+            "deviceSN": sn,
+            "productType": m.get("productType"),
+            "hardwareVersion": m.get("hardwareVersion"),
+            "masterVersion": m.get("masterVersion"),
+            "slaveVersion": m.get("slaveVersion"),
+            "managerVersion": m.get("managerVersion"),
+            "afciVersion": m.get("afciVersion"),
+        })
+
+    def _distinct(field: str) -> list[Any]:
+        return sorted({str(r.get(field)) for r in rows})
+
+    return {
+        "plants": rows,
+        "differences": {
+            "masterVersion": len(_distinct("masterVersion")) > 1,
+            "slaveVersion": len(_distinct("slaveVersion")) > 1,
+            "managerVersion": len(_distinct("managerVersion")) > 1,
+            "afciVersion": len(_distinct("afciVersion")) > 1,
+            "hardwareVersion": len(_distinct("hardwareVersion")) > 1,
+            "serialGroup": len(_distinct("serialGroup")) > 1,
+        },
+    }
+
+
+def _evaluate_hypotheses(
+    plant_stats: dict[str, Any],
+    reference_plant: str,
+    regression: dict[str, Any],
+    regimes: dict[str, Any],
+    transitions: list[dict[str, Any]],
+    period_sep: dict[str, Any],
+    firmware_cmp: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deterministically evaluate hypotheses as Supported, Contradicted, or Unresolved."""
+    hypotheses: list[dict[str, Any]] = []
+    ref_s = plant_stats.get(reference_plant, {})
+    other_plants = [p for p in plant_stats if p != reference_plant]
+
+    # H1: Pure proportional amplitude scaling vs distinct MPPT operating regime
+    ref_kwh = ref_s.get("integratedWindowKwh") or 0
+    lagging_plants = [
+        p
+        for p in other_plants
+        if ref_kwh > 0 and (plant_stats[p].get("integratedWindowKwh") or 0) < ref_kwh * 0.90
+    ]
+    focus_plants = lagging_plants or other_plants
+    high_v_shares = [regimes[p]["highVoltTimeWeightedPct"] for p in focus_plants if p in regimes]
+    ref_v_share = regimes.get(reference_plant, {}).get("highVoltTimeWeightedPct", 0.0)
+    r2_vals = [regression[p].get("r2") for p in focus_plants if regression.get(p, {}).get("r2") is not None]
+
+    if focus_plants and high_v_shares and max(high_v_shares) >= 30.0 and ref_v_share < 15.0:
+        f_shares_str = ", ".join(f"{p}={regimes[p]['highVoltTimeWeightedPct']}%" for p in focus_plants)
+        f_r2_str = ", ".join(f"{p}={regression[p].get('r2')}" for p in focus_plants)
+        hypotheses.append({
+            "id": "mppt-regime-divergence",
+            "hypothesis": "Trailing plants operate in a distinct high-voltage / low-current MPPT region rather than simple proportional amplitude scaling.",
+            "status": "Supported",
+            "evidence": f"Time-weighted share >= {regimes[focus_plants[0]]['voltThreshold']}V: {f_shares_str} vs {reference_plant}={ref_v_share}%. Linear R^2 vs {reference_plant}: {f_r2_str}.",
+            "caveat": "Historical V/I operating points show where the inverter operated, not controlled I-V curves; string Voc/shading checks are still required.",
+        })
+    elif focus_plants:
+        hypotheses.append({
+            "id": "mppt-regime-divergence",
+            "hypothesis": "Trailing plants operate in a distinct high-voltage / low-current MPPT region.",
+            "status": "Contradicted" if r2_vals and min(r2_vals) >= 0.85 else "Unresolved",
+            "evidence": f"Time-weighted >= threshold shares: { {p: regimes[p]['highVoltTimeWeightedPct'] for p in focus_plants if p in regimes} }.",
+            "caveat": "Evaluated over selected window only.",
+        })
+
+    # H2: Intermittent voltage-drop / power-jump transitions independent of irradiance
+    indep_jumps = [t for t in transitions if t.get("deltaRefPower") is not None and abs(t["deltaRefPower"]) < 0.25]
+    if transitions:
+        hypotheses.append({
+            "id": "voltage-drop-recovery",
+            "hypothesis": "Underperforming plants occasionally jump from high-V/low-I to lower-V/higher-I/power independently of sunlight changes.",
+            "status": "Supported" if indep_jumps else "Unresolved",
+            "evidence": f"Detected {len(transitions)} voltage-drop/power-jump transition(s) (dV <= -15V, dI >= +0.5A, dP >= +0.25kW); {len(indep_jumps)} occurred while reference plant power changed by < 0.25 kW.",
+            "caveat": "Small cloud edges on one rooftop vs another cannot be ruled out without a local pyranometer.",
+        })
+    else:
+        hypotheses.append({
+            "id": "voltage-drop-recovery",
+            "hypothesis": "Underperforming plants occasionally jump from high-V/low-I to lower-V/higher-I/power.",
+            "status": "Unresolved",
+            "evidence": "No transitions met dV <= -15V, dI >= +0.5A, dP >= +0.25kW in the selected window.",
+            "caveat": "Try widening the date range or lowering thresholds.",
+        })
+
+    # H3: Grid overvoltage (>=250V) or shutdowns explain the entire deficit
+    overvolt_plants = sorted({ev["plant"] for ev in events if ev["type"] == "grid_overvoltage"})
+    ff_ratios = {
+        p: period_sep[p]["faultFreeMeanRatioVsRef"]
+        for p in focus_plants
+        if p in period_sep and period_sep[p].get("faultFreeMeanRatioVsRef") is not None
+    }
+    if focus_plants:
+        hypotheses.append({
+            "id": "grid-fault-causation",
+            "hypothesis": "Grid overvoltage or inverter shutdown/reconnection events explain the generation deficit.",
+            "status": "Contradicted" if (ff_ratios and min(ff_ratios.values()) < 0.85) else "Unresolved",
+            "evidence": f"Plants with >=250V RVolt samples: {overvolt_plants or 'None'}. During fault-free periods, trailing plant mean ratio vs {reference_plant}: {ff_ratios or 'N/A'}.",
+            "caveat": "Positive correlation between RVolt and generation does not imply causation (both rise during midday).",
+        })
+
+    # H4: Firmware or hardware version differences across plants
+    if len(plant_stats) >= 2:
+        diffs = firmware_cmp.get("differences", {})
+        fw_diff_fields = [k for k, v in diffs.items() if v and k != "serialGroup"]
+        serial_groups = sorted({r.get("serialGroup", "Unknown") for r in firmware_cmp.get("plants", [])})
+        hypotheses.append({
+            "id": "firmware-difference",
+            "hypothesis": "Visible inverter firmware or hardware version differences across plants explain output differences.",
+            "status": "Contradicted" if not fw_diff_fields else "Unresolved",
+            "evidence": f"Serial prefixes present: {serial_groups}. Exposed version fields differing across plants: {fw_diff_fields or 'None (all report identical master/slave/manager/AFCI versions)'}.",
+            "caveat": "Internal factory calibration or undocumented hardware revisions cannot be ruled out from API metadata alone.",
+        })
+
+    # H5: DC-to-AC conversion efficiency difference
+    effs = {p: plant_stats[p].get("meanEfficiencyPct") for p in plant_stats}
+    valid_effs = [v for v in effs.values() if v is not None]
+    eff_spread = round(max(valid_effs) - min(valid_effs), 2) if len(valid_effs) >= 2 else None
+    hypotheses.append({
+        "id": "conversion-efficiency",
+        "hypothesis": "Lower DC-to-AC inverter conversion efficiency causes the underperformance.",
+        "status": "Contradicted" if (eff_spread is not None and eff_spread <= 3.0) else "Unresolved",
+        "evidence": f"Mean daytime DC-to-AC conversion efficiencies: {effs} (spread: {eff_spread}%).",
+        "caveat": "Deficit is already present on the DC side (pv1Power = pv1Volt x pv1Current).",
+    })
+
+    return hypotheses
+    hhmm = dt.hour * 60 + dt.minute
+    if 360 <= hhmm < 600:
+        return "morning"
+    if 600 <= hhmm < 870:
+        return "midday"
+    if 870 <= hhmm <= 1110:
+        return "afternoon"
+    return "night"
+
+
+def build_aligned_timeline(
+    plant_histories: dict[str, list[dict[str, Any]]],
+    plant_meta: dict[str, dict[str, Any]],
+    begin_dt: datetime,
+    end_dt: datetime,
+) -> list[dict[str, Any]]:
+    """Build a continuous 5-minute timeline from begin_dt to end_dt without compressing overnight gaps."""
+    bucket_map: dict[int, dict[str, Any]] = {}
+
+    for plant_name, datas in plant_histories.items():
+        for series in datas:
+            var_name = series.get("variable")
+            if not var_name:
+                continue
+            for pt in series.get("data", []):
+                dt = parse_foxess_time(pt.get("time", ""))
+                if dt is None or dt < begin_dt or dt > end_dt:
+                    continue
+                b_dt = bucket_5min(dt)
+                ts_ms = int(b_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+                if ts_ms not in bucket_map:
+                    bucket_map[ts_ms] = {
+                        "ts": ts_ms,
+                        "isoTime": b_dt.strftime("%Y-%m-%d %H:%M"),
+                        "shortTime": b_dt.strftime("%m-%d %H:%M"),
+                        "period": _classify_period(b_dt),
+                        "plants": {},
+                    }
+                if plant_name not in bucket_map[ts_ms]["plants"]:
+                    bucket_map[ts_ms]["plants"][plant_name] = {}
+                val = pt.get("value")
+                bucket_map[ts_ms]["plants"][plant_name][var_name] = (
+                    float(val) if isinstance(val, (int, float)) and math.isfinite(val) else None
+                )
+
+    # Also ensure continuous 5-minute grid markers exist overnight at 1-hour steps so Recharts time axis never compresses
+    cursor = bucket_5min(begin_dt)
+    end_b = bucket_5min(end_dt)
+    while cursor <= end_b:
+        ts_ms = int(cursor.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+        if ts_ms not in bucket_map:
+            bucket_map[ts_ms] = {
+                "ts": ts_ms,
+                "isoTime": cursor.strftime("%Y-%m-%d %H:%M"),
+                "shortTime": cursor.strftime("%m-%d %H:%M"),
+                "period": _classify_period(cursor),
+                "plants": {},
+            }
+        cursor += timedelta(minutes=5)
+
+    timeline = [bucket_map[k] for k in sorted(bucket_map.keys())]
+
+    # Derive efficiencyPct and normalizedPower (kW / kWp) per plant per timestamp
+    for row in timeline:
+        for plant_name, pdata in row["plants"].items():
+            pv1p = pdata.get("pv1Power")
+            genp = pdata.get("generationPower")
+            dc_kwp = plant_meta[plant_name]["dcCapacityKwp"]
+            pdata["normalizedPower"] = round(pv1p / dc_kwp, 4) if pv1p is not None and dc_kwp and dc_kwp > 0 else None
+            dc = pdata.get("pvPower")
+            if plant_meta[plant_name].get("batteryFree") and dc is not None and dc >= 0.2 and genp is not None and 0 <= genp <= dc:
+                pdata["efficiencyPct"] = round(genp / dc * 100, 2)
+            else:
+                pdata["efficiencyPct"] = None
+
+    return timeline
+
+
+def _classify_period(dt: datetime) -> str:
+    hhmm = dt.hour * 60 + dt.minute
+    if 360 <= hhmm < 600:
+        return "morning"
+    if 600 <= hhmm < 870:
+        return "midday"
+    if 870 <= hhmm <= 1110:
+        return "afternoon"
+    return "night"
+
+
+def _matched_energy_summary(
+    timeline: list[dict[str, Any]], plant_meta: dict[str, dict[str, Any]], reference: str, metric: str,
+) -> dict[str, Any]:
+    """Integrate only adjacent, jointly observed daytime intervals."""
+    names = list(plant_meta)
+    daylight = [row for row in timeline if row["period"] != "night"]
+    possible_intervals = 0
+    matched_intervals = 0
+    energy = dict.fromkeys(names, 0.0)
+    coverage = dict.fromkeys(names, 0)
+    daily: dict[str, dict[str, Any]] = {}
+    previous = None
+
+    for row in daylight:
+        date = row["isoTime"][:10]
+        day = daily.setdefault(date, {"possibleIntervals": 0, "matchedIntervals": 0, "energyKwh": dict.fromkeys(names, 0.0)})
+        current = {p: row["plants"].get(p, {}).get(metric) for p in names}
+        for p, power in current.items():
+            coverage[p] += power is not None
+        if previous is not None and row["ts"] - previous["ts"] == BUCKET_MS:
+            possible_intervals += 1
+            day["possibleIntervals"] += 1
+            prior = {p: previous["plants"].get(p, {}).get(metric) for p in names}
+            if names and all(current[p] is not None and prior[p] is not None for p in names):
+                matched_intervals += 1
+                day["matchedIntervals"] += 1
+                for p in names:
+                    step_kwh = (prior[p] + current[p]) * (5 / 120)
+                    energy[p] += step_kwh
+                    day["energyKwh"][p] += step_kwh
+        previous = row
+
+    baseline = energy.get(reference, 0)
+    rows = {}
+    for p in names:
+        cap = plant_meta[p]["dcCapacityKwp"]
+        rows[p] = {
+            "samples": coverage[p],
+            "energyKwh": round(energy[p], 3) if matched_intervals else None,
+            "specificYield": round(energy[p] / cap, 3) if matched_intervals and cap and cap > 0 else None,
+            "deltaPct": round(100 * (energy[p] / baseline - 1), 1) if baseline > 0 else None,
+        }
+    return {
+        "daytimeBuckets": len(daylight),
+        "possibleIntervals": possible_intervals,
+        "matchedIntervals": matched_intervals,
+        "plants": rows,
+        "byDate": {
+            date: {
+                **day,
+                "energyKwh": {
+                    p: round(value, 3) if day["matchedIntervals"] else None
+                    for p, value in day["energyKwh"].items()
+                },
+            }
+            for date, day in daily.items()
+        },
+    }
+
+
+def compute_diagnostics(
+    plant_histories: dict[str, list[dict[str, Any]]],
+    plant_meta: dict[str, dict[str, Any]],
+    reference_plant: str,
+    begin_dt: datetime,
+    end_dt: datetime,
+    volt_threshold: float = 245.0,
+    bin_width: float = 0.5,
+) -> dict[str, Any]:
+    """Run full waveform, correlation, MPPT, event, batch, and finding analysis."""
+    plant_names = list(plant_meta.keys())
+    if reference_plant not in plant_meta and plant_names:
+        reference_plant = plant_names[0]
+
+    timeline = build_aligned_timeline(plant_histories, plant_meta, begin_dt, end_dt)
+
+    # Daytime rows where at least one plant has valid pv1Power
+    daytime_rows = [
+        r
+        for r in timeline
+        if r["period"] != "night" and any(r["plants"].get(p, {}).get("pv1Power") is not None for p in plant_names)
+    ]
+    total_daytime = len(daytime_rows)
+
+    # 1. Waveform, relative ratios, regression & period analysis
+    waveform_series: list[dict[str, Any]] = []
+    regression_summary: dict[str, Any] = {}
+    period_summary: dict[str, dict[str, Any]] = {}
+
+    for row in timeline:
+        ref_p = row["plants"].get(reference_plant, {}).get("pv1Power")
+        entry: dict[str, Any] = {
+            "ts": row["ts"],
+            "isoTime": row["isoTime"],
+            "shortTime": row["shortTime"],
+            "period": row["period"],
+        }
+        for p in plant_names:
+            pd = row["plants"].get(p, {})
+            pv1p = pd.get("pv1Power")
+            entry[f"{p}__pv1Power"] = pv1p
+            entry[f"{p}__pv1Volt"] = pd.get("pv1Volt")
+            entry[f"{p}__pv1Current"] = pd.get("pv1Current")
+            entry[f"{p}__generationPower"] = pd.get("generationPower")
+            entry[f"{p}__pvPower"] = pd.get("pvPower")
+            entry[f"{p}__runningState"] = pd.get("runningState")
+            for field in EVIDENCE_VARIABLES.keys() & pd.keys():
+                entry[f"{p}__{field}"] = pd[field]
+            entry[f"{p}__RVolt"] = pd.get("RVolt")
+            entry[f"{p}__RCurrent"] = pd.get("RCurrent")
+            entry[f"{p}__RFreq"] = pd.get("RFreq")
+            entry[f"{p}__invTemp"] = pd.get("invTemperation")
+            entry[f"{p}__boostTemp"] = pd.get("boostTemperation")
+            entry[f"{p}__ambientTemp"] = pd.get("ambientTemperation")
+            entry[f"{p}__efficiencyPct"] = pd.get("efficiencyPct")
+            entry[f"{p}__normalizedPower"] = pd.get("normalizedPower")
+            if pv1p is not None and ref_p is not None and ref_p >= 0.30:
+                entry[f"{p}__relRatio"] = round(pv1p / ref_p, 4)
+            else:
+                entry[f"{p}__relRatio"] = None
+        waveform_series.append(entry)
+
+    for p in plant_names:
+        xs_ref: list[float] = []
+        ys_plant: list[float] = []
+        for row in daytime_rows:
+            rp = row["plants"].get(reference_plant, {}).get("pv1Power")
+            pp = row["plants"].get(p, {}).get("pv1Power")
+            if rp is not None and pp is not None and rp >= 0.10:
+                xs_ref.append(rp)
+                ys_plant.append(pp)
+        reg = linear_regression(xs_ref, ys_plant)
+        regression_summary[p] = reg
+
+        # Period breakdown
+        p_periods: dict[str, Any] = {}
+        for bucket_name, cond in [
+            ("morning", lambda r: r["period"] == "morning"),
+            ("midday", lambda r: r["period"] == "midday"),
+            ("afternoon", lambda r: r["period"] == "afternoon"),
+            ("highPower", lambda r: (r["plants"].get(reference_plant, {}).get("pv1Power") or 0) >= 1.5),
+            ("lowPower", lambda r: 0.10 <= (r["plants"].get(reference_plant, {}).get("pv1Power") or 0) < 1.5),
+        ]:
+            sub = [r for r in daytime_rows if cond(r)]
+            p_vals = [r["plants"].get(p, {}).get("pv1Power") for r in sub if r["plants"].get(p, {}).get("pv1Power") is not None]
+            v_vals = [r["plants"].get(p, {}).get("pv1Volt") for r in sub if r["plants"].get(p, {}).get("pv1Volt") is not None]
+            i_vals = [r["plants"].get(p, {}).get("pv1Current") for r in sub if r["plants"].get(p, {}).get("pv1Current") is not None]
+            ratios = [
+                r["plants"][p]["pv1Power"] / r["plants"][reference_plant]["pv1Power"]
+                for r in sub
+                if r["plants"].get(p, {}).get("pv1Power") is not None
+                and (r["plants"].get(reference_plant, {}).get("pv1Power") or 0) >= 0.15
+            ]
+            p_periods[bucket_name] = {
+                "n": len(p_vals),
+                "meanPower": round(sum(p_vals) / len(p_vals), 3) if p_vals else None,
+                "meanVolt": round(sum(v_vals) / len(v_vals), 1) if v_vals else None,
+                "meanCurrent": round(sum(i_vals) / len(i_vals), 2) if i_vals else None,
+                "meanRatioVsRef": round(sum(ratios) / len(ratios), 3) if ratios else None,
+            }
+        period_summary[p] = p_periods
+
+    # 2. Rolling correlation (window = 12 samples ~ 1 hour, never bridging overnight/missing >20m gaps)
+    rolling_corr: list[dict[str, Any]] = []
+    window = 12
+    for idx in range(window - 1, len(daytime_rows)):
+        slice_rows = daytime_rows[idx - window + 1 : idx + 1]
+        has_large_gap = any(
+            (slice_rows[k]["ts"] - slice_rows[k - 1]["ts"]) != BUCKET_MS
+            for k in range(1, len(slice_rows))
+        )
+        r_obj: dict[str, Any] = {
+            "ts": daytime_rows[idx]["ts"],
+            "shortTime": daytime_rows[idx]["shortTime"],
+        }
+        for p in plant_names:
+            if has_large_gap:
+                r_obj[p] = None
+                continue
+            if p == reference_plant:
+                r_obj[p] = 1.0
+                continue
+            pairs = [
+                (
+                    sr["plants"].get(reference_plant, {}).get("pv1Power"),
+                    sr["plants"].get(p, {}).get("pv1Power"),
+                )
+                for sr in slice_rows
+            ]
+            valid = [(a, b) for a, b in pairs if a is not None and b is not None]
+            r_obj[p] = pearson_corr([v[0] for v in valid], [v[1] for v in valid]) if len(valid) >= 6 else None
+        rolling_corr.append(r_obj)
+
+    rolling_by_time = {row["ts"]: row for row in rolling_corr}
+    rolling_corr = [rolling_by_time.get(row["ts"], {"ts": row["ts"]}) for row in timeline]
+
+    # 3. Correlation matrices (plant vs plant raw & first-diff + intra-plant pairs)
+    plant_matrix_raw: dict[str, dict[str, Any]] = {p: {} for p in plant_names}
+    plant_matrix_diff: dict[str, dict[str, Any]] = {p: {} for p in plant_names}
+
+    for p1 in plant_names:
+        for p2 in plant_names:
+            s1 = [r["plants"].get(p1, {}).get("pv1Power") for r in daytime_rows]
+            s2 = [r["plants"].get(p2, {}).get("pv1Power") for r in daytime_rows]
+            plant_matrix_raw[p1][p2] = paired_correlation(s1, s2, total_daytime)
+
+            d1: list[float | None] = []
+            d2: list[float | None] = []
+            for k in range(1, len(daytime_rows)):
+                a0, a1 = s1[k - 1], s1[k]
+                b0, b1 = s2[k - 1], s2[k]
+                if (
+                    daytime_rows[k]["ts"] - daytime_rows[k - 1]["ts"] == BUCKET_MS
+                    and a0 is not None and a1 is not None and b0 is not None and b1 is not None
+                ):
+                    d1.append(a1 - a0)
+                    d2.append(b1 - b0)
+            plant_matrix_diff[p1][p2] = paired_correlation(d1, d2, max(total_daytime - 1, 1))
+
+    intra_plant_pairs = [
+        ("pv1Volt", "pv1Current", "DC Voltage vs DC Current (partly coupled via MPPT & P=VI)"),
+        ("pv1Volt", "pv1Power", "DC Voltage vs DC Power (partly coupled via P=VI)"),
+        ("RVolt", "pv1Power", "Grid Voltage vs DC Power"),
+        ("invTemperation", "pv1Power", "Inverter Temp vs DC Power"),
+        ("invTemperation", "efficiencyPct", "Inverter Temp vs Conversion Efficiency"),
+    ]
+    intra_correlations: dict[str, list[dict[str, Any]]] = {}
+    for p in plant_names:
+        p_corrs: list[dict[str, Any]] = []
+        for v1, v2, desc in intra_plant_pairs:
+            xs = [r["plants"].get(p, {}).get(v1) for r in daytime_rows]
+            ys = [r["plants"].get(p, {}).get(v2) for r in daytime_rows]
+            res = paired_correlation(xs, ys, total_daytime)
+            p_corrs.append({"var1": v1, "var2": v2, "label": desc, **res})
+        intra_correlations[p] = p_corrs
+
+    # 4. MPPT Operating Points & Time/Energy-Weighted Regime Analysis
+    mppt_points: list[dict[str, Any]] = []
+    for p in plant_names:
+        for r in daytime_rows:
+            pd = r["plants"].get(p, {})
+            v = pd.get("pv1Volt")
+            i = pd.get("pv1Current")
+            pw = pd.get("pv1Power")
+            if v is not None and i is not None and pw is not None and pw >= 0.05:
+                mppt_points.append({
+                    "plant": p,
+                    "time": r["shortTime"],
+                    "pv1Volt": v,
+                    "pv1Current": i,
+                    "pv1Power": pw,
+                    "RVolt": pd.get("RVolt"),
+                    "invTemp": pd.get("invTemperation"),
+                })
+
+    mppt_regimes = _compute_weighted_regimes(daytime_rows, plant_names, volt_threshold)
+    condition_bins = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, exclude_disturbed=False)
+    condition_bins_fault_free = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, exclude_disturbed=True)
+    condition_bins_am = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, period_filter="am_only")
+    condition_bins_pm = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, period_filter="pm_only")
+    plateau_analysis = _detect_plateau_and_nonlinearity(condition_bins, plant_names, reference_plant)
+
+    # Per-date breakdown
+    dates_present = sorted({r["isoTime"][:10] for r in daytime_rows})
+    by_date: dict[str, dict[str, Any]] = {}
+    for d_str in dates_present:
+        d_rows = [r for r in daytime_rows if r["isoTime"][:10] == d_str]
+        d_stats: dict[str, Any] = {}
+        for p in plant_names:
+            pv1p = [r["plants"].get(p, {}).get("pv1Power") for r in d_rows if r["plants"].get(p, {}).get("pv1Power") is not None]
+            ratios = [
+                r["plants"][p]["pv1Power"] / r["plants"][reference_plant]["pv1Power"]
+                for r in d_rows
+                if r["plants"].get(p, {}).get("pv1Power") is not None
+                and (r["plants"].get(reference_plant, {}).get("pv1Power") or 0) >= 0.30
+            ]
+            d_stats[p] = {
+                "samples": len(pv1p),
+                "integratedKwh": round(sum(pv1p) * (5.0 / 60.0), 2) if pv1p else None,
+                "meanRatioVsRef": round(sum(ratios) / len(ratios), 3) if ratios else None,
+            }
+        by_date[d_str] = d_stats
+
+    voltage_drop_transitions = _compute_voltage_drop_transitions(daytime_rows, plant_names, reference_plant, plant_meta)
+    period_separation = _compute_period_separation(daytime_rows, plant_names, reference_plant)
+    firmware_comparison = _compute_firmware_serial_comparison(plant_meta)
+
+    # 5. Anomaly & Event Detection (voltage jumps, grid overvoltage >= 250V, daytime zero drops)
+    events: list[dict[str, Any]] = []
+    for p in plant_names:
+        for idx in range(1, len(daytime_rows) - 1):
+            prev_pd = daytime_rows[idx - 1]["plants"].get(p, {})
+            curr_pd = daytime_rows[idx]["plants"].get(p, {})
+            next_pd = daytime_rows[idx + 1]["plants"].get(p, {})
+
+            rv = curr_pd.get("RVolt")
+            if rv is not None and rv >= 250.0:
+                events.append({
+                    "type": "grid_overvoltage",
+                    "severity": "warning",
+                    "plant": p,
+                    "ts": daytime_rows[idx]["ts"],
+                    "time": daytime_rows[idx]["isoTime"],
+                    "summary": f"Grid RVolt reached {rv} V (>= 250 V threshold)",
+                    "before": prev_pd,
+                    "during": curr_pd,
+                    "after": next_pd,
+                })
+
+            p_prev = prev_pd.get("pv1Power")
+            p_curr = curr_pd.get("pv1Power")
+            v_prev = prev_pd.get("pv1Volt")
+            v_curr = curr_pd.get("pv1Volt")
+            if (
+                p_prev is not None
+                and p_curr is not None
+                and v_prev is not None
+                and v_curr is not None
+                and abs(v_curr - v_prev) >= 20.0
+                and abs(p_curr - p_prev) >= 0.35
+            ):
+                direction = "jump_up" if p_curr > p_prev else "drop"
+                events.append({
+                    "type": f"mppt_transition_{direction}",
+                    "severity": "info" if direction == "jump_up" else "warning",
+                    "plant": p,
+                    "ts": daytime_rows[idx]["ts"],
+                    "time": daytime_rows[idx]["isoTime"],
+                    "summary": f"Power {'jumped' if direction == 'jump_up' else 'dropped'} {p_prev} -> {p_curr} kW with DC volt shift {v_prev} -> {v_curr} V",
+                    "before": prev_pd,
+                    "during": curr_pd,
+                    "after": next_pd,
+                })
+
+    # Keep up to 25 events per plant and sort newest first so no plant is starved
+    per_plant_events: list[dict[str, Any]] = []
+    for p in plant_names:
+        p_evs = [ev for ev in events if ev["plant"] == p]
+        per_plant_events.extend(p_evs[-25:])
+    events = sorted(per_plant_events, key=lambda ev: ev["ts"], reverse=True)
+
+    # 6. Batch & Plant Summary Metrics (matched daytime window)
+    comparison = _matched_energy_summary(timeline, plant_meta, reference_plant, "generationPower")
+    dc_comparison = _matched_energy_summary(timeline, plant_meta, reference_plant, "pv1Power")
+    plant_stats: dict[str, dict[str, Any]] = {}
+    for p in plant_names:
+        pv1p_vals = [r["plants"].get(p, {}).get("pv1Power") for r in daytime_rows if r["plants"].get(p, {}).get("pv1Power") is not None]
+        pv1v_vals = [r["plants"].get(p, {}).get("pv1Volt") for r in daytime_rows if r["plants"].get(p, {}).get("pv1Volt") is not None]
+        pv1i_vals = [r["plants"].get(p, {}).get("pv1Current") for r in daytime_rows if r["plants"].get(p, {}).get("pv1Current") is not None]
+        rv_vals = [r["plants"].get(p, {}).get("RVolt") for r in daytime_rows if r["plants"].get(p, {}).get("RVolt") is not None]
+        temp_vals = [r["plants"].get(p, {}).get("invTemperation") for r in daytime_rows if r["plants"].get(p, {}).get("invTemperation") is not None]
+        eff_vals = [r["plants"].get(p, {}).get("efficiencyPct") for r in daytime_rows if r["plants"].get(p, {}).get("efficiencyPct") is not None]
+
+        plant_stats[p] = {
+            **plant_meta[p],
+            "samples": len(pv1p_vals),
+            "peakPvPower": round(max(pv1p_vals), 3) if pv1p_vals else None,
+            "meanPvPower": round(sum(pv1p_vals) / len(pv1p_vals), 3) if pv1p_vals else None,
+            "meanPvVolt": round(sum(pv1v_vals) / len(pv1v_vals), 1) if pv1v_vals else None,
+            "meanPvCurrent": round(sum(pv1i_vals) / len(pv1i_vals), 2) if pv1i_vals else None,
+            "meanGridVolt": round(sum(rv_vals) / len(rv_vals), 1) if rv_vals else None,
+            "maxGridVolt": round(max(rv_vals), 1) if rv_vals else None,
+            "meanInvTemp": round(sum(temp_vals) / len(temp_vals), 1) if temp_vals else None,
+            "meanEfficiencyPct": round(sum(eff_vals) / len(eff_vals), 2) if eff_vals else None,
+            "integratedWindowKwh": dc_comparison["plants"][p]["energyKwh"],
+            "windowSpecificYield": dc_comparison["plants"][p]["specificYield"],
+            "eventCount": sum(1 for ev in events if ev["plant"] == p),
+        }
+
+    # 7. Deterministic Evidence-Based Findings
+    findings: list[dict[str, Any]] = []
+    ref_stats = plant_stats.get(reference_plant, {})
+    for p in plant_names:
+        if p == reference_plant:
+            continue
+        ps = plant_stats[p]
+        reg = regression_summary.get(p, {})
+        if ref_stats.get("integratedWindowKwh") and ps.get("integratedWindowKwh") is not None:
+            deficit_pct = ((ps["integratedWindowKwh"] - ref_stats["integratedWindowKwh"]) / ref_stats["integratedWindowKwh"]) * 100.0
+            if deficit_pct <= -10.0:
+                findings.append({
+                    "id": f"deficit-{p}",
+                    "plant": p,
+                    "title": f"{p} generated {abs(deficit_pct):.1f}% less DC energy than {reference_plant} over matched window",
+                    "observed": f"Integrated window energy: {ps['integratedWindowKwh']} kWh ({ps['windowSpecificYield']} kWh/kWp) vs {reference_plant}: {ref_stats['integratedWindowKwh']} kWh ({ref_stats['windowSpecificYield']} kWh/kWp).",
+                    "supportingMetrics": f"Mean PV1: {ps['meanPvVolt']} V / {ps['meanPvCurrent']} A vs {ref_stats['meanPvVolt']} V / {ref_stats['meanPvCurrent']} A; Linear slope vs ref: {reg.get('slope')} (R^2={reg.get('r2')}); Mean Efficiency: {ps['meanEfficiencyPct']}% vs {ref_stats['meanEfficiencyPct']}%.",
+                    "evidenceStrength": "High" if (reg.get("r2") or 0) >= 0.85 else "Moderate",
+                    "possibleExplanations": [
+                        "Higher DC operating voltage with lower DC current indicates either MPPT operating off peak-power point, partial string shading/soiling, or module/connector resistance differences.",
+                        "A low R² indicates a poor linear fit. Inspect the waveform and operating conditions for possible explanations."
+                    ],
+                    "furtherTest": "Inspect string Voc/Isc with a clamp meter at midday and check shading/soiling across the PV array.",
+                })
+
+        overvolt_events = [ev for ev in events if ev["plant"] == p and ev["type"] == "grid_overvoltage"]
+        if overvolt_events:
+            findings.append({
+                "id": f"overvolt-{p}",
+                "plant": p,
+                "title": f"{p} recorded {len(overvolt_events)} grid voltage sample(s) >= 250 V",
+                "observed": f"Max AC grid voltage (RVolt) reached {ps['maxGridVolt']} V (mean {ps['meanGridVolt']} V).",
+                "supportingMetrics": f"First occurrence: {overvolt_events[0]['time']}.",
+                "evidenceStrength": "High",
+                "possibleExplanations": [
+                    "Elevated grid voltage can trigger inverter Volt-Watt derating or overvoltage trip/reconnection delays."
+                ],
+                "furtherTest": "Compare inverter grid-trip thresholds and AC cable voltage rise between inverter and distribution board.",
+            })
+
+    hypotheses = _evaluate_hypotheses(
+        plant_stats=plant_stats,
+        reference_plant=reference_plant,
+        regression=regression_summary,
+        regimes=mppt_regimes,
+        transitions=voltage_drop_transitions,
+        period_sep=period_separation,
+        firmware_cmp=firmware_comparison,
+        events=events,
+    )
+
+    return {
+        "referencePlant": reference_plant,
+        "voltThreshold": volt_threshold,
+        "binWidth": bin_width,
+        "window": {
+            "begin": begin_dt.strftime("%Y-%m-%d %H:%M"),
+            "end": end_dt.strftime("%Y-%m-%d %H:%M"),
+            "totalBuckets": len(timeline),
+            "daytimeBuckets": total_daytime,
+        },
+        "plants": plant_stats,
+        "devices": {name: {key: meta.get(key) for key in ("id", "deviceSN", "batteryFree", "dcCapacityKwp", "historyUnavailable")}
+                    for name, meta in plant_meta.items()},
+        "comparison": comparison,
+        "waveform": waveform_series,
+        "regression": regression_summary,
+        "periods": period_summary,
+        "conditionBins": condition_bins,
+        "conditionBinsFaultFree": condition_bins_fault_free,
+        "conditionBinsAm": condition_bins_am,
+        "conditionBinsPm": condition_bins_pm,
+        "plateauAnalysis": plateau_analysis,
+        "byDate": by_date,
+        "rollingCorrelation": rolling_corr,
+        "correlations": {
+            "plantVsPlantRaw": plant_matrix_raw,
+            "plantVsPlantFirstDiff": plant_matrix_diff,
+            "intraPlant": intra_correlations,
+        },
+        "mppt": {
+            "points": mppt_points,
+            "regimes": mppt_regimes,
+        },
+        "transitions": voltage_drop_transitions,
+        "periodSeparation": period_separation,
+        "firmwareComparison": firmware_comparison,
+        "events": events,
+        "findings": findings,
+        "hypotheses": hypotheses,
+        "rawHistories": plant_histories,
+    }
+
+
+def export_timeline_csv(diagnostics: dict[str, Any]) -> str:
+    """Serialize aligned multi-plant telemetry into a clean CSV string."""
+    plant_names = list(diagnostics.get("plants", {}).keys())
+    output = io.StringIO()
+    writer = csv.writer(output)
+
+    headers = ["timestamp_ms", "iso_time", "period"]
+    metrics = [
+        "pv1Power",
+        "pv1Volt",
+        "pv1Current",
+        "generationPower",
+        "RVolt",
+        "RCurrent",
+        "RFreq",
+        "invTemp",
+        "boostTemp",
+        "ambientTemp",
+        "efficiencyPct",
+        "normalizedPower",
+        "relRatio",
+    ]
+    for p in plant_names:
+        for m in metrics:
+            headers.append(f"{p}_{m}")
+    writer.writerow(headers)
+
+    for row in diagnostics.get("waveform", []):
+        line = [row["ts"], row["isoTime"], row["period"]]
+        for p in plant_names:
+            for m in metrics:
+                val = row.get(f"{p}__{m}")
+                line.append("" if val is None else val)
+        writer.writerow(line)
+
+    return output.getvalue()

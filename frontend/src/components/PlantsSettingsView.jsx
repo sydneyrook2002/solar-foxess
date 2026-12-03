@@ -1,0 +1,633 @@
+import { useRef, useState } from 'react';
+import {
+  Activity,
+  CheckCircle2,
+  Database,
+  Download,
+  Edit3,
+  Plus,
+  RefreshCw,
+  Save,
+  Server,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  Zap,
+} from 'lucide-react';
+import {
+  EXPORT_CONFIG_URL,
+  createAccount,
+  deleteAccount,
+  importConfigSnapshot,
+  testAccountConnection,
+  updateAccount,
+  updateAppSettings,
+} from '../api';
+
+const CURRENCY_PRESETS = [
+  { code: 'INR', symbol: '₹', defaultTariff: 8.0, label: 'INR (₹/kWh)' },
+  { code: 'USD', symbol: '$', defaultTariff: 0.16, label: 'USD ($/kWh)' },
+  { code: 'EUR', symbol: '€', defaultTariff: 0.28, label: 'EUR (€/kWh)' },
+  { code: 'GBP', symbol: '£', defaultTariff: 0.25, label: 'GBP (£/kWh)' },
+  { code: 'AUD', symbol: 'A$', defaultTariff: 0.3, label: 'AUD (A$/kWh)' },
+];
+
+export default function PlantsSettingsView({ accounts, settings, onDataChanged }) {
+  const [name, setName] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [baseUrl, setBaseUrl] = useState('https://www.foxesscloud.com');
+  const [dcCapacityKwp, setDcCapacityKwp] = useState('');
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState(null);
+  const [savingPlant, setSavingPlant] = useState(false);
+  const [plantError, setPlantError] = useState('');
+  const [plantSuccess, setPlantSuccess] = useState('');
+
+  const [editingId, setEditingId] = useState(null);
+  const [editName, setEditName] = useState('');
+  const [editDc, setEditDc] = useState('');
+  const [editKey, setEditKey] = useState('');
+
+  const [currencyCode, setCurrencyCode] = useState(settings?.currencyCode || 'INR');
+  const [currencySymbol, setCurrencySymbol] = useState(settings?.currencySymbol || '₹');
+  const [tariffPerKwh, setTariffPerKwh] = useState(String(settings?.tariffPerKwh ?? 8.0));
+  const [co2KgPerKwh, setCo2KgPerKwh] = useState(String(settings?.co2KgPerKwh ?? 0.82));
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsMsg, setSettingsMsg] = useState('');
+
+  const [importMsg, setImportMsg] = useState('');
+  const fileInputRef = useRef(null);
+
+  const handleTestKey = async () => {
+    if (!apiKey.trim()) {
+      setPlantError('Enter a FoxESS API key first.');
+      return;
+    }
+    setTesting(true);
+    setPlantError('');
+    setTestResult(null);
+    try {
+      const res = await testAccountConnection(apiKey.trim(), baseUrl.trim());
+      if (!res.deviceCount) {
+        setPlantError('FoxESS accepted the key, but this account has no visible inverters.');
+        return;
+      }
+      setTestResult(res);
+      if (!name.trim() && res.plant?.stationName) {
+        setName(res.plant.stationName);
+      }
+      if (!dcCapacityKwp && res.plant?.capacityKwp) {
+        setDcCapacityKwp(String(res.plant.capacityKwp));
+      }
+    } catch (err) {
+      setPlantError(err.message);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleAddPlant = async (e) => {
+    e.preventDefault();
+    if (!name.trim() || !apiKey.trim()) {
+      setPlantError('Plant name and FoxESS API key are required.');
+      return;
+    }
+    setSavingPlant(true);
+    setPlantError('');
+    setPlantSuccess('');
+    try {
+      if (!testResult) {
+        const connection = await testAccountConnection(apiKey.trim(), baseUrl.trim());
+        if (!connection.deviceCount) throw new Error('This FoxESS key has no visible inverters.');
+      }
+      const dcVal = dcCapacityKwp.trim() ? Number(dcCapacityKwp) : null;
+      await createAccount({
+        name: name.trim(),
+        apiKey: apiKey.trim(),
+        baseUrl: baseUrl.trim() || 'https://www.foxesscloud.com',
+        dcCapacityKwp: dcVal && dcVal > 0 ? dcVal : null,
+      });
+      setName('');
+      setApiKey('');
+      setDcCapacityKwp('');
+      setTestResult(null);
+      setPlantSuccess('Plant added and telemetry refreshed.');
+      await onDataChanged(true);
+    } catch (err) {
+      setPlantError(err.message);
+    } finally {
+      setSavingPlant(false);
+    }
+  };
+
+  const startEdit = (acc) => {
+    setEditingId(acc.id);
+    setEditName(acc.name || '');
+    setEditDc(acc.dcCapacityKwp ? String(acc.dcCapacityKwp) : '');
+    setEditKey('');
+  };
+
+  const handleSaveEdit = async (accId) => {
+    setSavingPlant(true);
+    setPlantError('');
+    try {
+      const dcTrim = editDc.trim();
+      await updateAccount(accId, {
+        name: editName.trim() || undefined,
+        apiKey: editKey.trim() || undefined,
+        dcCapacityKwp: dcTrim ? Number(dcTrim) : null,
+        clearDcCapacity: !dcTrim,
+      });
+      setEditingId(null);
+      setPlantSuccess('Plant updated.');
+      await onDataChanged(true);
+    } catch (err) {
+      setPlantError(err.message);
+    } finally {
+      setSavingPlant(false);
+    }
+  };
+
+  const handleDelete = async (acc) => {
+    if (!window.confirm(`Remove "${acc.name}" from monitored plants?`)) return;
+    setPlantError('');
+    try {
+      await deleteAccount(acc.id);
+      setPlantSuccess(`Removed ${acc.name}.`);
+      await onDataChanged(true);
+    } catch (err) {
+      setPlantError(err.message);
+    }
+  };
+
+  const handleSaveSettings = async (e) => {
+    e.preventDefault();
+    setSavingSettings(true);
+    setSettingsMsg('');
+    try {
+      await updateAppSettings({
+        currencyCode,
+        currencySymbol,
+        tariffPerKwh: Number(tariffPerKwh) || 0,
+        co2KgPerKwh: Number(co2KgPerKwh) || 0.82,
+      });
+      setSettingsMsg('Tariff & savings settings saved.');
+      await onDataChanged(true);
+    } catch (err) {
+      setSettingsMsg(err.message);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleImportFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportMsg('');
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text);
+      const res = await importConfigSnapshot(json);
+      setImportMsg(`Imported ${res.added} plant(s). Total configured: ${res.totalAccounts}.`);
+      await onDataChanged(true);
+    } catch (err) {
+      setImportMsg(`Import failed: ${err.message}`);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const storageMode = settings?.storageMode || 'sqlite';
+  const quotaAccounts = accounts.filter((acc) => acc.apiQuota && Number(acc.apiQuota.total) > 0);
+  const totalQuotaRemaining = quotaAccounts.reduce((sum, acc) => sum + Number(acc.apiQuota.remaining ?? 0), 0);
+  const totalQuotaLimit = quotaAccounts.reduce((sum, acc) => sum + Number(acc.apiQuota.total ?? 0), 0);
+  const totalQuotaPct = totalQuotaLimit > 0 ? Math.round((totalQuotaRemaining / totalQuotaLimit) * 100) : null;
+
+  return (
+    <div className="solar-view utility-view settings-dashboard">
+      <header className="page-heading">
+        <div><h1>Plant settings</h1><p className="page-subtitle">Connect and manage your FoxESS plants.</p></div>
+        {accounts.length > 0 && <a className="solar-button solar-button-primary" href="#connect-plant"><Plus size={17} aria-hidden="true" /> Connect plant</a>}
+      </header>
+      {settings?.temporaryStorage && (
+        <p className="analysis-note">On Render Free, dashboard changes reset when the service sleeps or restarts. Set plant keys in Render Environment for automatic restoration.</p>
+      )}
+      <div className="settings-columns">
+        {/* Add FoxESS Plant Form */}
+        <section className="solar-panel settings-connect" id="connect-plant">
+          <h2 className="solar-section-title">Connect a FoxESS plant</h2>
+          <p className="settings-help">
+            Sign in to <a href="https://developer-eu.foxesscloud.com/login" target="_blank" rel="noreferrer">FoxCloud OpenPlatform</a> to get an Open API key. Paste the key here and test which inverters it can read.
+          </p>
+
+          <form onSubmit={handleAddPlant} className="space-y-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="add-plant-name" className="mb-1 block text-xs font-medium text-slate-300">
+                  Plant name
+                </label>
+                <input
+                  id="add-plant-name"
+                  name="plantName"
+                  type="text"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Home rooftop"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="add-plant-dc" className="mb-1 block text-xs font-medium text-slate-300">
+                  DC array rating (kWp, optional)
+                </label>
+                <input
+                  id="add-plant-dc"
+                  name="dcCapacityKwp"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={dcCapacityKwp}
+                  onChange={(e) => setDcCapacityKwp(e.target.value)}
+                  placeholder="Use FoxESS reading"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="sm:col-span-2">
+                <label htmlFor="add-plant-key" className="mb-1 block text-xs font-medium text-slate-300">
+                  Open API key
+                </label>
+                <input
+                  id="add-plant-key"
+                  name="apiKey"
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => { setApiKey(e.target.value); setTestResult(null); }}
+                  placeholder="Paste your API key"
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="add-plant-url" className="mb-1 block text-xs font-medium text-slate-300">
+                  API region
+                </label>
+                <select
+                  id="add-plant-url"
+                  name="baseUrl"
+                  value={baseUrl}
+                  onChange={(e) => { setBaseUrl(e.target.value); setTestResult(null); }}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                >
+                  <option value="https://www.foxesscloud.com">Global / EU</option>
+                  <option value="https://portal.foxesscloud.us">United States</option>
+                </select>
+              </div>
+            </div>
+
+            {testResult && (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">
+                <div className="flex items-center gap-2 font-semibold text-emerald-300">
+                  <CheckCircle2 className="h-4 w-4" />
+                  Connected · {testResult.deviceCount} inverter{testResult.deviceCount === 1 ? '' : 's'}
+                  {testResult.plant?.capacityKwp ? ` · ${testResult.plant.capacityKwp} kWp DC` : ''}
+                  {testResult.plant?.city ? ` · ${testResult.plant.city}` : ''}
+                </div>
+              </div>
+            )}
+
+            {plantError && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {plantError}
+              </div>
+            )}
+            {plantSuccess && (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                {plantSuccess}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleTestKey}
+                disabled={testing || savingPlant || !apiKey.trim()}
+                className="solar-button"
+              >
+                <Zap className="h-3.5 w-3.5 text-amber-400" />
+                {testing ? 'Testing...' : 'Test Connection'}
+              </button>
+              <button
+                type="submit"
+                disabled={savingPlant || testing || !apiKey.trim() || !name.trim()}
+                className="solar-button solar-button-primary"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {savingPlant ? 'Connecting…' : 'Add plant'}
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Tariff & Persistence Settings */}
+        <div className="solar-view">
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5">
+            <div className="mb-3 flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+              <h2 className="text-base font-semibold text-slate-100">Energy value estimates</h2>
+            </div>
+            <form onSubmit={handleSaveSettings} className="space-y-3">
+              <div>
+                <label htmlFor="currency-preset" className="mb-1 block text-xs text-slate-400">
+                  Currency Preset
+                </label>
+                <select
+                  id="currency-preset"
+                  name="currencyCode"
+                  value={currencyCode}
+                  onChange={(e) => {
+                    const p = CURRENCY_PRESETS.find((x) => x.code === e.target.value);
+                    if (p) {
+                      setCurrencyCode(p.code);
+                      setCurrencySymbol(p.symbol);
+                      setTariffPerKwh(String(p.defaultTariff));
+                    }
+                  }}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                >
+                  {CURRENCY_PRESETS.map((p) => (
+                    <option key={p.code} value={p.code}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="tariff-rate" className="mb-1 block text-xs text-slate-400">
+                    Tariff ({currencySymbol}/kWh)
+                  </label>
+                  <input
+                    id="tariff-rate"
+                    name="tariffPerKwh"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={tariffPerKwh}
+                    onChange={(e) => setTariffPerKwh(e.target.value)}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="co2-factor" className="mb-1 block text-xs text-slate-400">
+                    CO₂ Factor (kg/kWh)
+                  </label>
+                  <input
+                    id="co2-factor"
+                    name="co2KgPerKwh"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={co2KgPerKwh}
+                    onChange={(e) => setCo2KgPerKwh(e.target.value)}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100"
+                  />
+                </div>
+              </div>
+              {settingsMsg && <p className="text-xs text-emerald-400">{settingsMsg}</p>}
+              <button
+                type="submit"
+                disabled={savingSettings}
+                className="solar-button"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingSettings ? 'Saving...' : 'Save Tariff Settings'}
+              </button>
+            </form>
+          </div>
+
+          {/* Storage & Render Persistence Info + Backup */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 text-xs">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-2 font-semibold text-slate-100">
+                <Database className="h-4 w-4 text-sky-400" />
+                Storage and backup
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                  storageMode === 'postgres'
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'bg-amber-500/15 text-amber-300'
+                }`}
+              >
+                  {storageMode === 'postgres' ? 'Persistent storage' : settings?.temporaryStorage ? 'Temporary storage' : 'Local storage'}
+              </span>
+            </div>
+            <p className="text-slate-400 leading-relaxed">
+              {storageMode === 'postgres'
+                ? 'Plant settings are stored in PostgreSQL.'
+                : settings?.temporaryStorage
+                  ? 'This Render instance uses temporary SQLite storage.'
+                  : 'Plant settings are stored on this server in SQLite.'}
+            </p>
+            <p className="mt-2 text-slate-400">Configuration backups contain FoxESS API keys. Keep exported files private.</p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <a
+                href={EXPORT_CONFIG_URL}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-amber-500/50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export JSON Backup
+              </a>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-sky-500/50"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Import Backup
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/json"
+                onChange={handleImportFile}
+                className="hidden"
+              />
+            </div>
+            {importMsg && <p className="mt-2 text-emerald-400">{importMsg}</p>}
+          </div>
+        </div>
+      </div>
+
+      {/* Configured Plants List */}
+      {quotaAccounts.length > 0 && (
+        <section className="sp-card sp-quota-panel" aria-label="FoxESS Open API daily quota">
+          <div className="sp-flow-head">
+            <div>
+              <h2 className="sp-card-title">
+                <Activity size={17} aria-hidden="true" /> FoxESS Open API quota
+              </h2>
+              <p className="sp-muted-line">
+                Live daily API call allowance per key · resets daily at 00:00 UTC (05:30 IST)
+              </p>
+            </div>
+            <div className="sp-flow-badges">
+              <span className={`sp-pill ${totalQuotaPct != null && totalQuotaPct >= 40 ? 'sp-pill-emerald' : totalQuotaPct != null && totalQuotaPct >= 15 ? 'sp-pill-accent' : 'sp-pill-warn'}`}>
+                {totalQuotaRemaining.toLocaleString('en-IN')} / {totalQuotaLimit.toLocaleString('en-IN')} calls left ({totalQuotaPct}%)
+              </span>
+              <button
+                type="button"
+                onClick={() => onDataChanged(true)}
+                className="solar-button"
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          <div className="sp-quota-grid">
+            {quotaAccounts.map((acc) => {
+              const total = Number(acc.apiQuota.total || 0);
+              const remaining = Math.max(0, Number(acc.apiQuota.remaining ?? 0));
+              const used = Math.max(0, total - remaining);
+              const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((remaining / total) * 100))) : 0;
+              const tone = pct >= 40 ? 'is-ok' : pct >= 15 ? 'is-mid' : 'is-low';
+              return (
+                <div className="sp-quota-item" key={acc.id}>
+                  <div className="sp-quota-row">
+                    <strong>{acc.name}</strong>
+                    <span className={`sp-quota-pct ${tone}`}>{pct}% left</span>
+                  </div>
+                  <div className="sp-meter-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`${acc.name} API quota remaining`}>
+                    <span className={`sp-quota-fill ${tone}`} style={{ width: `${pct}%` }} />
+                  </div>
+                  <div className="sp-quota-foot">
+                    <span><b>{remaining.toLocaleString('en-IN')}</b> / {total.toLocaleString('en-IN')} left</span>
+                    <span>{used.toLocaleString('en-IN')} used today</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {accounts.length > 0 && <div className="solar-panel settings-plant-list">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-amber-400" />
+            <h3 className="text-sm font-semibold text-slate-100">
+              Configured Plants ({accounts.length})
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => onDataChanged(true)}
+            className="solar-button"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh Telemetry
+          </button>
+        </div>
+
+        <div className="divide-y divide-slate-800/70">
+          {accounts.map((acc) => {
+            const devices = acc.devices || [];
+            const connected = devices.filter((device) => device.status === 1).length;
+            const coverage = devices.some((device) => device.lastUpdateTime);
+            const connection = acc.error ? 'Connection unavailable' : devices.length ? `${connected} online · ${coverage ? 'Readings received' : 'Awaiting readings'}` : 'No inverters found';
+            const isEditing = editingId === acc.id;
+
+            return (
+              <div key={acc.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
+                {isEditing ? (
+                  <div className="flex flex-1 flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      placeholder="Plant name"
+                      aria-label="Edit plant name"
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={editDc}
+                      onChange={(e) => setEditDc(e.target.value)}
+                      placeholder="Auto DC kWp"
+                      aria-label="Edit DC kWp"
+                      className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                    />
+                    <input
+                      type="password"
+                      value={editKey}
+                      onChange={(e) => setEditKey(e.target.value)}
+                      placeholder="New API key (optional)"
+                      aria-label="New API key"
+                      className="w-48 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleSaveEdit(acc.id)}
+                      className="rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingId(null)}
+                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-100">{acc.name}</span>
+                        {acc.plant?.city && (
+                          <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+                            {acc.plant.city}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-400">
+                        {devices.length} {devices.length === 1 ? 'inverter' : 'inverters'}{acc.dcCapacityKwp ? ` · ${acc.dcCapacityKwp} kWp DC` : ''}
+                        {' · '}{connection}
+                        {acc.apiQuota?.total ? ` · API ${Number(acc.apiQuota.remaining ?? 0).toLocaleString('en-IN')}/${Number(acc.apiQuota.total).toLocaleString('en-IN')} left` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => startEdit(acc)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-300 hover:text-white"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(acc)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-rose-300 hover:bg-rose-500/20"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Remove
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>}
+    </div>
+  );
+}
