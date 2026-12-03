@@ -43,6 +43,7 @@ class StoredAccount:
     base_url: str
     dc_capacity_kwp: float | None
     sort_order: int = 0
+    array_spec: str | None = None
 
     @property
     def key_preview(self) -> str:
@@ -130,10 +131,21 @@ def init_storage() -> None:
                 base_url TEXT NOT NULL,
                 dc_capacity_kwp DOUBLE PRECISION,
                 sort_order INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                array_spec TEXT
             )
             """
         )
+        try:
+            if mode == "postgres":
+                cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS array_spec TEXT")
+            else:
+                cur.execute("PRAGMA table_info(accounts)")
+                cols = {r["name"] for r in cur.fetchall()}
+                if "array_spec" not in cols:
+                    cur.execute("ALTER TABLE accounts ADD COLUMN array_spec TEXT")
+        except Exception:
+            pass
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -294,7 +306,7 @@ def list_stored_accounts() -> list[StoredAccount]:
     try:
         cur = conn.cursor()
         cur.execute(
-            "SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order FROM accounts ORDER BY sort_order ASC, created_at ASC"
+            "SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec FROM accounts ORDER BY sort_order ASC, created_at ASC"
         )
         rows = cur.fetchall()
         return [
@@ -305,6 +317,7 @@ def list_stored_accounts() -> list[StoredAccount]:
                 base_url=r["base_url"],
                 dc_capacity_kwp=r["dc_capacity_kwp"],
                 sort_order=r["sort_order"],
+                array_spec=r["array_spec"],
             )
             for r in rows
         ]
@@ -317,6 +330,7 @@ def create_stored_account(
     api_key: str,
     base_url: str = "https://www.foxesscloud.com",
     dc_capacity_kwp: float | None = None,
+    array_spec: str | None = None,
 ) -> StoredAccount:
     init_storage()
     mode = get_storage_mode()
@@ -330,12 +344,13 @@ def create_stored_account(
         acc_id = f"plant-{uuid.uuid4().hex[:8]}"
         now_iso = datetime.now(timezone.utc).isoformat()
         clean_url = base_url.strip().rstrip("/") or "https://www.foxesscloud.com"
+        clean_spec = array_spec.strip() if array_spec and array_spec.strip() else None
         cur.execute(
             f"""
-            INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at)
-            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at, array_spec)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             """,
-            (acc_id, name.strip(), api_key.strip(), clean_url, dc_capacity_kwp, next_order, now_iso),
+            (acc_id, name.strip(), api_key.strip(), clean_url, dc_capacity_kwp, next_order, now_iso, clean_spec),
         )
         if mode == "sqlite":
             conn.commit()
@@ -346,6 +361,7 @@ def create_stored_account(
             base_url=clean_url,
             dc_capacity_kwp=dc_capacity_kwp,
             sort_order=next_order,
+            array_spec=clean_spec,
         )
     finally:
         conn.close()
@@ -359,6 +375,8 @@ def update_stored_account(
     base_url: str | None = None,
     dc_capacity_kwp: float | None = None,
     clear_dc_capacity: bool = False,
+    array_spec: str | None = None,
+    clear_array_spec: bool = False,
 ) -> StoredAccount | None:
     init_storage()
     mode = get_storage_mode()
@@ -367,7 +385,7 @@ def update_stored_account(
     try:
         cur = conn.cursor()
         cur.execute(
-            f"SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order FROM accounts WHERE id = {ph}",
+            f"SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec FROM accounts WHERE id = {ph}",
             (account_id,),
         )
         existing = cur.fetchone()
@@ -378,14 +396,19 @@ def update_stored_account(
         new_key = api_key.strip() if api_key and api_key.strip() else existing["api_key"]
         new_url = base_url.strip().rstrip("/") if base_url and base_url.strip() else existing["base_url"]
         new_dc = None if clear_dc_capacity else (dc_capacity_kwp if dc_capacity_kwp is not None else existing["dc_capacity_kwp"])
+        new_spec = (
+            None
+            if clear_array_spec
+            else (array_spec.strip() if array_spec is not None and array_spec.strip() else existing["array_spec"])
+        )
 
         cur.execute(
             f"""
             UPDATE accounts
-            SET name = {ph}, api_key = {ph}, base_url = {ph}, dc_capacity_kwp = {ph}
+            SET name = {ph}, api_key = {ph}, base_url = {ph}, dc_capacity_kwp = {ph}, array_spec = {ph}
             WHERE id = {ph}
             """,
-            (new_name, new_key, new_url, new_dc, account_id),
+            (new_name, new_key, new_url, new_dc, new_spec, account_id),
         )
         if mode == "sqlite":
             conn.commit()
@@ -396,6 +419,7 @@ def update_stored_account(
             base_url=new_url,
             dc_capacity_kwp=new_dc,
             sort_order=existing["sort_order"],
+            array_spec=new_spec,
         )
     finally:
         conn.close()
@@ -493,6 +517,7 @@ def export_config_snapshot() -> dict[str, Any]:
                 "apiKey": a.api_key,
                 "baseUrl": a.base_url,
                 "dcCapacityKwp": a.dc_capacity_kwp,
+                "arraySpec": a.array_spec,
             }
             for a in accounts
         ],
@@ -533,9 +558,11 @@ def import_config_snapshot(payload: dict[str, Any], replace: bool = False) -> di
         name = str(item.get("name") or "Plant").strip() or "Plant"
         base_url = str(item.get("baseUrl") or item.get("base_url") or "https://www.foxesscloud.com").strip()
         dc_kwp = _parse_optional_float(item.get("dcCapacityKwp") or item.get("dc_capacity_kwp"))
+        raw_spec = item.get("arraySpec") or item.get("array_spec")
+        array_spec = str(raw_spec).strip() if raw_spec else None
         if not key or (not replace and key in existing_keys):
             continue
-        create_stored_account(name=name, api_key=key, base_url=base_url, dc_capacity_kwp=dc_kwp)
+        create_stored_account(name=name, api_key=key, base_url=base_url, dc_capacity_kwp=dc_kwp, array_spec=array_spec)
         existing_keys.add(key)
         added += 1
 

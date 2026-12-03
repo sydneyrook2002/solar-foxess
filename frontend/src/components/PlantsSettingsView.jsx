@@ -50,6 +50,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
   const [editingId, setEditingId] = useState(null);
   const [editName, setEditName] = useState('');
   const [editDc, setEditDc] = useState('');
+  const [editSpec, setEditSpec] = useState('');
   const [editKey, setEditKey] = useState('');
 
   const [currencyCode, setCurrencyCode] = useState(settings?.currencyCode || 'INR');
@@ -136,6 +137,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
     setEditingId(acc.id);
     setEditName(acc.name || '');
     setEditDc(acc.dcCapacityKwp ? String(acc.dcCapacityKwp) : '');
+    setEditSpec(acc.arraySpec || '');
     setEditKey('');
   };
 
@@ -144,11 +146,14 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
     setPlantError('');
     try {
       const dcTrim = editDc.trim();
+      const specTrim = editSpec.trim();
       await updateAccount(accId, {
         name: editName.trim() || undefined,
         apiKey: editKey.trim() || undefined,
         dcCapacityKwp: dcTrim ? Number(dcTrim) : null,
         clearDcCapacity: !dcTrim,
+        arraySpec: specTrim || null,
+        clearArraySpec: !specTrim,
       });
       setEditingId(null);
       setPlantSuccess('Plant updated.');
@@ -703,6 +708,14 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
                       className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
                     />
                     <input
+                      type="text"
+                      value={editSpec}
+                      onChange={(e) => setEditSpec(e.target.value)}
+                      placeholder="Array spec (e.g. 6x550W South · PV1)"
+                      aria-label="Array spec"
+                      className="w-56 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                    />
+                    <input
                       type="password"
                       value={editKey}
                       onChange={(e) => setEditKey(e.target.value)}
@@ -733,6 +746,11 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
                         {acc.plant?.city && (
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
                             {acc.plant.city}
+                          </span>
+                        )}
+                        {acc.arraySpec && (
+                          <span className="rounded bg-slate-800/80 px-2 py-0.5 text-[11px] text-sky-300">
+                            {acc.arraySpec}
                           </span>
                         )}
                       </div>

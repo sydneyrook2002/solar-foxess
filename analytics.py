@@ -609,7 +609,7 @@ def _evaluate_hypotheses(
             "id": "grid-fault-causation",
             "hypothesis": "Grid overvoltage or inverter shutdown/reconnection events explain the generation deficit.",
             "status": "Contradicted" if (ff_ratios and min(ff_ratios.values()) < 0.85) else "Unresolved",
-            "evidence": f"Plants with >=250V RVolt samples: {overvolt_plants or 'None'}. During fault-free periods, trailing plant mean ratio vs {reference_plant}: {ff_ratios or 'N/A'}.",
+            "evidence": f"Plants with >=250V RVolt samples: {overvolt_plants or 'None'}. During undisturbed telemetry periods (excluding >=250 V and <=50 W samples), trailing plant mean ratio vs {reference_plant}: {ff_ratios or 'N/A'}.",
             "caveat": "Positive correlation between RVolt and generation does not imply causation (both rise during midday).",
         })
 
@@ -654,7 +654,8 @@ def _compute_hourly_profile(
         hr_map = buckets.setdefault(hr, {})
         for p in plant_names:
             pd = row["plants"].get(p, {})
-            dc = pd.get("pv1Power")
+            total_dc = pd.get("pvPower")
+            dc = total_dc if total_dc is not None else pd.get("pv1Power")
             ac = pd.get("generationPower")
             v = pd.get("pv1Volt")
             c = pd.get("pv1Current")
@@ -698,13 +699,20 @@ def _diagnose_root_causes(
     reference_plant: str,
     volt_threshold: float,
 ) -> dict[str, dict[str, Any]]:
-    """Build actionable per-plant root-cause classification distinguishing inverter vs array vs shade vs grid."""
+    """Build per-plant pattern & hypothesis summary separating observed telemetry from confirmed faults."""
     ref_s = plant_stats.get(reference_plant, {})
     ref_eff = ref_s.get("meanEfficiencyPct")
-    ref_spec = ref_s.get("windowSpecificYield") or ref_s.get("integratedWindowKwh") or 0
+    use_ac_spec = ref_s.get("matchedAcSpecificYield") is not None
+    use_ac_kwh = not use_ac_spec and ref_s.get("matchedAcKwh") is not None
+    if use_ac_spec:
+        ref_spec = ref_s.get("matchedAcSpecificYield") or 0
+    elif use_ac_kwh:
+        ref_spec = ref_s.get("matchedAcKwh") or 0
+    else:
+        ref_spec = ref_s.get("windowSpecificYield") or ref_s.get("integratedWindowKwh") or 0
     ref_voc = None
 
-    # Compute Voc (I <= 0.1A while V > 100V), peak power timestamp, sunlit zero-AC, and high-grid counts
+    # Compute max idle voltage (requiring non-missing low current 0 <= I <= 0.1A while V > 100V), peak-PV1 state, and telemetry disturbances
     extra: dict[str, dict[str, Any]] = {}
     for p in plant_names:
         vocs = []
@@ -719,7 +727,7 @@ def _diagnose_root_causes(
             pv_p = pd.get("pv1Power")
             ac_p = pd.get("generationPower")
             rv = pd.get("RVolt")
-            if pv_v is not None and pv_v > 100 and (pv_i is None or pv_i <= 0.1):
+            if pv_v is not None and pv_v > 100 and pv_i is not None and 0.0 <= pv_i <= 0.1:
                 vocs.append(pv_v)
             if pv_p is not None and (best_peak is None or pv_p > best_peak[0]):
                 best_peak = (pv_p, pv_v, pv_i, r["shortTime"])
@@ -748,68 +756,81 @@ def _diagnose_root_causes(
         am_ratio = per.get("morning", {}).get("meanRatioVsRef")
         mid_ratio = per.get("midday", {}).get("meanRatioVsRef")
         pm_ratio = per.get("afternoon", {}).get("meanRatioVsRef")
-        spec = ps.get("windowSpecificYield") or ps.get("integratedWindowKwh") or 0
+        if use_ac_spec:
+            spec = ps.get("matchedAcSpecificYield") or 0
+        elif use_ac_kwh:
+            spec = ps.get("matchedAcKwh") or 0
+        else:
+            spec = ps.get("windowSpecificYield") or ps.get("integratedWindowKwh") or 0
         gap_pct = round(((spec - ref_spec) / ref_spec) * 100, 1) if ref_spec > 0 else None
 
         eff = ps.get("meanEfficiencyPct")
-        inverter_healthy = eff is None or eff >= 92.0 or (ref_eff is not None and abs(eff - ref_eff) <= 2.5)
+        if eff is None:
+            inverter_status = "unknown"
+        elif eff >= 92.0 or (ref_eff is not None and abs(eff - ref_eff) <= 2.5):
+            inverter_status = "healthy"
+        else:
+            inverter_status = "low_eff"
+        inverter_healthy = inverter_status == "healthy"
 
         reasons: list[str] = []
         actions: list[str] = []
         category = "healthy"
-        headline = "Healthy baseline / top performer"
+        headline = "No disturbance detected in telemetry"
 
         if p == reference_plant or (gap_pct is not None and gap_pct >= -4.0):
             category = "leader"
             headline = "Fleet reference benchmark"
-            reasons.append(f"Strong DC output ({ps.get('meanPvCurrent')} A avg current) with {eff or '—'}% DC→AC conversion.")
+            eff_note = f"with {eff}% qualifying DC→AC conversion." if eff is not None else "(DC→AC conversion efficiency not verified in this window)."
+            reasons.append(f"Mean PV1 current {ps.get('meanPvCurrent')} A {eff_note}")
             if ex["highGridCount"] > 5:
-                reasons.append(f"Grid reached {ps.get('maxGridVolt')} V ({ex['highGridCount']} samples ≥ {int(volt_threshold)} V).")
-                actions.append("Monitor midday grid overvoltage spikes near the 253 V trip threshold.")
-        elif not inverter_healthy:
+                reasons.append(f"Grid RVolt reached {ps.get('maxGridVolt')} V ({ex['highGridCount']} samples ≥ {int(volt_threshold)} V).")
+                actions.append("Monitor midday grid voltage peaks against fault logs near the trip threshold.")
+        elif inverter_status == "low_eff":
             category = "inverter"
-            headline = "Inverter conversion loss"
-            reasons.append(f"DC→AC efficiency averaged {eff}% (vs {ref_eff}% on {reference_plant}) even when PV supplied power.")
-            actions.append("Inspect inverter thermal ventilation, AC breaker resistance, and relay/firmware logs.")
+            headline = "Low DC→AC conversion efficiency"
+            reasons.append(f"Qualifying DC→AC conversion averaged {eff}% (vs {ref_eff}% on {reference_plant}).")
+            actions.append("Hypothesis to verify on site: inspect inverter cooling/airflow, AC termination resistance, and FoxESS fault logs.")
         else:
-            # Check time-of-day shading/orientation asymmetry first
             if am_ratio is not None and pm_ratio is not None and am_ratio < 0.72 and pm_ratio - am_ratio >= 0.18:
                 category = "morning_shade"
-                headline = "Morning shading or West-facing array tilt"
+                headline = "Recurring morning PV1 deficit"
                 reasons.append(
-                    f"Output is {round(am_ratio * 100)}% of {reference_plant} in the morning ({per.get('morning', {}).get('meanCurrent')} A) before climbing to {round(pm_ratio * 100)}% in the afternoon."
+                    f"PV1 output is {round(am_ratio * 100)}% of {reference_plant} in the morning ({per.get('morning', {}).get('meanCurrent')} A avg) before rising to {round(pm_ratio * 100)}% in the afternoon."
                 )
-                actions.append("Check East-side trees, nearby roofs/parapets casting morning shadow until ~11:00 AM, or confirm West-facing panel tilt.")
+                actions.append("Hypothesis to verify on site: inspect East-side obstructions (trees, parapets) before ~11:00 AM and record array azimuth/tilt.")
             elif pm_ratio is not None and am_ratio is not None and pm_ratio < 0.75 and am_ratio - pm_ratio >= 0.15:
                 category = "afternoon_shade"
-                headline = "Afternoon shading / West obstruction + grid trips"
+                headline = "Recurring afternoon PV1 deficit"
                 reasons.append(
-                    f"Matches {reference_plant} in morning ({round(am_ratio * 100)}%) and drops sharply to {round(pm_ratio * 100)}% in afternoon."
+                    f"PV1 matches {reference_plant} in the morning ({round(am_ratio * 100)}%) and drops to {round(pm_ratio * 100)}% in the afternoon."
                 )
-                actions.append("Inspect West-side shade after 1:30 PM and review afternoon utility dropouts / overvoltage faults.")
+                actions.append("Hypothesis to verify on site: inspect West-side afternoon shade after 1:30 PM and check FoxESS fault logs separately for utility trips.")
             else:
                 category = "dc_derate"
-                headline = "Uniform DC current derating (soiling / string mismatch)"
+                headline = "Lower daytime PV1 string current"
+                eff_note = f"while qualifying DC→AC conversion averaged {eff}%." if eff is not None else "while conversion efficiency could not be verified."
                 reasons.append(
-                    f"Mean string current is lower ({ps.get('meanPvCurrent')} A vs {ref_s.get('meanPvCurrent')} A) while inverter conversion stays healthy ({eff}%)."
+                    f"Mean PV1 string current is lower ({ps.get('meanPvCurrent')} A vs {ref_s.get('meanPvCurrent')} A) {eff_note}"
                 )
-                actions.append("Wash panel glass for dust/soiling, check string shading at midday, and verify rated kWp / module count.")
+                actions.append("Hypothesis to verify on site: check for glass soiling/dust, midday shade, or differing module/string specs; verify string Isc with a clamp meter.")
 
             if ref_voc and ex["vocMax"] and ex["vocMax"] - ref_voc >= 20:
                 reasons.append(
-                    f"Higher open-circuit voltage ({ex['vocMax']} V Voc vs {ref_voc} V) with lower peak current ({ex['impAtPeak']} A vs {extra[reference_plant]['impAtPeak']} A) indicates a higher-voltage/lower-current panel string configuration."
+                    f"Higher max idle PV1 voltage ({ex['vocMax']} V @ ≤0.1 A vs {ref_voc} V) with lower current at peak PV1 ({ex['impAtPeak']} A vs {extra[reference_plant]['impAtPeak']} A) may indicate a different panel/string configuration — verify on site."
                 )
             if ex["sunlitZeroCount"] >= 4 or ex["gridZeroCount"] >= 2:
                 reasons.append(
-                    f"Recorded {ex['sunlitZeroCount']} sunlit zero-AC intervals ({ex['gridZeroCount']} utility 0 V drops) keeping panels idle at open-circuit voltage."
+                    f"Telemetry disturbance: {ex['sunlitZeroCount']} sunlit zero-AC intervals ({ex['gridZeroCount']} samples with grid RVolt < 50 V); cross-check FoxESS fault logs to confirm any trips."
                 )
-                actions.append("Address grid utility dropouts / Grid Over Voltage Fault trips during solar hours.")
+                actions.append("Check FoxESS /faults records around high-grid or zero-AC intervals to separate utility outages from shade/derating.")
 
         causes[p] = {
             "plant": p,
             "category": category,
             "headline": headline,
             "inverterHealthy": inverter_healthy,
+            "inverterStatus": inverter_status,
             "efficiencyPct": eff,
             "gapPct": gap_pct,
             "morningRatio": am_ratio,
@@ -823,7 +844,7 @@ def _diagnose_root_causes(
             "highGridCount": ex["highGridCount"],
             "gridZeroCount": ex["gridZeroCount"],
             "reasons": reasons,
-            "actions": actions or ["No hardware issue detected; keep routine panel cleaning."],
+            "actions": actions or ["No recurring deficit detected in telemetry; verify against FoxESS fault logs and record site array details."],
         }
     return causes
 
@@ -880,14 +901,16 @@ def build_aligned_timeline(
 
     timeline = [bucket_map[k] for k in sorted(bucket_map.keys())]
 
-    # Derive efficiencyPct and normalizedPower (kW / kWp) per plant per timestamp
+    # Derive totalPvPower, efficiencyPct, and normalizedPower (total PV kW / kWp) per plant per timestamp
     for row in timeline:
         for plant_name, pdata in row["plants"].items():
             pv1p = pdata.get("pv1Power")
+            dc = pdata.get("pvPower")
+            total_pv = dc if dc is not None else pv1p
+            pdata["totalPvPower"] = total_pv
             genp = pdata.get("generationPower")
             dc_kwp = plant_meta[plant_name]["dcCapacityKwp"]
-            pdata["normalizedPower"] = round(pv1p / dc_kwp, 4) if pv1p is not None and dc_kwp and dc_kwp > 0 else None
-            dc = pdata.get("pvPower")
+            pdata["normalizedPower"] = round(total_pv / dc_kwp, 4) if total_pv is not None and dc_kwp and dc_kwp > 0 else None
             if plant_meta[plant_name].get("batteryFree") and dc is not None and dc >= 0.2 and genp is not None and 0 <= genp <= dc:
                 pdata["efficiencyPct"] = round(genp / dc * 100, 2)
             else:
@@ -1251,9 +1274,10 @@ def compute_diagnostics(
 
     # 6. Batch & Plant Summary Metrics (matched daytime window)
     comparison = _matched_energy_summary(timeline, plant_meta, reference_plant, "generationPower")
-    dc_comparison = _matched_energy_summary(timeline, plant_meta, reference_plant, "pv1Power")
+    dc_comparison = _matched_energy_summary(timeline, plant_meta, reference_plant, "totalPvPower")
     plant_stats: dict[str, dict[str, Any]] = {}
     for p in plant_names:
+        total_p_vals = [r["plants"].get(p, {}).get("totalPvPower") for r in daytime_rows if r["plants"].get(p, {}).get("totalPvPower") is not None]
         pv1p_vals = [r["plants"].get(p, {}).get("pv1Power") for r in daytime_rows if r["plants"].get(p, {}).get("pv1Power") is not None]
         pv1v_vals = [r["plants"].get(p, {}).get("pv1Volt") for r in daytime_rows if r["plants"].get(p, {}).get("pv1Volt") is not None]
         pv1i_vals = [r["plants"].get(p, {}).get("pv1Current") for r in daytime_rows if r["plants"].get(p, {}).get("pv1Current") is not None]
@@ -1261,9 +1285,24 @@ def compute_diagnostics(
         temp_vals = [r["plants"].get(p, {}).get("invTemperation") for r in daytime_rows if r["plants"].get(p, {}).get("invTemperation") is not None]
         eff_vals = [r["plants"].get(p, {}).get("efficiencyPct") for r in daytime_rows if r["plants"].get(p, {}).get("efficiencyPct") is not None]
 
+        active_strings = [
+            f"PV{idx}"
+            for idx in range(1, 25)
+            if any(
+                (v is not None and v > 0.05)
+                for r in daytime_rows
+                for k in (f"pv{idx}Power", f"pv{idx}Current", f"pv{idx}Volt")
+                for v in (r["plants"].get(p, {}).get(k),)
+            )
+        ]
+        if not active_strings and (pv1p_vals or pv1v_vals):
+            active_strings = ["PV1"]
+
         plant_stats[p] = {
             **plant_meta[p],
-            "samples": len(pv1p_vals),
+            "samples": len(total_p_vals),
+            "activeStrings": active_strings,
+            "peakTotalPvPower": round(max(total_p_vals), 3) if total_p_vals else None,
             "peakPvPower": round(max(pv1p_vals), 3) if pv1p_vals else None,
             "meanPvPower": round(sum(pv1p_vals) / len(pv1p_vals), 3) if pv1p_vals else None,
             "meanPvVolt": round(sum(pv1v_vals) / len(pv1v_vals), 1) if pv1v_vals else None,
@@ -1272,6 +1311,8 @@ def compute_diagnostics(
             "maxGridVolt": round(max(rv_vals), 1) if rv_vals else None,
             "meanInvTemp": round(sum(temp_vals) / len(temp_vals), 1) if temp_vals else None,
             "meanEfficiencyPct": round(sum(eff_vals) / len(eff_vals), 2) if eff_vals else None,
+            "matchedAcKwh": comparison["plants"][p]["energyKwh"],
+            "matchedAcSpecificYield": comparison["plants"][p]["specificYield"],
             "integratedWindowKwh": dc_comparison["plants"][p]["energyKwh"],
             "windowSpecificYield": dc_comparison["plants"][p]["specificYield"],
             "eventCount": sum(1 for ev in events if ev["plant"] == p),
@@ -1285,22 +1326,35 @@ def compute_diagnostics(
             continue
         ps = plant_stats[p]
         reg = regression_summary.get(p, {})
-        if ref_stats.get("integratedWindowKwh") and ps.get("integratedWindowKwh") is not None:
+        ref_ac = ref_stats.get("matchedAcKwh")
+        p_ac = ps.get("matchedAcKwh")
+        if ref_ac and p_ac is not None:
+            deficit_pct = ((p_ac - ref_ac) / ref_ac) * 100.0
+            metric_label = "AC energy"
+            p_en, ref_en = p_ac, ref_ac
+            p_yld, ref_yld = ps.get("matchedAcSpecificYield"), ref_stats.get("matchedAcSpecificYield")
+        elif ref_stats.get("integratedWindowKwh") and ps.get("integratedWindowKwh") is not None:
             deficit_pct = ((ps["integratedWindowKwh"] - ref_stats["integratedWindowKwh"]) / ref_stats["integratedWindowKwh"]) * 100.0
-            if deficit_pct <= -10.0:
-                findings.append({
-                    "id": f"deficit-{p}",
-                    "plant": p,
-                    "title": f"{p} generated {abs(deficit_pct):.1f}% less DC energy than {reference_plant} over matched window",
-                    "observed": f"Integrated window energy: {ps['integratedWindowKwh']} kWh ({ps['windowSpecificYield']} kWh/kWp) vs {reference_plant}: {ref_stats['integratedWindowKwh']} kWh ({ref_stats['windowSpecificYield']} kWh/kWp).",
-                    "supportingMetrics": f"Mean PV1: {ps['meanPvVolt']} V / {ps['meanPvCurrent']} A vs {ref_stats['meanPvVolt']} V / {ref_stats['meanPvCurrent']} A; Linear slope vs ref: {reg.get('slope')} (R^2={reg.get('r2')}); Mean Efficiency: {ps['meanEfficiencyPct']}% vs {ref_stats['meanEfficiencyPct']}%.",
-                    "evidenceStrength": "High" if (reg.get("r2") or 0) >= 0.85 else "Moderate",
-                    "possibleExplanations": [
-                        "Higher DC operating voltage with lower DC current indicates either MPPT operating off peak-power point, partial string shading/soiling, or module/connector resistance differences.",
-                        "A low R² indicates a poor linear fit. Inspect the waveform and operating conditions for possible explanations."
-                    ],
-                    "furtherTest": "Inspect string Voc/Isc with a clamp meter at midday and check shading/soiling across the PV array.",
-                })
+            metric_label = "total PV DC energy"
+            p_en, ref_en = ps["integratedWindowKwh"], ref_stats["integratedWindowKwh"]
+            p_yld, ref_yld = ps.get("windowSpecificYield"), ref_stats.get("windowSpecificYield")
+        else:
+            deficit_pct = None
+
+        if deficit_pct is not None and deficit_pct <= -10.0:
+            findings.append({
+                "id": f"deficit-{p}",
+                "plant": p,
+                "title": f"{p} generated {abs(deficit_pct):.1f}% less matched {metric_label} than {reference_plant}",
+                "observed": f"Matched {metric_label}: {p_en} kWh ({p_yld} kWh/kWp) vs {reference_plant}: {ref_en} kWh ({ref_yld} kWh/kWp).",
+                "supportingMetrics": f"Mean PV1: {ps['meanPvVolt']} V / {ps['meanPvCurrent']} A vs {ref_stats['meanPvVolt']} V / {ref_stats['meanPvCurrent']} A; PV1 slope vs ref: {reg.get('slope')} (R^2={reg.get('r2')}); Qualifying Conv Eff: {ps['meanEfficiencyPct'] if ps['meanEfficiencyPct'] is not None else 'N/A'}%.",
+                "evidenceStrength": "High" if (reg.get("r2") or 0) >= 0.85 else "Moderate",
+                "possibleExplanations": [
+                    "Lower PV1 current or time-of-day dip suggests shading, panel soiling, array tilt differences, or string/module count differences (verify on site).",
+                    "Cross-check FoxESS fault log timestamps to separate utility trips from recurring solar loss."
+                ],
+                "furtherTest": "Record panel model, module count, orientation, and string mapping per site and verify string Voc/Isc with a clamp meter at midday.",
+            })
 
         overvolt_events = [ev for ev in events if ev["plant"] == p and ev["type"] == "grid_overvoltage"]
         if overvolt_events:
@@ -1347,9 +1401,15 @@ def compute_diagnostics(
             "daytimeBuckets": total_daytime,
         },
         "plants": plant_stats,
-        "devices": {name: {key: meta.get(key) for key in ("id", "deviceSN", "batteryFree", "dcCapacityKwp", "historyUnavailable")}
-                    for name, meta in plant_meta.items()},
+        "devices": {
+            name: {
+                **{key: meta.get(key) for key in ("id", "deviceSN", "deviceCount", "batteryFree", "dcCapacityKwp", "arraySpec", "historyUnavailable")},
+                "activeStrings": plant_stats[name]["activeStrings"],
+            }
+            for name, meta in plant_meta.items()
+        },
         "comparison": comparison,
+        "dcComparison": dc_comparison,
         "waveform": waveform_series,
         "regression": regression_summary,
         "periods": period_summary,

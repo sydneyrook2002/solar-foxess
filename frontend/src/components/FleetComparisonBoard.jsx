@@ -23,9 +23,9 @@ const fmt = (value, digits = 2) =>
 
 const METRIC_TABS = [
   { id: 'ac', label: 'AC power (kW)', unit: 'kW', icon: Activity },
-  { id: 'yield', label: 'Yield / kWp', unit: 'kW/kWp', icon: Scale },
-  { id: 'dc', label: 'PV input (kW)', unit: 'kW', icon: Sun },
-  { id: 'pvVolt', label: 'String voltage (V)', unit: 'V', icon: Zap },
+  { id: 'yield', label: 'AC / kWp', unit: 'kW/kWp', icon: Scale },
+  { id: 'dc', label: 'Total PV (kW)', unit: 'kW', icon: Sun },
+  { id: 'pvVolt', label: 'PV1 voltage (V)', unit: 'V', icon: Zap },
   { id: 'gridVolt', label: 'Grid voltage (V)', unit: 'V', icon: UtilityPole },
   { id: 'temp', label: 'Inverter temp (°C)', unit: '°C', icon: Thermometer },
 ];
@@ -47,7 +47,12 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
     [isLight]
   );
 
-  // Build unified ranked rows across ALL N selected plants
+  // Build unified ranked rows across ALL N selected plants using strict matched AC energy
+  const matchedIntervals = diag.comparison?.matchedIntervals ?? 0;
+  const possibleIntervals = diag.comparison?.possibleIntervals ?? 0;
+  const matchedCoveragePct =
+    possibleIntervals > 0 ? Math.round((matchedIntervals / possibleIntervals) * 100) : 0;
+
   const ranked = useMemo(() => {
     const cmpPlants = diag.comparison?.plants || {};
     const statsPlants = diag.plants || {};
@@ -57,23 +62,29 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
     const rows = names.map((name) => {
       const st = statsPlants[name] || {};
       const cm = cmpPlants[name] || {};
-      const energyKwh = cm.energyKwh ?? st.integratedWindowKwh ?? null;
+      const hasMatchedAc = matchedIntervals > 0 && cm.energyKwh != null;
+      const energyKwh = hasMatchedAc ? cm.energyKwh : null;
       const dcKwp = st.dcCapacityKwp || null;
-      const specYield =
-        cm.specificYield ??
-        st.windowSpecificYield ??
-        (energyKwh != null && dcKwp > 0 ? energyKwh / dcKwp : null);
+      const specYield = hasMatchedAc
+        ? cm.specificYield ?? (energyKwh != null && dcKwp > 0 ? energyKwh / dcKwp : null)
+        : null;
       const corrR = name === reference ? 1 : rawCorr[name]?.r ?? null;
       const accountMatch = accounts.find((a) => a.id === st.id || a.name === name);
       const estValue = energyKwh != null && tariff > 0 ? energyKwh * tariff : null;
+      const activeStrings = st.activeStrings || ['PV1'];
 
       return {
         id: accountMatch?.id || st.id,
         name,
         dcKwp,
+        arraySpec: accountMatch?.arraySpec || st.arraySpec || '',
+        activeStrings,
+        deviceCount: st.deviceCount || 1,
         energyKwh,
+        dcEnergyKwh: st.integratedWindowKwh ?? null,
         estValue,
         specYield,
+        peakTotalPvPower: st.peakTotalPvPower ?? st.peakPvPower,
         peakPvPower: st.peakPvPower,
         meanEfficiencyPct: st.meanEfficiencyPct,
         meanPvVolt: st.meanPvVolt,
@@ -83,7 +94,7 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
         meanInvTemp: st.meanInvTemp,
         eventCount: st.eventCount || 0,
         corrR,
-        deltaPctVsRef: cm.deltaPct ?? null,
+        deltaPctVsRef: hasMatchedAc ? cm.deltaPct ?? null : null,
       };
     });
 
@@ -107,7 +118,7 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
         gapVsLeaderPct,
       };
     });
-  }, [diag, reference, accounts, tariff, palette]);
+  }, [diag, matchedIntervals, reference, accounts, tariff, palette]);
 
   const leader = ranked[0] || null;
   const trailer = ranked.length > 1 ? ranked[ranked.length - 1] : null;
@@ -158,7 +169,7 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
         if (chartTab === 'ac') {
           val = readingNumber(row[`${prefix}generationPower`]);
         } else if (chartTab === 'yield') {
-          const p = readingNumber(row[`${prefix}generationPower`]) ?? readingNumber(row[`${prefix}pv1Power`]);
+          const p = readingNumber(row[`${prefix}generationPower`]);
           val = p != null && plant.dcKwp > 0 ? p / plant.dcKwp : null;
         } else if (chartTab === 'dc') {
           val = readingNumber(row[`${prefix}pvPower`]) ?? readingNumber(row[`${prefix}pv1Power`]);
@@ -366,12 +377,22 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
         />
 
         <ChartCard
-          title="Matched energy leaderboard"
-          subtitle="Total AC energy generated across shared daytime intervals"
+          title="Matched AC energy leaderboard"
+          subtitle={
+            matchedIntervals > 0
+              ? `${matchedIntervals}/${possibleIntervals} shared daytime intervals (${matchedCoveragePct}% coverage)`
+              : 'Insufficient matched AC data across selected plants'
+          }
           icon={BarChart3}
-          option={rankBarOption}
+          option={matchedIntervals > 0 ? rankBarOption : null}
           heightClass="sp-fleet-bar-plot"
-        />
+        >
+          {matchedIntervals === 0 && (
+            <p className="solar-message diagnostic-empty">
+              Insufficient matched AC data across the selected plants in this window.
+            </p>
+          )}
+        </ChartCard>
       </div>
 
       {/* N-Plant Scorecard (Table on Desktop, Cards on Mobile) */}
@@ -379,10 +400,10 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
         <div className="sp-flow-head">
           <div>
             <h2 className="sp-card-title">
-              <Scale size={17} aria-hidden="true" /> Plant-by-plant benchmark ({ranked.length} selected)
+              <Scale size={17} aria-hidden="true" /> Plant-by-plant AC benchmark ({ranked.length} selected)
             </h2>
             <p className="sp-muted-line">
-              Ranked by normalized specific yield (kWh/kWp) over the selected window · click a plant name to open its full single-plant view
+              Ranked strictly by matched AC specific yield (kWh/kWp) · {matchedIntervals}/{possibleIntervals} shared daytime intervals ({matchedCoveragePct}%) · click a plant name to inspect
             </p>
           </div>
         </div>
@@ -392,13 +413,13 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
             <thead>
               <tr>
                 <th>#</th>
-                <th>Plant</th>
+                <th>Plant &amp; inputs</th>
                 <th>Capacity</th>
-                <th>AC Energy</th>
-                <th>Yield</th>
+                <th>Matched AC</th>
+                <th>AC Yield</th>
                 <th>vs #1</th>
                 <th>Conv Eff</th>
-                <th>PV V / A</th>
+                <th>PV1 V / A</th>
                 <th>Grid Avg / Peak</th>
                 <th>Temp</th>
                 <th>Sync r</th>
@@ -420,17 +441,31 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
                     ) : (
                       <strong>{r.name}</strong>
                     )}
+                    <small className="sp-cell-sub">
+                      {r.activeStrings.join('+')}
+                      {r.deviceCount > 1 ? ` · ${r.deviceCount} inv` : ''}
+                      {r.arraySpec ? ` · ${r.arraySpec}` : ''}
+                    </small>
                   </td>
                   <td>{r.dcKwp ? `${fmt(r.dcKwp, 2)} kWp` : '—'}</td>
                   <td>
-                    <strong>{r.energyKwh != null ? `${fmt(r.energyKwh, 2)} kWh` : '—'}</strong>
-                    {r.estValue != null && <small className="sp-cell-sub"> {currency}{fmt(r.estValue, 0)}</small>}
+                    {r.energyKwh != null ? (
+                      <>
+                        <strong>{fmt(r.energyKwh, 2)} kWh</strong>
+                        {r.estValue != null && <small className="sp-cell-sub"> {currency}{fmt(r.estValue, 0)}</small>}
+                      </>
+                    ) : (
+                      <small className="sp-cell-sub">Insufficient matched AC data</small>
+                    )}
                   </td>
-                  <td><strong>{r.specYield != null ? `${fmt(r.specYield, 2)}` : '—'}</strong> <small>kWh/kWp</small></td>
-                  <td className={r.rank === 1 ? 'sp-text-ok' : r.gapVsLeaderPct <= -10 ? 'sp-text-warn' : ''}>
-                    {r.rank === 1 ? 'Leader' : r.gapVsLeaderPct != null ? `${fmt(r.gapVsLeaderPct, 1)}%` : '—'}
+                  <td>
+                    <strong>{r.specYield != null ? `${fmt(r.specYield, 2)}` : '—'}</strong>
+                    {r.specYield != null && <small> kWh/kWp</small>}
                   </td>
-                  <td>{r.meanEfficiencyPct != null ? `${fmt(r.meanEfficiencyPct, 1)}%` : '—'}</td>
+                  <td className={r.rank === 1 && r.energyKwh != null ? 'sp-text-ok' : r.gapVsLeaderPct <= -10 ? 'sp-text-warn' : ''}>
+                    {r.energyKwh == null ? '—' : r.rank === 1 ? 'Leader' : r.gapVsLeaderPct != null ? `${fmt(r.gapVsLeaderPct, 1)}%` : '—'}
+                  </td>
+                  <td>{r.meanEfficiencyPct != null ? `${fmt(r.meanEfficiencyPct, 1)}%` : 'N/A'}</td>
                   <td>{fmt(r.meanPvVolt, 0)} V · {fmt(r.meanPvCurrent, 1)} A</td>
                   <td>{fmt(r.meanGridVolt, 0)} / <b className={r.maxGridVolt >= voltThreshold ? 'sp-text-warn' : ''}>{fmt(r.maxGridVolt, 0)} V</b></td>
                   <td>{r.meanInvTemp != null ? `${fmt(r.meanInvTemp, 0)} °C` : '—'}</td>
@@ -450,15 +485,15 @@ export default function FleetComparisonBoard({ diag, accounts = [], settings, on
                   <span className="sp-rank-dot" style={{ background: r.color }} />
                   #{r.rank} {r.name}
                 </span>
-                <span className={`sp-pill ${r.rank === 1 ? 'sp-pill-emerald' : r.gapVsLeaderPct <= -10 ? 'sp-pill-warn' : ''}`}>
-                  {r.rank === 1 ? 'Leader' : r.gapVsLeaderPct != null ? `${fmt(r.gapVsLeaderPct, 1)}% vs #1` : '—'}
+                <span className={`sp-pill ${r.rank === 1 && r.energyKwh != null ? 'sp-pill-emerald' : r.gapVsLeaderPct <= -10 ? 'sp-pill-warn' : ''}`}>
+                  {r.energyKwh == null ? 'Insufficient AC data' : r.rank === 1 ? 'Leader' : r.gapVsLeaderPct != null ? `${fmt(r.gapVsLeaderPct, 1)}% vs #1` : '—'}
                 </span>
               </div>
               <dl className="sp-score-mob-grid">
-                <div><dt>Energy</dt><dd>{fmt(r.energyKwh, 2)} kWh {r.estValue != null ? `(${currency}${fmt(r.estValue, 0)})` : ''}</dd></div>
-                <div><dt>Specific yield</dt><dd>{fmt(r.specYield, 2)} kWh/kWp</dd></div>
-                <div><dt>Efficiency</dt><dd>{r.meanEfficiencyPct != null ? `${fmt(r.meanEfficiencyPct, 1)}%` : '—'}</dd></div>
-                <div><dt>PV / Grid</dt><dd>{fmt(r.meanPvVolt, 0)}V · {fmt(r.meanPvCurrent, 1)}A | Peak {fmt(r.maxGridVolt, 0)}V</dd></div>
+                <div><dt>Matched AC</dt><dd>{r.energyKwh != null ? `${fmt(r.energyKwh, 2)} kWh` : 'Insufficient matched AC data'} {r.estValue != null ? `(${currency}${fmt(r.estValue, 0)})` : ''}</dd></div>
+                <div><dt>AC Yield ({matchedCoveragePct}% cov)</dt><dd>{r.specYield != null ? `${fmt(r.specYield, 2)} kWh/kWp` : '—'}</dd></div>
+                <div><dt>Conv Eff</dt><dd>{r.meanEfficiencyPct != null ? `${fmt(r.meanEfficiencyPct, 1)}%` : 'N/A (not verified)'}</dd></div>
+                <div><dt>PV1 / Grid</dt><dd>{fmt(r.meanPvVolt, 0)}V · {fmt(r.meanPvCurrent, 1)}A | Peak {fmt(r.maxGridVolt, 0)}V</dd></div>
               </dl>
             </div>
           ))}

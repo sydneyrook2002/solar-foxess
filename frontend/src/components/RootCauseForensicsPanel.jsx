@@ -20,17 +20,17 @@ const fmt = (value, digits = 1) =>
 
 const CATEGORY_BADGES = {
   leader: { label: 'Reference leader', tone: 'sp-pill-emerald' },
-  morning_shade: { label: 'Morning loss / West bias', tone: 'sp-pill-warn' },
-  afternoon_shade: { label: 'Afternoon loss / Grid trips', tone: 'sp-pill-warn' },
-  dc_derate: { label: 'DC array derate / Soiling', tone: 'sp-pill-accent' },
-  inverter: { label: 'Inverter loss', tone: 'sp-pill-warn' },
-  healthy: { label: 'Healthy', tone: 'sp-pill-emerald' },
+  morning_shade: { label: 'Recurring AM PV1 deficit', tone: 'sp-pill-warn' },
+  afternoon_shade: { label: 'Recurring PM PV1 deficit', tone: 'sp-pill-warn' },
+  dc_derate: { label: 'Lower PV1 current', tone: 'sp-pill-accent' },
+  inverter: { label: 'Low conversion eff', tone: 'sp-pill-warn' },
+  healthy: { label: 'No telemetry disturbance', tone: 'sp-pill-emerald' },
 };
 
 const HOUR_CHANNELS = [
-  { id: 'dcKw', label: 'PV DC (kW)', unit: 'kW', icon: Sun },
-  { id: 'pvCurrent', label: 'Current (A)', unit: 'A', icon: Zap },
-  { id: 'pvVolt', label: 'Voltage (V)', unit: 'V', icon: Cpu },
+  { id: 'dcKw', label: 'Total PV DC (kW)', unit: 'kW', icon: Sun },
+  { id: 'pvCurrent', label: 'PV1 current (A)', unit: 'A', icon: Zap },
+  { id: 'pvVolt', label: 'PV1 voltage (V)', unit: 'V', icon: Cpu },
 ];
 
 export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
@@ -67,8 +67,8 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
   const orderedNames = useMemo(() => {
     const stats = diag.plants || {};
     return Object.keys(rootCauses).sort((a, b) => {
-      const sa = stats[a]?.windowSpecificYield ?? stats[a]?.integratedWindowKwh ?? -1;
-      const sb = stats[b]?.windowSpecificYield ?? stats[b]?.integratedWindowKwh ?? -1;
+      const sa = stats[a]?.matchedAcSpecificYield ?? stats[a]?.matchedAcKwh ?? -1;
+      const sb = stats[b]?.matchedAcSpecificYield ?? stats[b]?.matchedAcKwh ?? -1;
       return sb - sa;
     });
   }, [diag.plants, rootCauses]);
@@ -159,7 +159,11 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
           if (!rc) return null;
           const badge = CATEGORY_BADGES[rc.category] || CATEGORY_BADGES.healthy;
           const color = palette[idx % palette.length];
-          const installDate = monthlyData?.plants?.find((p) => p.name === name)?.installDate;
+          const monthlyMeta = monthlyData?.plants?.find((p) => p.name === name);
+          const installDate = monthlyMeta?.installDate;
+          const devMeta = diag.devices?.[name] || diag.plants?.[name] || {};
+          const activeStrings = devMeta.activeStrings || ['PV1'];
+          const arraySpec = devMeta.arraySpec;
           const timeBars = [
             ['AM', rc.morningRatio],
             ['Noon', rc.middayRatio],
@@ -172,12 +176,24 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
                 <div className="sp-forensic-name">
                   <span className="sp-rank-dot" style={{ background: color }} />
                   <strong>{name}</strong>
-                  {installDate && <small className="sp-muted-tag">Since {installDate}</small>}
+                  <small className="sp-muted-tag">{activeStrings.join('+')}</small>
+                  {arraySpec && <small className="sp-muted-tag">· {arraySpec}</small>}
+                  {installDate && <small className="sp-muted-tag">· Since {installDate}</small>}
                 </div>
                 <div className="sp-flow-badges">
-                  <span className={`sp-pill ${rc.inverterHealthy ? 'sp-pill-emerald' : 'sp-pill-warn'}`}>
-                    {rc.inverterHealthy ? <CheckCircle2 size={12} aria-hidden="true" /> : null}
-                    Inverter {rc.inverterHealthy ? 'OK' : 'Issue'} · {rc.efficiencyPct != null ? `${fmt(rc.efficiencyPct, 1)}%` : '—'}
+                  <span
+                    className={`sp-pill ${
+                      rc.inverterStatus === 'unknown' || rc.efficiencyPct == null
+                        ? ''
+                        : rc.inverterHealthy
+                          ? 'sp-pill-emerald'
+                          : 'sp-pill-warn'
+                    }`}
+                  >
+                    {rc.inverterStatus !== 'unknown' && rc.inverterHealthy ? <CheckCircle2 size={12} aria-hidden="true" /> : null}
+                    {rc.inverterStatus === 'unknown' || rc.efficiencyPct == null
+                      ? 'Conv N/A (not verified)'
+                      : `${rc.inverterHealthy ? 'Inverter OK' : 'Conversion low'} · ${fmt(rc.efficiencyPct, 1)}%`}
                   </span>
                   <span className={`sp-pill ${badge.tone}`}>{badge.label}</span>
                 </div>
@@ -186,7 +202,7 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
               <h3 className="sp-forensic-headline">{rc.headline}</h3>
 
               {/* Morning / Midday / Afternoon share vs Reference */}
-              <div className="sp-day-split" aria-label={`${name} time-of-day ratio vs ${diag.referencePlant}`}>
+              <div className="sp-day-split" aria-label={`${name} time-of-day PV1 ratio vs ${diag.referencePlant}`}>
                 {timeBars.map(([lbl, ratio]) => {
                   const pct = ratio != null ? Math.min(130, Math.round(ratio * 100)) : null;
                   const tone = pct == null ? '' : pct < 70 ? 'is-low' : pct >= 95 ? 'is-ok' : 'is-mid';
@@ -209,15 +225,15 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
 
               <dl className="sp-forensic-specs">
                 <div>
-                  <dt>String Voc / Vmp</dt>
+                  <dt>Max idle V (≤0.1 A) / V @ peak PV1</dt>
                   <dd>{rc.vocMax != null ? `${fmt(rc.vocMax, 0)}V` : '—'} / {rc.vmpAtPeak != null ? `${fmt(rc.vmpAtPeak, 0)}V` : '—'}</dd>
                 </div>
                 <div>
-                  <dt>Peak current &amp; time</dt>
+                  <dt>Current @ peak PV1</dt>
                   <dd>{rc.impAtPeak != null ? `${fmt(rc.impAtPeak, 1)}A` : '—'} {rc.peakTime ? <small>@ {rc.peakTime.slice(-5)}</small> : null}</dd>
                 </div>
                 <div>
-                  <dt>Grid &amp; zero stops</dt>
+                  <dt>Telemetry disturbances</dt>
                   <dd>{rc.highGridCount || 0} high-V · {rc.sunlitZeroCount || 0} sunlit 0W</dd>
                 </div>
               </dl>

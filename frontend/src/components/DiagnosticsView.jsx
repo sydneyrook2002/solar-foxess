@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { SlidersHorizontal } from 'lucide-react';
-import { getDiagnostics } from '../api';
+import { Download, SlidersHorizontal } from 'lucide-react';
+import { getDiagnostics, getExportUrl } from '../api';
 import { toSolarDatetimeInput } from '../solarTime';
 import ComparisonInvestigation from './ComparisonInvestigation';
 
@@ -89,6 +89,34 @@ export default function DiagnosticsView({
           </div>
           {period === '168h' && (
             <span className="sp-pill sp-pill-cyan">7-day multi-plant forensics active</span>
+          )}
+          {validRange && accounts.length > 0 && (
+            <div className="sp-flow-badges" aria-label="Export comparison data">
+              <a
+                className="solar-button"
+                href={getExportUrl('csv', {
+                  startDate,
+                  endDate,
+                  referenceId,
+                  accountIds: JSON.parse(accountKey),
+                  voltThreshold: guide,
+                })}
+              >
+                <Download size={14} aria-hidden="true" /> Export CSV
+              </a>
+              <a
+                className="solar-button"
+                href={getExportUrl('json', {
+                  startDate,
+                  endDate,
+                  referenceId,
+                  accountIds: JSON.parse(accountKey),
+                  voltThreshold: guide,
+                })}
+              >
+                <Download size={14} aria-hidden="true" /> Export JSON
+              </a>
+            </div>
           )}
         </div>
         <div className="sp-cmp-fields">

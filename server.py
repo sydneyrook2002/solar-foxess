@@ -224,6 +224,7 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         "name": acc.name,
         "baseUrl": acc.base_url,
         "dcCapacityKwp": acc.dc_capacity_kwp,
+        "arraySpec": acc.array_spec,
         "keyPreview": acc.key_preview,
         "status": "ok",
         "error": None,
@@ -493,6 +494,7 @@ class AccountPayload(BaseModel):
     apiKey: str = Field(..., min_length=6)
     baseUrl: str = Field("https://www.foxesscloud.com")
     dcCapacityKwp: float | None = Field(None, gt=0)
+    arraySpec: str | None = Field(None, max_length=200)
 
 
 class AccountUpdatePayload(BaseModel):
@@ -501,6 +503,8 @@ class AccountUpdatePayload(BaseModel):
     baseUrl: str | None = None
     dcCapacityKwp: float | None = Field(None, gt=0)
     clearDcCapacity: bool = False
+    arraySpec: str | None = Field(None, max_length=200)
+    clearArraySpec: bool = False
 
 
 class AccountTestPayload(BaseModel):
@@ -690,6 +694,7 @@ def list_accounts() -> dict[str, Any]:
                 "name": a.name,
                 "baseUrl": a.base_url,
                 "dcCapacityKwp": a.dc_capacity_kwp,
+                "arraySpec": a.array_spec,
                 "keyPreview": a.key_preview,
             }
             for a in accounts
@@ -748,6 +753,7 @@ def add_account(payload: AccountPayload) -> dict[str, Any]:
         api_key=payload.apiKey,
         base_url=payload.baseUrl,
         dc_capacity_kwp=payload.dcCapacityKwp,
+        array_spec=payload.arraySpec,
     )
     _clear_cache()
     return {
@@ -755,6 +761,7 @@ def add_account(payload: AccountPayload) -> dict[str, Any]:
         "name": created.name,
         "baseUrl": created.base_url,
         "dcCapacityKwp": created.dc_capacity_kwp,
+        "arraySpec": created.array_spec,
         "keyPreview": created.key_preview,
     }
 
@@ -768,6 +775,8 @@ def edit_account(account_id: str, payload: AccountUpdatePayload) -> dict[str, An
         base_url=payload.baseUrl,
         dc_capacity_kwp=payload.dcCapacityKwp,
         clear_dc_capacity=payload.clearDcCapacity,
+        array_spec=payload.arraySpec,
+        clear_array_spec=payload.clearArraySpec,
     )
     if not updated:
         raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
@@ -777,6 +786,7 @@ def edit_account(account_id: str, payload: AccountUpdatePayload) -> dict[str, An
         "name": updated.name,
         "baseUrl": updated.base_url,
         "dcCapacityKwp": updated.dc_capacity_kwp,
+        "arraySpec": updated.array_spec,
         "keyPreview": updated.key_preview,
     }
 
@@ -1284,6 +1294,7 @@ def _build_diagnostics_payload(
             "id": acc_id,
             "name": acc_name,
             "dcCapacityKwp": dc_cap,
+            "arraySpec": acc_snap.get("arraySpec"),
             "inverterCapacityKw": inv_cap,
             "deviceSN": sn,
             "deviceType": dev.get("deviceType"),
