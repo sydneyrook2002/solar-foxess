@@ -2220,3 +2220,219 @@ button:disabled { cursor: default; opacity: .55; }
   flex: none;
   margin-top: 2px;
 }
+
+/* =====================================================================
+   Root-Cause Forensics Panel & Quick Comparison Window Bar
+   ===================================================================== */
+.sp-cmp-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sp-forensics-section {
+  display: grid;
+  gap: 14px;
+}
+
+.sp-forensic-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.sp-forensic-card {
+  display: grid;
+  gap: 11px;
+  align-content: start;
+}
+
+.sp-forensic-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.sp-forensic-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: .92rem;
+  color: var(--solar-ink);
+}
+
+.sp-muted-tag {
+  font-size: .68rem;
+  color: var(--solar-muted);
+  font-weight: 500;
+}
+
+.sp-forensic-headline {
+  font-size: .95rem;
+  font-weight: 740;
+  color: var(--solar-ink);
+  letter-spacing: -0.01em;
+}
+
+.sp-day-split {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--solar-line);
+  background: color-mix(in srgb, var(--solar-bg) 55%, var(--solar-paper));
+}
+
+.sp-split-cell {
+  display: grid;
+  gap: 5px;
+}
+
+.sp-split-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: .71rem;
+  color: var(--solar-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sp-split-row b {
+  color: var(--solar-ink);
+  font-weight: 730;
+}
+
+.sp-forensic-specs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--solar-line);
+}
+.sp-forensic-specs > div {
+  min-width: 0;
+}
+.sp-forensic-specs dt {
+  font-size: .67rem;
+  color: var(--solar-muted);
+}
+.sp-forensic-specs dd {
+  font-size: .79rem;
+  font-weight: 700;
+  color: var(--solar-ink);
+  font-variant-numeric: tabular-nums;
+}
+.sp-forensic-specs dd small {
+  font-size: .68rem;
+  color: var(--solar-muted);
+  font-weight: 550;
+}
+
+.sp-forensic-reasons {
+  margin: 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 4px;
+  font-size: .75rem;
+  line-height: 1.45;
+  color: var(--solar-muted);
+}
+
+.sp-forensic-action {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--solar-cyan) 26%, var(--solar-line));
+  background: color-mix(in srgb, var(--solar-cyan) 7%, var(--solar-paper));
+  font-size: .74rem;
+  line-height: 1.4;
+  color: var(--solar-ink);
+}
+.sp-forensic-action svg {
+  color: var(--solar-cyan);
+  flex: none;
+  margin-top: 2px;
+}
+
+.sp-forensic-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.sp-forensic-plot {
+  height: 255px;
+}
+
+.sp-hypotheses-box {
+  border: 1px solid var(--solar-line);
+  border-radius: 14px;
+  background: var(--solar-paper);
+  padding: 11px 14px;
+}
+.sp-hypotheses-box summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: .81rem;
+  font-weight: 700;
+  color: var(--solar-ink);
+  cursor: pointer;
+}
+.sp-hypotheses-grid {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.sp-hyp-item {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--solar-line);
+  background: color-mix(in srgb, var(--solar-bg) 55%, var(--solar-paper));
+  font-size: .75rem;
+}
+.sp-hyp-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sp-hyp-head strong {
+  color: var(--solar-ink);
+}
+.sp-hyp-item p {
+  color: var(--solar-muted);
+  line-height: 1.4;
+}
+.sp-hyp-item small {
+  color: var(--solar-muted);
+  opacity: .85;
+  font-size: .7rem;
+}
+
+@media (min-width: 820px) {
+  .sp-forensic-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .sp-hypotheses-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1040px) {
+  .sp-forensic-charts {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: 16px;
+  }
+}

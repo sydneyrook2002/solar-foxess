@@ -10,6 +10,7 @@ const PERIODS = {
   yesterday: 'Yesterday',
   '24h': 'Last 24 hours',
   '48h': 'Last 48 hours',
+  '72h': 'Last 3 days',
   '168h': 'Last 7 days',
   custom: 'Custom dates',
 };
@@ -68,6 +69,28 @@ export default function DiagnosticsView({
     <div className="solar-view">
       <section className="sp-card sp-cmp-toolbar" aria-label="Comparison configuration">
         {plantControls}
+        <div className="sp-cmp-quick-row">
+          <div className="plant-day-switch" aria-label="Quick comparison windows">
+            {[
+              ['today', 'Today'],
+              ['recent', 'Since yesterday'],
+              ['72h', '3 days'],
+              ['168h', '7 days'],
+            ].map(([id, lbl]) => (
+              <button
+                type="button"
+                key={id}
+                aria-pressed={period === id}
+                onClick={() => setPeriod(id)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {period === '168h' && (
+            <span className="sp-pill sp-pill-cyan">7-day multi-plant forensics active</span>
+          )}
+        </div>
         <div className="sp-cmp-fields">
           <label className="solar-field" htmlFor="cmp-period">
             <span><SlidersHorizontal size={12} aria-hidden="true" /> Period</span>

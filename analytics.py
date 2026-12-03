@@ -639,14 +639,193 @@ def _evaluate_hypotheses(
     })
 
     return hypotheses
-    hhmm = dt.hour * 60 + dt.minute
-    if 360 <= hhmm < 600:
-        return "morning"
-    if 600 <= hhmm < 870:
-        return "midday"
-    if 870 <= hhmm <= 1110:
-        return "afternoon"
-    return "night"
+
+
+def _compute_hourly_profile(
+    daytime_rows: list[dict[str, Any]],
+    plant_names: list[str],
+) -> list[dict[str, Any]]:
+    """Average DC power, AC output, string V/A, and grid V by solar hour (06..18 IST)."""
+    buckets: dict[int, dict[str, list[tuple[float, float, float, float]]]] = {}
+    for row in daytime_rows:
+        hr = int(row["shortTime"][6:8])
+        if not (6 <= hr <= 18):
+            continue
+        hr_map = buckets.setdefault(hr, {})
+        for p in plant_names:
+            pd = row["plants"].get(p, {})
+            dc = pd.get("pv1Power")
+            ac = pd.get("generationPower")
+            v = pd.get("pv1Volt")
+            c = pd.get("pv1Current")
+            if dc is None and ac is None:
+                continue
+            hr_map.setdefault(p, []).append((
+                dc if dc is not None else 0.0,
+                ac if ac is not None else 0.0,
+                v if v is not None else 0.0,
+                c if c is not None else 0.0,
+            ))
+
+    result = []
+    for hr in range(6, 19):
+        hr_map = buckets.get(hr)
+        if not hr_map:
+            continue
+        entry: dict[str, Any] = {"hour": hr, "label": f"{hr:02d}:00", "plants": {}}
+        for p in plant_names:
+            pts = hr_map.get(p)
+            if not pts:
+                continue
+            n = len(pts)
+            entry["plants"][p] = {
+                "n": n,
+                "dcKw": round(sum(x[0] for x in pts) / n, 3),
+                "acKw": round(sum(x[1] for x in pts) / n, 3),
+                "pvVolt": round(sum(x[2] for x in pts) / n, 1),
+                "pvCurrent": round(sum(x[3] for x in pts) / n, 2),
+            }
+        if entry["plants"]:
+            result.append(entry)
+    return result
+
+
+def _diagnose_root_causes(
+    plant_names: list[str],
+    plant_stats: dict[str, dict[str, Any]],
+    period_summary: dict[str, dict[str, Any]],
+    daytime_rows: list[dict[str, Any]],
+    reference_plant: str,
+    volt_threshold: float,
+) -> dict[str, dict[str, Any]]:
+    """Build actionable per-plant root-cause classification distinguishing inverter vs array vs shade vs grid."""
+    ref_s = plant_stats.get(reference_plant, {})
+    ref_eff = ref_s.get("meanEfficiencyPct")
+    ref_spec = ref_s.get("windowSpecificYield") or ref_s.get("integratedWindowKwh") or 0
+    ref_voc = None
+
+    # Compute Voc (I <= 0.1A while V > 100V), peak power timestamp, sunlit zero-AC, and high-grid counts
+    extra: dict[str, dict[str, Any]] = {}
+    for p in plant_names:
+        vocs = []
+        best_peak = None
+        sunlit_zero = 0
+        high_grid = 0
+        grid_drop = 0
+        for r in daytime_rows:
+            pd = r["plants"].get(p, {})
+            pv_v = pd.get("pv1Volt")
+            pv_i = pd.get("pv1Current")
+            pv_p = pd.get("pv1Power")
+            ac_p = pd.get("generationPower")
+            rv = pd.get("RVolt")
+            if pv_v is not None and pv_v > 100 and (pv_i is None or pv_i <= 0.1):
+                vocs.append(pv_v)
+            if pv_p is not None and (best_peak is None or pv_p > best_peak[0]):
+                best_peak = (pv_p, pv_v, pv_i, r["shortTime"])
+            if ac_p is not None and ac_p <= 0.02 and pv_v is not None and pv_v >= 120:
+                sunlit_zero += 1
+            if rv is not None and rv >= volt_threshold:
+                high_grid += 1
+            if rv is not None and rv < 50:
+                grid_drop += 1
+        extra[p] = {
+            "vocMax": round(max(vocs), 1) if vocs else None,
+            "vmpAtPeak": round(best_peak[1], 1) if best_peak and best_peak[1] is not None else None,
+            "impAtPeak": round(best_peak[2], 1) if best_peak and best_peak[2] is not None else None,
+            "peakTime": best_peak[3] if best_peak else None,
+            "sunlitZeroCount": sunlit_zero,
+            "highGridCount": high_grid,
+            "gridZeroCount": grid_drop,
+        }
+    ref_voc = extra.get(reference_plant, {}).get("vocMax")
+
+    causes: dict[str, dict[str, Any]] = {}
+    for p in plant_names:
+        ps = plant_stats[p]
+        ex = extra[p]
+        per = period_summary.get(p, {})
+        am_ratio = per.get("morning", {}).get("meanRatioVsRef")
+        mid_ratio = per.get("midday", {}).get("meanRatioVsRef")
+        pm_ratio = per.get("afternoon", {}).get("meanRatioVsRef")
+        spec = ps.get("windowSpecificYield") or ps.get("integratedWindowKwh") or 0
+        gap_pct = round(((spec - ref_spec) / ref_spec) * 100, 1) if ref_spec > 0 else None
+
+        eff = ps.get("meanEfficiencyPct")
+        inverter_healthy = eff is None or eff >= 92.0 or (ref_eff is not None and abs(eff - ref_eff) <= 2.5)
+
+        reasons: list[str] = []
+        actions: list[str] = []
+        category = "healthy"
+        headline = "Healthy baseline / top performer"
+
+        if p == reference_plant or (gap_pct is not None and gap_pct >= -4.0):
+            category = "leader"
+            headline = "Fleet reference benchmark"
+            reasons.append(f"Strong DC output ({ps.get('meanPvCurrent')} A avg current) with {eff or '—'}% DC→AC conversion.")
+            if ex["highGridCount"] > 5:
+                reasons.append(f"Grid reached {ps.get('maxGridVolt')} V ({ex['highGridCount']} samples ≥ {int(volt_threshold)} V).")
+                actions.append("Monitor midday grid overvoltage spikes near the 253 V trip threshold.")
+        elif not inverter_healthy:
+            category = "inverter"
+            headline = "Inverter conversion loss"
+            reasons.append(f"DC→AC efficiency averaged {eff}% (vs {ref_eff}% on {reference_plant}) even when PV supplied power.")
+            actions.append("Inspect inverter thermal ventilation, AC breaker resistance, and relay/firmware logs.")
+        else:
+            # Check time-of-day shading/orientation asymmetry first
+            if am_ratio is not None and pm_ratio is not None and am_ratio < 0.72 and pm_ratio - am_ratio >= 0.18:
+                category = "morning_shade"
+                headline = "Morning shading or West-facing array tilt"
+                reasons.append(
+                    f"Output is {round(am_ratio * 100)}% of {reference_plant} in the morning ({per.get('morning', {}).get('meanCurrent')} A) before climbing to {round(pm_ratio * 100)}% in the afternoon."
+                )
+                actions.append("Check East-side trees, nearby roofs/parapets casting morning shadow until ~11:00 AM, or confirm West-facing panel tilt.")
+            elif pm_ratio is not None and am_ratio is not None and pm_ratio < 0.75 and am_ratio - pm_ratio >= 0.15:
+                category = "afternoon_shade"
+                headline = "Afternoon shading / West obstruction + grid trips"
+                reasons.append(
+                    f"Matches {reference_plant} in morning ({round(am_ratio * 100)}%) and drops sharply to {round(pm_ratio * 100)}% in afternoon."
+                )
+                actions.append("Inspect West-side shade after 1:30 PM and review afternoon utility dropouts / overvoltage faults.")
+            else:
+                category = "dc_derate"
+                headline = "Uniform DC current derating (soiling / string mismatch)"
+                reasons.append(
+                    f"Mean string current is lower ({ps.get('meanPvCurrent')} A vs {ref_s.get('meanPvCurrent')} A) while inverter conversion stays healthy ({eff}%)."
+                )
+                actions.append("Wash panel glass for dust/soiling, check string shading at midday, and verify rated kWp / module count.")
+
+            if ref_voc and ex["vocMax"] and ex["vocMax"] - ref_voc >= 20:
+                reasons.append(
+                    f"Higher open-circuit voltage ({ex['vocMax']} V Voc vs {ref_voc} V) with lower peak current ({ex['impAtPeak']} A vs {extra[reference_plant]['impAtPeak']} A) indicates a higher-voltage/lower-current panel string configuration."
+                )
+            if ex["sunlitZeroCount"] >= 4 or ex["gridZeroCount"] >= 2:
+                reasons.append(
+                    f"Recorded {ex['sunlitZeroCount']} sunlit zero-AC intervals ({ex['gridZeroCount']} utility 0 V drops) keeping panels idle at open-circuit voltage."
+                )
+                actions.append("Address grid utility dropouts / Grid Over Voltage Fault trips during solar hours.")
+
+        causes[p] = {
+            "plant": p,
+            "category": category,
+            "headline": headline,
+            "inverterHealthy": inverter_healthy,
+            "efficiencyPct": eff,
+            "gapPct": gap_pct,
+            "morningRatio": am_ratio,
+            "middayRatio": mid_ratio,
+            "afternoonRatio": pm_ratio,
+            "vocMax": ex["vocMax"],
+            "vmpAtPeak": ex["vmpAtPeak"],
+            "impAtPeak": ex["impAtPeak"],
+            "peakTime": ex["peakTime"],
+            "sunlitZeroCount": ex["sunlitZeroCount"],
+            "highGridCount": ex["highGridCount"],
+            "gridZeroCount": ex["gridZeroCount"],
+            "reasons": reasons,
+            "actions": actions or ["No hardware issue detected; keep routine panel cleaning."],
+        }
+    return causes
 
 
 def build_aligned_timeline(
@@ -1014,6 +1193,7 @@ def compute_diagnostics(
     voltage_drop_transitions = _compute_voltage_drop_transitions(daytime_rows, plant_names, reference_plant, plant_meta)
     period_separation = _compute_period_separation(daytime_rows, plant_names, reference_plant)
     firmware_comparison = _compute_firmware_serial_comparison(plant_meta)
+    hourly_profile = _compute_hourly_profile(daytime_rows, plant_names)
 
     # 5. Anomaly & Event Detection (voltage jumps, grid overvoltage >= 250V, daytime zero drops)
     events: list[dict[str, Any]] = []
@@ -1147,6 +1327,14 @@ def compute_diagnostics(
         firmware_cmp=firmware_comparison,
         events=events,
     )
+    root_causes = _diagnose_root_causes(
+        plant_names=plant_names,
+        plant_stats=plant_stats,
+        period_summary=period_summary,
+        daytime_rows=daytime_rows,
+        reference_plant=reference_plant,
+        volt_threshold=volt_threshold,
+    )
 
     return {
         "referencePlant": reference_plant,
@@ -1165,6 +1353,8 @@ def compute_diagnostics(
         "waveform": waveform_series,
         "regression": regression_summary,
         "periods": period_summary,
+        "hourlyProfile": hourly_profile,
+        "rootCauses": root_causes,
         "conditionBins": condition_bins,
         "conditionBinsFaultFree": condition_bins_fault_free,
         "conditionBinsAm": condition_bins_am,

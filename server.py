@@ -1127,6 +1127,82 @@ def compare_report(
     return _set_cached(cache_key, {"dimension": dimension, "accounts": account_names, "rows": rows})
 
 
+@app.get("/api/compare/monthly")
+def compare_monthly_drift(
+    year: int | None = Query(None),
+    account_ids: list[str] | None = Query(None),
+    refresh: bool = Query(False),
+) -> dict[str, Any]:
+    """Compare month-by-month energy totals across N selected plants since commissioning."""
+    now = datetime.now(SOLAR_TIMEZONE)
+    y = year or now.year
+    ids_key = ",".join(account_ids) if account_ids else "all"
+    cache_key = f"compare:monthly:{y}:{ids_key}"
+    cached = _get_cached(cache_key, force_refresh=refresh, ttl=900)
+    if cached is not None:
+        return cached
+
+    overview = get_overview(refresh=False)
+    acc_list = overview.get("accounts", [])
+    if account_ids:
+        wanted = set(account_ids)
+        acc_list = [a for a in acc_list if a["id"] in wanted]
+
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    plants_out: list[dict[str, Any]] = []
+    active_month_indices: set[int] = set()
+
+    for acc_snap in acc_list:
+        acc_id = acc_snap["id"]
+        devices = acc_snap.get("devices", [])
+        if not devices:
+            continue
+        sn = devices[0].get("deviceSN")
+        if not sn:
+            continue
+        acc_cfg = get_account_or_404(acc_id)
+        client = FoxESSClient(api_key=acc_cfg.api_key, base_url=acc_cfg.base_url)
+        values: list[float] = [0.0] * 12
+        try:
+            res = client.get_report(sn=sn, dimension="year", year=y, variables=["generation"])
+            if isinstance(res, list) and res:
+                raw_vals = res[0].get("values", [])
+                for idx in range(min(12, len(raw_vals))):
+                    val = round(float(raw_vals[idx]), 2) if isinstance(raw_vals[idx], (int, float)) else 0.0
+                    values[idx] = val
+                    if val > 0.1:
+                        active_month_indices.add(idx)
+        except Exception:
+            pass
+
+        plants_out.append({
+            "id": acc_id,
+            "name": acc_snap["name"],
+            "city": (acc_snap.get("plant") or {}).get("city"),
+            "installDate": ((acc_snap.get("plant") or {}).get("createDate") or "")[:10] or None,
+            "dcCapacityKwp": acc_snap.get("dcCapacityKwp"),
+            "cumulativeKwh": acc_snap.get("totals", {}).get("cumulativeGeneration"),
+            "monthlyKwh": values,
+        })
+
+    if not active_month_indices:
+        active_indices = [max(0, now.month - 1)]
+    else:
+        first_active = min(active_month_indices)
+        last_active = max(max(active_month_indices), now.month - 1 if y == now.year else max(active_month_indices))
+        active_indices = list(range(first_active, last_active + 1))
+
+    return _set_cached(
+        cache_key,
+        {
+            "year": y,
+            "months": [months[i] for i in active_indices],
+            "monthIndices": active_indices,
+            "plants": plants_out,
+        },
+    )
+
+
 def _parse_dt_param(val: str, is_end: bool) -> datetime:
     if "T" in val:
         return datetime.strptime(val[:16], "%Y-%m-%dT%H:%M")

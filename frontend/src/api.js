@@ -97,6 +97,14 @@ export function getCompareReport(dimension = 'month', refresh = false) {
   return fetchJson(`/api/compare/report?dimension=${dimension}&refresh=${refresh ? 'true' : 'false'}`);
 }
 
+export function getCompareMonthly({ accountIds = [], year = null, refresh = false } = {}) {
+  const params = new URLSearchParams();
+  for (const id of accountIds) params.append('account_ids', id);
+  if (year) params.set('year', String(year));
+  if (refresh) params.set('refresh', 'true');
+  return fetchJson(`/api/compare/monthly?${params.toString()}`);
+}
+
 export function getVariableCatalog(refresh = false) {
   return fetchJson(`/api/variables?refresh=${refresh ? 'true' : 'false'}`);
 }

@@ -1,0 +1,307 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  CalendarRange,
+  CheckCircle2,
+  Clock,
+  Cpu,
+  FlaskConical,
+  SearchCheck,
+  Sparkles,
+  Sun,
+  Wrench,
+  Zap,
+} from 'lucide-react';
+import { getCompareMonthly } from '../api';
+import { useTheme } from '../theme';
+import { ChartCard } from './EChart';
+
+const fmt = (value, digits = 1) =>
+  value == null ? '—' : Number(value.toFixed(digits)).toLocaleString('en-IN');
+
+const CATEGORY_BADGES = {
+  leader: { label: 'Reference leader', tone: 'sp-pill-emerald' },
+  morning_shade: { label: 'Morning loss / West bias', tone: 'sp-pill-warn' },
+  afternoon_shade: { label: 'Afternoon loss / Grid trips', tone: 'sp-pill-warn' },
+  dc_derate: { label: 'DC array derate / Soiling', tone: 'sp-pill-accent' },
+  inverter: { label: 'Inverter loss', tone: 'sp-pill-warn' },
+  healthy: { label: 'Healthy', tone: 'sp-pill-emerald' },
+};
+
+const HOUR_CHANNELS = [
+  { id: 'dcKw', label: 'PV DC (kW)', unit: 'kW', icon: Sun },
+  { id: 'pvCurrent', label: 'Current (A)', unit: 'A', icon: Zap },
+  { id: 'pvVolt', label: 'Voltage (V)', unit: 'V', icon: Cpu },
+];
+
+export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
+  const { isLight } = useTheme();
+  const [hourMetric, setHourMetric] = useState('dcKw');
+  const [monthlyRes, setMonthlyRes] = useState(null);
+
+  const accountIds = useMemo(() => accounts.map((a) => a.id), [accounts]);
+  const monthKey = JSON.stringify(accountIds);
+
+  useEffect(() => {
+    let cancelled = false;
+    getCompareMonthly({ accountIds })
+      .then((data) => {
+        if (!cancelled) setMonthlyRes({ key: monthKey, data });
+      })
+      .catch(() => {
+        if (!cancelled) setMonthlyRes({ key: monthKey, error: true });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountIds, monthKey]);
+
+  const palette = useMemo(
+    () =>
+      isLight
+        ? ['#00728e', '#a55b08', '#6d40a8', '#15803d', '#be123c', '#0369a1']
+        : ['#55d4ef', '#ffc264', '#b79cff', '#34d399', '#fb7185', '#38bdf8'],
+    [isLight]
+  );
+
+  const rootCauses = diag.rootCauses || {};
+  const orderedNames = useMemo(() => {
+    const stats = diag.plants || {};
+    return Object.keys(rootCauses).sort((a, b) => {
+      const sa = stats[a]?.windowSpecificYield ?? stats[a]?.integratedWindowKwh ?? -1;
+      const sb = stats[b]?.windowSpecificYield ?? stats[b]?.integratedWindowKwh ?? -1;
+      return sb - sa;
+    });
+  }, [diag.plants, rootCauses]);
+
+  // 1. Hourly Solar Day Shape chart (06:00 .. 18:00)
+  const hourlyOption = useMemo(() => {
+    const profile = diag.hourlyProfile || [];
+    if (!profile.length || !orderedNames.length) return null;
+    const ch = HOUR_CHANNELS.find((c) => c.id === hourMetric) || HOUR_CHANNELS[0];
+    const labels = profile.map((h) => h.label);
+    return {
+      color: palette,
+      tooltip: {
+        trigger: 'axis',
+        valueFormatter: (v) => (v == null ? '—' : `${fmt(v, ch.id === 'pvVolt' ? 0 : 2)} ${ch.unit}`),
+      },
+      legend: { top: 0, left: 36, type: 'scroll' },
+      grid: { left: 48, right: 16, top: 38, bottom: 26 },
+      xAxis: { type: 'category', data: labels },
+      yAxis: {
+        type: 'value',
+        scale: ch.id === 'pvVolt',
+        min: ch.id === 'pvVolt' ? undefined : 0,
+        axisLabel: { formatter: `{value} ${ch.unit}` },
+      },
+      series: orderedNames.map((name) => ({
+        name,
+        type: 'line',
+        smooth: 0.25,
+        symbolSize: 5,
+        lineStyle: { width: name === diag.referencePlant ? 2.8 : 2.1 },
+        data: profile.map((h) => h.plants?.[name]?.[ch.id] ?? null),
+      })),
+    };
+  }, [diag.hourlyProfile, diag.referencePlant, orderedNames, hourMetric, palette]);
+
+  // 2. Monthly Drift Bar Chart (Sep -> Dec etc.)
+  const monthlyData = monthlyRes?.key === monthKey ? monthlyRes.data : null;
+  const monthlyOption = useMemo(() => {
+    if (!monthlyData?.months?.length || !monthlyData?.plants?.length) return null;
+    const indices = monthlyData.monthIndices || [];
+    const byName = new Map(monthlyData.plants.map((p) => [p.name, p]));
+    const orderedMonthly = orderedNames.map((n) => byName.get(n)).filter(Boolean);
+    const list = orderedMonthly.length ? orderedMonthly : monthlyData.plants;
+    return {
+      color: palette,
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'shadow' },
+        valueFormatter: (v) => (v == null ? '—' : `${fmt(v, 1)} kWh`),
+      },
+      legend: { top: 0, left: 36, type: 'scroll' },
+      grid: { left: 50, right: 14, top: 38, bottom: 26 },
+      xAxis: { type: 'category', data: monthlyData.months },
+      yAxis: { type: 'value', axisLabel: { formatter: '{value} kWh' } },
+      series: list.map((pl) => ({
+        name: pl.name,
+        type: 'bar',
+        barMaxWidth: 24,
+        itemStyle: { borderRadius: [4, 4, 0, 0] },
+        data: indices.map((idx) => pl.monthlyKwh?.[idx] ?? 0),
+      })),
+    };
+  }, [monthlyData, orderedNames, palette]);
+
+  if (!orderedNames.length) return null;
+
+  const hypotheses = diag.hypotheses || [];
+  const activeHourChannel = HOUR_CHANNELS.find((c) => c.id === hourMetric) || HOUR_CHANNELS[0];
+
+  return (
+    <section className="sp-forensics-section" aria-label="Root-cause forensics and inverter vs array diagnosis">
+      <div className="sp-flow-head">
+        <div>
+          <h2 className="sp-card-title">
+            <SearchCheck size={18} aria-hidden="true" /> Root-cause forensics: inverter vs array &amp; shade
+          </h2>
+          <p className="sp-muted-line">
+            Isolates time-of-day shading/tilt, panel string configuration (Voc/Imp), conversion health, and monthly drift against {diag.referencePlant}
+          </p>
+        </div>
+      </div>
+
+      {/* Per-Plant Root-Cause Diagnostic Cards */}
+      <div className="sp-forensic-grid">
+        {orderedNames.map((name, idx) => {
+          const rc = rootCauses[name];
+          if (!rc) return null;
+          const badge = CATEGORY_BADGES[rc.category] || CATEGORY_BADGES.healthy;
+          const color = palette[idx % palette.length];
+          const installDate = monthlyData?.plants?.find((p) => p.name === name)?.installDate;
+          const timeBars = [
+            ['AM', rc.morningRatio],
+            ['Noon', rc.middayRatio],
+            ['PM', rc.afternoonRatio],
+          ];
+
+          return (
+            <article className="sp-card sp-forensic-card" key={name}>
+              <div className="sp-forensic-top">
+                <div className="sp-forensic-name">
+                  <span className="sp-rank-dot" style={{ background: color }} />
+                  <strong>{name}</strong>
+                  {installDate && <small className="sp-muted-tag">Since {installDate}</small>}
+                </div>
+                <div className="sp-flow-badges">
+                  <span className={`sp-pill ${rc.inverterHealthy ? 'sp-pill-emerald' : 'sp-pill-warn'}`}>
+                    {rc.inverterHealthy ? <CheckCircle2 size={12} aria-hidden="true" /> : null}
+                    Inverter {rc.inverterHealthy ? 'OK' : 'Issue'} · {rc.efficiencyPct != null ? `${fmt(rc.efficiencyPct, 1)}%` : '—'}
+                  </span>
+                  <span className={`sp-pill ${badge.tone}`}>{badge.label}</span>
+                </div>
+              </div>
+
+              <h3 className="sp-forensic-headline">{rc.headline}</h3>
+
+              {/* Morning / Midday / Afternoon share vs Reference */}
+              <div className="sp-day-split" aria-label={`${name} time-of-day ratio vs ${diag.referencePlant}`}>
+                {timeBars.map(([lbl, ratio]) => {
+                  const pct = ratio != null ? Math.min(130, Math.round(ratio * 100)) : null;
+                  const tone = pct == null ? '' : pct < 70 ? 'is-low' : pct >= 95 ? 'is-ok' : 'is-mid';
+                  return (
+                    <div className="sp-split-cell" key={lbl}>
+                      <div className="sp-split-row">
+                        <span>{lbl}</span>
+                        <b>{pct != null ? `${pct}%` : '—'}</b>
+                      </div>
+                      <div className="sp-meter-track">
+                        <span
+                          className={`sp-quota-fill ${tone || 'is-ok'}`}
+                          style={{ width: `${Math.min(100, pct ?? 0)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <dl className="sp-forensic-specs">
+                <div>
+                  <dt>String Voc / Vmp</dt>
+                  <dd>{rc.vocMax != null ? `${fmt(rc.vocMax, 0)}V` : '—'} / {rc.vmpAtPeak != null ? `${fmt(rc.vmpAtPeak, 0)}V` : '—'}</dd>
+                </div>
+                <div>
+                  <dt>Peak current &amp; time</dt>
+                  <dd>{rc.impAtPeak != null ? `${fmt(rc.impAtPeak, 1)}A` : '—'} {rc.peakTime ? <small>@ {rc.peakTime.slice(-5)}</small> : null}</dd>
+                </div>
+                <div>
+                  <dt>Grid &amp; zero stops</dt>
+                  <dd>{rc.highGridCount || 0} high-V · {rc.sunlitZeroCount || 0} sunlit 0W</dd>
+                </div>
+              </dl>
+
+              <ul className="sp-forensic-reasons">
+                {(rc.reasons || []).map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+
+              <div className="sp-forensic-action">
+                <Wrench size={13} aria-hidden="true" />
+                <span>{rc.actions?.[0]}</span>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+
+      {/* Interactive Forensic Charts: Solar Day Profile + Monthly Drift */}
+      <div className="sp-forensic-charts">
+        <ChartCard
+          title={`Solar day shape (06:00–18:00) · ${activeHourChannel.label}`}
+          subtitle="Hourly average across window — spots morning shade vs afternoon drop vs tilt"
+          icon={Clock}
+          option={hourlyOption}
+          heightClass="sp-forensic-plot"
+          lead={
+            <div className="plant-trace-tabs" aria-label="Hourly forensic channel">
+              {HOUR_CHANNELS.map(({ id, label, icon: Icon }) => (
+                <button
+                  type="button"
+                  key={id}
+                  aria-pressed={hourMetric === id}
+                  onClick={() => setHourMetric(id)}
+                >
+                  <Icon size={14} aria-hidden="true" /> {label}
+                </button>
+              ))}
+            </div>
+          }
+        />
+
+        <ChartCard
+          title={`Monthly yield history (${monthlyData?.year || 2026})`}
+          subtitle="Reveals whether plants were equal at installation or drifted gradually from dust/shading"
+          icon={CalendarRange}
+          option={monthlyOption}
+          heightClass="sp-forensic-plot"
+        >
+          {!monthlyOption && (
+            <p className="solar-message diagnostic-empty">
+              {monthlyRes?.error ? 'Monthly comparison report is temporarily unavailable.' : 'Loading multi-month energy history…'}
+            </p>
+          )}
+        </ChartCard>
+      </div>
+
+      {/* Scientific Hypothesis Checks */}
+      {hypotheses.length > 0 && (
+        <details className="solar-disclosure sp-hypotheses-box">
+          <summary>
+            <FlaskConical size={15} aria-hidden="true" />
+            <span>Engineering hypothesis checks ({hypotheses.length} tested across fleet)</span>
+            <Sparkles size={13} aria-hidden="true" />
+          </summary>
+          <div className="sp-hypotheses-grid">
+            {hypotheses.map((h) => {
+              const tone =
+                h.status === 'Supported' ? 'sp-pill-accent' : h.status === 'Contradicted' ? 'sp-pill-emerald' : '';
+              return (
+                <div className="sp-hyp-item" key={h.id}>
+                  <div className="sp-hyp-head">
+                    <strong>{h.hypothesis}</strong>
+                    <span className={`sp-pill ${tone}`}>{h.status}</span>
+                  </div>
+                  <p>{h.evidence}</p>
+                  {h.caveat && <small>{h.caveat}</small>}
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
+    </section>
+  );
+}

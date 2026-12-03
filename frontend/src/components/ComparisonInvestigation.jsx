@@ -7,6 +7,7 @@ import { useTheme } from '../theme';
 import { ChartCard } from './EChart';
 import EvidenceTimeline from './EvidenceTimeline';
 import FleetComparisonBoard from './FleetComparisonBoard';
+import RootCauseForensicsPanel from './RootCauseForensicsPanel';
 
 const metric = (value) => Number(value.toFixed(2)).toLocaleString('en-IN');
 const fieldAliases = { invTemp: 'invTemperation', boostTemp: 'boostTemperation', ambientTemp: 'ambientTemperation' };
@@ -140,6 +141,7 @@ export default function ComparisonInvestigation({ diag, accounts = [], settings,
         settings={settings}
         onSelectAccount={onSelectAccount}
       />
+      <RootCauseForensicsPanel diag={diag} accounts={accounts} />
       <div className="comparison-opening">
         <ChartCard title={`Hourly generation gap · ${peer} vs ${reference}`} subtitle={`Positive bars show energy ahead at ${reference}`}
           icon={GitCompare} option={option} heightClass="diagnostic-gap-plot"
