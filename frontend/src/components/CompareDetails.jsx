@@ -13,7 +13,7 @@ const stamp = (ts) => { const d = new Date(ts + 19_800_000); return `${String(d.
 
 const BADGE = {
   leader: ['Reference', 'good'], morning_shade: ['Weak mornings', 'watch'], afternoon_shade: ['Weak afternoons', 'watch'],
-  dc_derate: ['Lower DC current', 'watch'], inverter: ['Low conversion', 'issue'], grid_limited: ['Grid limited', 'watch'], healthy: ['In line', 'good'],
+  dc_derate: ['Lower DC current', 'watch'], inverter: ['Low conversion', 'issue'], grid_limited: ['Grid limited', 'watch'], healthy: ['In line', 'good'], needs_details: ['Needs details', 'info'], insufficient_data: ['Not enough data', 'info'],
 };
 
 /* ---------------------------------------------- one card per plant: what is going on */
@@ -35,14 +35,14 @@ export function PlantCards({ diag, colorOf }) {
                 <span className="pd-tag" data-tone={tone === 'good' ? 'accent' : tone}>{label}</span>
               </header>
               <p className="pd-pcard-head">{rc.headline}</p>
-              <div className="pd-tod">
+              {rc.category === 'needs_details' ? <p className="pd-foot">The morning, midday and afternoon shares against the reference are hidden until this plant's size is entered, because a smaller plant would look weak.</p> : <div className="pd-tod">
                 {bars.map(([l, r]) => {
                   const p = r == null ? null : Math.round(r * 100);
                   return (
                     <div key={l}><span>{l}<b>{p == null ? '–' : `${p}%`}</b></span><span className="pd-track"><i style={{ width: `${Math.min(100, p ?? 0)}%`, background: p == null ? 'transparent' : p < 70 ? '#ef4444' : p >= 95 ? colorOf(n) : '#f59e0b' }} /></span></div>
                   );
                 })}
-              </div>
+              </div>}
               <More label="Show evidence" defaultOpen={false}>
                 <dl className="pd-stats compact">
                   <div><dt>Conversion</dt><dd>{rc.efficiencyPct == null ? '–' : f(rc.efficiencyPct, 1)}<small>%</small></dd></div>

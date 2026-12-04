@@ -53,7 +53,7 @@ function useDiagnostics({ ids, reference, period, custom, guide, active, version
 
 const CATEGORY = {
   leader: 'Reference', dc_derate: 'Lower DC current', afternoon_shade: 'Weak afternoons', morning_shade: 'Weak mornings',
-  grid_limited: 'Grid limited', inverter: 'Inverter issue', healthy: 'In line',
+  grid_limited: 'Grid limited', inverter: 'Low conversion', healthy: 'In line', needs_details: 'Needs details', insufficient_data: 'Not enough data',
 };
 const label = (c) => CATEGORY[c] || String(c || '').replace(/_/g, ' ');
 

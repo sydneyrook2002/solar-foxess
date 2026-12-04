@@ -383,6 +383,7 @@ def _correlate_weather(
     reference_plant: str,
     weather_data: dict[str, Any] | None,
     plant_weather_map: dict[str, dict[str, Any]] | None = None,
+    matched_by_hour: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
     """Correlate plant hourly output against local outdoor GHI/GTI, cloud cover, and expected AC."""
     base_wx = weather_data or next(iter((plant_weather_map or {}).values()), None)
@@ -450,10 +451,15 @@ def _correlate_weather(
             p_hours = active_hours
         p_by_hr = {h["isoHour"]: h for h in p_hours}
         use_tilted = bool(p_wx.get("tiltedPlane"))
-        p_irrad = round(
-            sum(max(0.0, (h.get("gtiWm2") if use_tilted else h.get("ghiWm2")) or 0.0) / 1000.0 for h in p_hours),
-            2,
-        )
+        # The plant's matched energy covers only intervals when every plant reported, so the sunlight it is judged
+        # against must cover the same intervals (12 five-minute intervals make an hour).
+        def _hour_irrad(h: dict[str, Any]) -> float:
+            v = max(0.0, (h.get("gtiWm2") if use_tilted else h.get("ghiWm2")) or 0.0) / 1000.0
+            if matched_by_hour is None:
+                return v
+            return v * min(1.0, matched_by_hour.get(h["isoHour"], 0) / 12.0)
+
+        p_irrad = round(sum(_hour_irrad(h) for h in p_hours), 2)
         ps = plant_stats.get(p, {})
         site_prof = resolve_site_profile(ps.get("siteMeta"), ps.get("arraySpec"))
         fit = _evaluate_irradiance_fit(
@@ -1514,39 +1520,45 @@ def _diagnose_root_causes(
         reasons: list[str] = []
         actions: list[str] = []
         category = "healthy"
-        headline = "No disturbance detected in telemetry"
-        observed_label = "Matches reference curve"
-        possible_cause_label = "No recurring deficit"
+        headline = "Nothing unusual in its readings"
+        observed_label = "Follows the reference plant"
+        possible_cause_label = "No repeating shortfall"
         gap_timing = "none"
 
         if p == reference_plant:
             category = "leader"
-            headline = "Fleet reference benchmark"
-            observed_label = "Reference output profile"
-            possible_cause_label = "Baseline comparison plant"
+            headline = "The plant the others are compared against"
+            observed_label = "This is the comparison baseline"
+            possible_cause_label = "Comparison baseline"
             eff_note = f"with {eff}% qualifying conversion efficiency." if eff is not None else "(conversion efficiency not verified in this window)."
             reasons.append(f"Mean PV1 current {ps.get('meanPvCurrent')} A {eff_note}")
             if ex["highGridCount"] > 5:
                 reasons.append(f"Grid RVolt reached {ps.get('maxGridVolt')} V ({ex['highGridCount']} samples ≥ {int(volt_threshold)} V).")
                 actions.append("Monitor midday grid voltage peaks (10:00 AM–2:00 PM IST) against fault logs near the warning voltage.")
+        elif (ps.get("dcCapacityKwp") or 0) <= 0:
+            category = "needs_details"
+            headline = "Needs its panel size to compare fairly"
+            observed_label = "Panel size not entered"
+            possible_cause_label = "A fair comparison divides by plant size"
+            actions.append("Enter the panel count and watts, location, tilt and direction in plant settings.")
         elif gap_pct is None:
             category = "insufficient_data"
-            headline = "Insufficient matched AC data"
+            headline = "Not enough readings at the same time to compare"
             observed_label = f"Telemetry coverage {cov_pct if cov_pct is not None else 0}% (insufficient matched AC)"
-            possible_cause_label = "Check inverter logging / FoxESS AC telemetry coverage"
+            possible_cause_label = "Check that the inverter keeps reporting to FoxCloud"
             actions.append("Widen the date range or check FoxESS portal to recover missing daytime AC intervals.")
         elif gap_pct >= -4.0:
             category = "leader"
-            headline = "Tracks reference benchmark"
-            observed_label = "Aligned with reference AC yield"
-            possible_cause_label = "Within normal ±4% variance"
+            headline = "Follows the reference plant closely"
+            observed_label = "Same output per kWp as the reference"
+            possible_cause_label = "Within the normal few-percent difference"
             eff_note = f"with {eff}% qualifying conversion efficiency." if eff is not None else "(conversion efficiency not verified)."
             reasons.append(f"Mean PV1 current {ps.get('meanPvCurrent')} A {eff_note}")
         elif inverter_status == "low_eff":
             category = "inverter"
-            headline = "Low DC→AC conversion efficiency"
+            headline = "Inverter converts less of the panel power"
             observed_label = f"Conversion efficiency dropped to {eff}%"
-            possible_cause_label = "Possible inverter thermal derating or AC loss"
+            possible_cause_label = "Possibly the inverter running hot, or loss in the AC wiring"
             gap_timing = "daytime"
             reasons.append(f"Qualifying DC→AC conversion averaged {eff}% (vs {ref_eff}% on {reference_plant}).")
             actions.append("Check inverter cooling/airflow, AC breaker termination resistance, and FoxESS fault logs.")
@@ -1555,8 +1567,8 @@ def _diagnose_root_causes(
             spec_orient = parsed_spec.get("orientation")
             if am_ratio is not None and pm_ratio is not None and am_ratio < 0.72 and pm_ratio - am_ratio >= 0.18:
                 category = "morning_shade"
-                headline = "Recurring morning PV1 deficit"
-                observed_label = "Morning output drops (6:00–10:00 AM IST)"
+                headline = "Weaker than the reference most mornings"
+                observed_label = "Output is lower between 6 and 10 in the morning"
                 gap_timing = "morning"
                 if spec_orient and "West" in spec_orient:
                     possible_cause_label = f"Configured {spec_orient} facing + possible morning shade"
@@ -1574,8 +1586,8 @@ def _diagnose_root_causes(
                 )
             elif pm_ratio is not None and am_ratio is not None and pm_ratio < 0.75 and am_ratio - pm_ratio >= 0.15:
                 category = "afternoon_shade"
-                headline = "Recurring afternoon PV1 deficit"
-                observed_label = "Afternoon output falls (1:30–6:30 PM IST)"
+                headline = "Weaker than the reference most afternoons"
+                observed_label = "Output is lower between 1:30 and 6:30 in the afternoon"
                 if spec_orient and "East" in spec_orient:
                     possible_cause_label = f"Configured {spec_orient} facing + possible afternoon shade"
                     actions.append(f"Confirmed alignment with {spec_orient} facing in Site setup (1:30–6:30 PM IST angle drop); verify fault logs.")
@@ -1593,9 +1605,9 @@ def _diagnose_root_causes(
                 )
             else:
                 category = "dc_derate"
-                headline = "Lower daytime PV1 string current"
-                observed_label = "Lower PV1 current across daytime hours (10:00 AM–1:30 PM IST)"
-                possible_cause_label = "Possible soiling, midday shade, or array mismatch"
+                headline = "Lower panel current through the day"
+                observed_label = "Panel current is lower between 10 and 1:30"
+                possible_cause_label = "Possible dust, midday shade, a different sky at its location, or a different array"
                 gap_timing = "daytime"
                 eff_note = f"while conversion efficiency averaged {eff}%." if eff is not None else "while conversion efficiency could not be verified."
                 reasons.append(
@@ -1816,6 +1828,7 @@ def _matched_energy_summary(
     daylight = [row for row in timeline if row["period"] != "night"]
     possible_intervals = 0
     matched_intervals = 0
+    matched_by_hour: dict[str, int] = {}
     energy = dict.fromkeys(names, 0.0)
     coverage = dict.fromkeys(names, 0)
     period_totals = {"morning": 0, "midday": 0, "afternoon": 0}
@@ -1853,6 +1866,8 @@ def _matched_energy_summary(
             if names and all(current[p] is not None and prior[p] is not None for p in names):
                 matched_intervals += 1
                 day["matchedIntervals"] += 1
+                hr_key = f"{row['isoTime'][:13]}:00"
+                matched_by_hour[hr_key] = matched_by_hour.get(hr_key, 0) + 1
                 for p in names:
                     step_kwh = (prior[p] + current[p]) * (5 / 120)
                     energy[p] += step_kwh
@@ -1886,6 +1901,7 @@ def _matched_energy_summary(
         "usableDays": sum(1 for d in daily.values() if d["matchedIntervals"] >= 6),
         "totalDays": len(daily),
         "plants": rows,
+        "matchedByHour": matched_by_hour,
         "byDate": {
             date: {
                 **day,
@@ -2307,6 +2323,7 @@ def compute_diagnostics(
         reference_plant=reference_plant,
         weather_data=weather_data,
         plant_weather_map=plant_weather_map,
+        matched_by_hour=comparison.get("matchedByHour"),
     )
 
     return {

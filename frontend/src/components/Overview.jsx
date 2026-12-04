@@ -20,18 +20,17 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
     const lastTs = Date.parse(lu.replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(lu) ? '' : '+05:30'));
     const stale = Number.isFinite(lastTs) && Date.now() - lastTs > 30 * 60_000;
     const hourIst = new Date(Date.now() + 19_800_000).getUTCHours();
-    const flag = faults > 0 ? `${faults} fault${faults === 1 ? '' : 's'}` : hourIst >= 9 && hourIst < 16 && (!online || stale) ? 'No data in daylight' : null;
+    const flag = faults > 0 ? `${faults} fault${faults === 1 ? '' : 's'}` : hourIst >= 9 && hourIst < 16 && (!online || stale) ? 'No data in daylight' : !kwp ? 'Needs details' : null;
     return { flag, a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
   });
   const totalNow = rows.reduce((s, r) => s + (r.now || 0), 0);
   const totalToday = rows.reduce((s, r) => s + (r.today || 0), 0);
-  const best = [...rows].filter((r) => r.yieldKwp != null).sort((x, y) => y.yieldKwp - x.yieldKwp)[0];
   return (
     <section className="pd-fleet" aria-label="All plants">
       <header>
         <h2><Zap size={15} aria-hidden="true" /> All plants</h2>
         <button type="button" className="pd-help pd-collapse" aria-expanded={!shut} aria-label={shut ? 'Show all plants' : 'Hide all plants'} onClick={toggle}><ChevronDown size={16} strokeWidth={1.8} style={{ transform: shut ? 'none' : 'rotate(180deg)', transition: 'transform .2s' }} /></button>
-        <p>{rows.length} plants · <b>{fmt(totalNow, 2)} kW</b> now · <b>{fmt(totalToday, 1)} kWh</b> today{best && rows.length > 1 ? ` · best per kWp: ${best.a.name}${rows.filter((r) => r.kwp).length < rows.length ? ` (of ${rows.filter((r) => r.kwp).length} sized)` : ''}` : ''}</p>
+        <p>{rows.length} plants · <b>{fmt(totalNow, 2)} kW</b> now · <b>{fmt(totalToday, 1)} kWh</b> today</p>
       </header>
       {!shut && [['Your plants', rows.filter((r) => r.a.canEdit !== false)], ['Comparison plants', rows.filter((r) => r.a.canEdit === false)]].filter(([, list]) => list.length).map(([label, list]) => (
         <div key={label} className="pd-fleet-group">
@@ -41,10 +40,10 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
               <li key={a.id}>
                 <button type="button" aria-pressed={a.id === selectedId} onClick={() => onSelect(a.id)}>
                   <span className="pd-fleet-name"><i data-on={online} aria-hidden="true" />{a.name}</span>
-                  <strong>{fmt(now, 2)}<em>kW</em></strong>
+                  {now != null && now > 0.02 ? <strong>{fmt(now, 2)}<em>kW</em></strong> : <strong>{fmt(today, 1)}<em>kWh today</em></strong>}
                   {flag && <span className="pd-flag">{flag}</span>}
-                  <span className="pd-fbar"><i style={{ width: `${Math.max(2, share ?? 0)}%` }} /></span>
-                  <span className="pd-fleet-foot"><b>{fmt(today, 1)}</b> kWh today{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} /kWp` : ''}</span>
+                  {share != null && <span className="pd-fbar"><i style={{ width: `${Math.max(2, share)}%` }} /></span>}
+                  <span className="pd-fleet-foot">{now != null && now > 0.02 ? <><b>{fmt(today, 1)}</b> kWh today</> : 'Idle'}{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} kWh/kWp` : ''}</span>
                 </button>
               </li>
             ))}

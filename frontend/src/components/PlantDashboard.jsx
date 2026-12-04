@@ -206,7 +206,18 @@ function More({ label = 'Show details', children, defaultOpen }) {
     </div>
   );
 }
-const narrow = typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches;
+const narrow = typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches; // first-render default only
+function useNarrow() {
+  const [v, setV] = useState(narrow);
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const mq = window.matchMedia('(max-width: 640px)');
+    const on = () => setV(mq.matches);
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, []);
+  return v;
+}
 const Section = ({ title, note }) => <div className="pd-section" data-span="2"><h2>{title}</h2><p>{note}</p></div>;
 const Retry = ({ what, onRetry }) => <div className="pd-retry"><p>We could not load the {what} just now.</p><button type="button" onClick={onRetry}><RefreshCw size={14} aria-hidden="true" /> Try again</button></div>;
 const Empty = ({ children }) => <p className="pd-empty">{children}</p>;
@@ -367,6 +378,7 @@ function FlowCard({ flow, device, account, profile, date }) {
 /* -------------------------------------------------------------- insights */
 const ICONS = { sky: CloudSun, yesterday: ArrowLeftRight, panels: Droplets, wash: Droplets, ownwash: BadgeCheck, peer: Users, meta: SlidersHorizontal, site: Ruler, cap2: Info, curtail: Zap, tod: Sunrise, conv: Gauge, temp: Thermometer, volt: Zap, fault: TriangleAlert, cap: Info, wait: Sun, clip: Gauge };
 function InsightsCard({ items, onOpenSettings, title = 'What the data says', subtitle = 'Tap an insight to learn what it means and what to do.', help = "These findings come from comparing your plant's real output with the sunlight measured at your location, with yesterday, and with its own history. They are ranked: problems first, good news last." }) {
+  const narrowNow = useNarrow();
   const renderItem = (i) => {
     const Icon = i.Icon || ICONS[i.key] || Activity;
     return (
@@ -394,9 +406,9 @@ function InsightsCard({ items, onOpenSettings, title = 'What the data says', sub
       {!items ? <Skeleton h={120} /> : !items.length ? <Empty>Nothing notable yet.</Empty> : (
         <>
         <ul>
-          {items.slice(0, narrow ? 3 : 6).map(renderItem)}
+          {items.slice(0, narrowNow ? 3 : 6).map(renderItem)}
         </ul>
-        {items.length > (narrow ? 3 : 6) && <More label={`Show ${items.length - (narrow ? 3 : 6)} more findings`} defaultOpen={false}><ul>{items.slice(narrow ? 3 : 6).map(renderItem)}</ul></More>}
+        {items.length > (narrowNow ? 3 : 6) && <More label={`Show ${items.length - (narrowNow ? 3 : 6)} more findings`} defaultOpen={false}><ul>{items.slice(narrowNow ? 3 : 6).map(renderItem)}</ul></More>}
         </>
       )}
     </Card>
