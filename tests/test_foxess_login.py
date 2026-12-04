@@ -338,6 +338,33 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
         self.assertEqual(ps["metric"], "weatherPrPct")
         self.assertAlmostEqual(ps["washGainPct"], 0.0, places=1)
 
+    def test_healthy_roof_with_outlier_peaks_does_not_trigger_clean_suggested(self):
+        import analytics
+        from datetime import date
+
+        start = date(2026, 11, 1)
+        hours = []
+        daily = {"Healthy Roof": {}}
+        # 20 days around ~77% PR with 3 outlier 88% PR days, ending at 74% PR (healthy, NOT dirty)
+        for i in range(20):
+            d_str = (start + timedelta(days=i)).isoformat()
+            for h in range(8, 16):
+                hours.append({"date": d_str, "hour": h, "isoHour": f"{d_str} {h:02d}:00", "ghiWm2": 500.0, "gtiWm2": 500.0, "cloudPct": 20.0})
+            pr = 0.88 if i in (2, 7, 13) else (0.74 if i >= 17 else 0.77)
+            daily["Healthy Roof"][d_str] = round(3.0 * 4.0 * pr, 2)
+
+        res = analytics.compute_cleaning_analytics(
+            daily_by_plant=daily,
+            plant_capacities={"Healthy Roof": 3.0},
+            cleaning_logs=[],
+            today_date="2026-11-20",
+            plant_weather_map={"Healthy Roof": {"tiltedPlane": True, "hours": hours, "minutely15": []}},
+            now_ist=datetime(2026, 11, 20, 20, 0),
+        )
+        ps = res["plantSummaries"]["Healthy Roof"]
+        self.assertFalse(ps["cleanRecommended"])
+        self.assertGreater(ps["decayFromPeakPct"], -10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

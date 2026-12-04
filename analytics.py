@@ -2401,27 +2401,41 @@ def compute_cleaning_analytics(
             else "Log a wash date to measure before/after yield recovery (pin roof location for weather baseline)."
         )
 
+        def _median_val(seq: list[float]) -> float:
+            s = sorted(seq)
+            n = len(s)
+            return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+        def _healthy_pts(seq: list[tuple[str, float]]) -> list[tuple[str, float]]:
+            if len(seq) < 5:
+                return seq
+            med = _median_val([v for _, v in seq])
+            return [(d_s, v) for d_s, v in seq if v >= med * 0.55] if med > 0 else seq
+
         if latest:
-            before_vals = [val for d_str, val in usable_pts if d_str < last_wash_date][-7:]
-            after_vals = [val for d_str, val in usable_pts if d_str >= last_wash_date]
+            healthy_all = _healthy_pts(usable_pts)
+            before_vals = [val for d_str, val in healthy_all if d_str < last_wash_date][-7:]
+            after_vals = [val for d_str, val in healthy_all if d_str >= last_wash_date]
             before_avg = round(sum(before_vals) / len(before_vals), 1) if before_vals else None
             after_avg = round(sum(after_vals) / len(after_vals), 1) if after_vals else None
             if before_avg and after_avg and before_avg > 0:
                 wash_gain_pct = round(((after_avg - before_avg) / before_avg) * 100.0, 1)
 
-            full_after = [val for d_str, val in usable_pts if d_str >= last_wash_date and d_str < today_str]
+            full_after = [val for d_str, val in healthy_all if d_str >= last_wash_date and d_str < today_str]
             eval_after = full_after if len(full_after) >= 4 else after_vals
             if eval_after:
-                post_wash_peak = round(max(eval_after), 1)
+                # Compare recent 3 days against clean post-wash window median (first 7 days) so single-day noise doesn't trigger false alarms
+                clean_post_slice = eval_after[: min(7, len(eval_after))]
+                post_wash_peak = round(_median_val(clean_post_slice), 1)
                 recent_slice = eval_after[-min(3, len(eval_after)):]
                 recent_avg = round(sum(recent_slice) / len(recent_slice), 1)
-                if len(eval_after) >= 4 and post_wash_peak > 0:
+                if len(eval_after) >= 5 and post_wash_peak > 0:
                     decay_pct = round(((recent_avg - post_wash_peak) / post_wash_peak) * 100.0, 1)
 
-            if decay_pct is not None and decay_pct <= -7.0:
+            if decay_pct is not None and decay_pct <= -10.0:
                 clean_recommended = True
                 rec_text = (
-                    f"Clean suggested ({baseline_label}): drifted {abs(decay_pct):.1f}% below post-wash peak "
+                    f"Clean suggested ({baseline_label}): drifted {abs(decay_pct):.1f}% below post-wash baseline "
                     f"({recent_avg}{unit_label} vs {post_wash_peak}{unit_label}, {days_since}d since {last_wash_date})."
                 )
             elif days_since is not None and days_since >= 30:
@@ -2435,22 +2449,25 @@ def compute_cleaning_analytics(
                 )
             else:
                 rec_text = f"Last washed {last_wash_date} ({days_since}d ago); tracking {baseline_label}."
-        elif (use_weather_pr or use_ratio) and len(usable_pts) >= 5:
-            vals = [v for _, v in usable_pts]
-            # Use 90th-percentile peak over rolling/recent clean window to avoid single outlier weather spikes
-            sorted_vals = sorted(vals)
-            p90_idx = max(0, min(len(sorted_vals) - 1, int(len(sorted_vals) * 0.9) - 1))
-            peak_val = round(sorted_vals[p90_idx], 1)
-            recent_avg = round(sum(vals[-3:]) / min(3, len(vals)), 1)
-            drift = round(((recent_avg - peak_val) / peak_val) * 100.0, 1) if peak_val > 0 else None
-            post_wash_peak = peak_val
-            decay_pct = drift
-            if drift is not None and drift <= -8.0:
-                clean_recommended = True
-                rec_text = (
-                    f"Dropped {abs(drift):.1f}% below clean-day baseline ({recent_avg}{unit_label} vs {peak_val}{unit_label}, "
-                    f"{baseline_label}); inspect for soiling or log a wash."
-                )
+        elif use_weather_pr or use_ratio:
+            healthy = [v for _, v in _healthy_pts(usable_pts)]
+            if len(healthy) >= 14:
+                baseline_med = round(_median_val(healthy[:-3]), 1)
+                recent_avg = round(sum(healthy[-3:]) / 3.0, 1)
+                drift = round(((recent_avg - baseline_med) / baseline_med) * 100.0, 1) if baseline_med > 0 else None
+                post_wash_peak = baseline_med
+                decay_pct = drift
+                if drift is not None and drift <= -10.0:
+                    clean_recommended = True
+                    rec_text = (
+                        f"Dropped {abs(drift):.1f}% below clean-day median ({recent_avg}{unit_label} vs {baseline_med}{unit_label}, "
+                        f"{baseline_label}); inspect for soiling or log a wash."
+                    )
+                else:
+                    rec_text = (
+                        f"Healthy ({recent_avg}{unit_label} recent vs {baseline_med}{unit_label} baseline, {baseline_label}); "
+                        "log a wash date to track clean gain."
+                    )
 
         plant_summaries[p] = {
             "metric": metric_key,
