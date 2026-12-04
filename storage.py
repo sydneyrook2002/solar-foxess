@@ -421,6 +421,13 @@ def _initialize_storage() -> None:
                 created_at TEXT NOT NULL
             )
         """)
+        # Washes are assumed to happen after sunset (clean panels from the next day); a morning wash counts from that day.
+        if mode == "postgres":
+            cur.execute("ALTER TABLE cleaning_logs ADD COLUMN IF NOT EXISTS wash_time TEXT")
+        else:
+            cur.execute("PRAGMA table_info(cleaning_logs)")
+            if "wash_time" not in {r["name"] for r in cur.fetchall()}:
+                cur.execute("ALTER TABLE cleaning_logs ADD COLUMN wash_time TEXT")
         cur.execute("CREATE INDEX IF NOT EXISTS cleaning_logs_ws_idx ON cleaning_logs (workspace_id, account_id, cleaned_date)")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS weather_cache (
@@ -1082,7 +1089,7 @@ def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
         if account_id:
             cur.execute(
                 f"""
-                SELECT c.id, c.account_id, c.cleaned_date, c.note, c.created_at
+                SELECT c.id, c.account_id, c.cleaned_date, c.note, c.wash_time, c.created_at
                 FROM cleaning_logs c
                 JOIN user_plant_links l ON l.account_id = c.account_id AND l.workspace_id = {ph}
                 WHERE c.account_id = {ph}
@@ -1093,7 +1100,7 @@ def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
         else:
             cur.execute(
                 f"""
-                SELECT c.id, c.account_id, c.cleaned_date, c.note, c.created_at
+                SELECT c.id, c.account_id, c.cleaned_date, c.note, c.wash_time, c.created_at
                 FROM cleaning_logs c
                 JOIN user_plant_links l ON l.account_id = c.account_id AND l.workspace_id = {ph}
                 ORDER BY c.cleaned_date DESC, c.created_at DESC
@@ -1109,13 +1116,14 @@ def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
                 "accountId": r["account_id"],
                 "cleanedDate": r["cleaned_date"],
                 "note": r["note"],
+                "washTime": r["wash_time"] if r["wash_time"] == "morning" else "evening",
                 "createdAt": r["created_at"],
             }
             for r in rows
         ]
 
 
-def create_cleaning_log(account_id: str, cleaned_date: str, note: str | None = None) -> dict[str, Any]:
+def create_cleaning_log(account_id: str, cleaned_date: str, note: str | None = None, wash_time: str = "evening") -> dict[str, Any]:
     init_storage()
     mode = get_storage_mode()
     ph = _placeholder(mode)
@@ -1123,6 +1131,7 @@ def create_cleaning_log(account_id: str, cleaned_date: str, note: str | None = N
     clean_date = cleaned_date.strip()[:10]
     datetime.strptime(clean_date, "%Y-%m-%d")
     clean_note = note.strip()[:160] if note and note.strip() else None
+    wash_time = "morning" if wash_time == "morning" else "evening"
     log_id = f"clean-{uuid.uuid4().hex[:10]}"
     now_iso = datetime.now(timezone.utc).isoformat()
     with closing(_connect()) as conn:
@@ -1132,10 +1141,10 @@ def create_cleaning_log(account_id: str, cleaned_date: str, note: str | None = N
             raise ValueError("Plant not found in this workspace.")
         cur.execute(
             f"""
-            INSERT INTO cleaning_logs (id, workspace_id, account_id, cleaned_date, note, created_at)
-            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            INSERT INTO cleaning_logs (id, workspace_id, account_id, cleaned_date, note, wash_time, created_at)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             """,
-            (log_id, scope, account_id, clean_date, clean_note, now_iso),
+            (log_id, scope, account_id, clean_date, clean_note, wash_time, now_iso),
         )
         if mode == "sqlite":
             conn.commit()
@@ -1144,6 +1153,7 @@ def create_cleaning_log(account_id: str, cleaned_date: str, note: str | None = N
         "accountId": account_id,
         "cleanedDate": clean_date,
         "note": clean_note,
+        "washTime": wash_time,
         "createdAt": now_iso,
     }
 

@@ -28,6 +28,7 @@ from starlette.concurrency import run_in_threadpool
 
 from analytics import (
     SOLAR_TIMEZONE,
+    clean_from,
     compute_cleaning_analytics,
     compute_diagnostics,
     diagnostic_variables,
@@ -698,6 +699,7 @@ class CleaningLogPayload(BaseModel):
     accountId: str = Field(..., min_length=1, max_length=80)
     cleanedDate: str = Field(..., min_length=10, max_length=10)
     note: str | None = Field(None, max_length=160)
+    washTime: str = Field("evening", pattern="^(evening|morning)$")
 
 
 _auth_attempts: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
@@ -1239,10 +1241,35 @@ def _fleet_weather_fallback(acc_list: list[dict[str, Any]]) -> tuple[dict[str, A
     return None, None, None, None
 
 
+def _latest_wash_before(account_id: str, cutoff: date) -> date | None:
+    """First clean day of the most recent wash that began before `cutoff`, or None."""
+    found = None
+    for log in list_cleaning_logs():
+        if log.get("accountId") != account_id:
+            continue
+        try:
+            d = datetime.strptime(str(log["cleanedDate"])[:10], "%Y-%m-%d").date()
+        except (KeyError, ValueError):
+            continue
+        c = datetime.strptime(clean_from(d.isoformat(), log.get("washTime") or "evening"), "%Y-%m-%d").date()
+        if c < cutoff and (found is None or c > found):
+            found = c
+    return found
+
+
 def _plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profile: dict):
-    start = cutoff - timedelta(days=14)
-    last = cutoff - timedelta(days=1)
-    key = repr(("plant-pr-v2", acc.id, sn, cutoff, capacity, profile))
+    # Pinned to the first 14 days after the latest wash so the baseline is clean-panel efficiency and does not
+    # drift down with the dust; with no wash logged it falls back to the 14 days before the viewed day.
+    wash = _latest_wash_before(acc.id, cutoff)
+    if wash:
+        start = wash  # first clean day: the day after an evening wash, the wash day itself after a morning one
+        last = min(cutoff - timedelta(days=1), start + timedelta(days=13))
+    else:
+        start = cutoff - timedelta(days=14)
+        last = cutoff - timedelta(days=1)
+    if last < start:
+        return None, {"status": "insufficient-paired-data", "pairedDays": 0}
+    key = repr(("plant-pr-v3", acc.id, sn, cutoff, capacity, profile, wash))
     cached = _get_cached(key, ttl=3600)
     if cached is not None:
         return cached["calibration"], cached["diagnostics"]
@@ -1864,7 +1891,7 @@ def add_cleaning_entry(payload: CleaningLogPayload) -> dict[str, Any]:
     if parsed_date > today_str:
         raise HTTPException(status_code=422, detail="Cleaning date cannot be in the future.")
     try:
-        created = create_cleaning_log(payload.accountId, parsed_date, payload.note)
+        created = create_cleaning_log(payload.accountId, parsed_date, payload.note, payload.washTime)
     except ValueError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     _clear_all_caches()

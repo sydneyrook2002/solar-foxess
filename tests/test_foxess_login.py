@@ -335,8 +335,8 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                     today = datetime.now(server.SOLAR_TIMEZONE).date()
                     d_pre2 = (today - timedelta(days=2)).isoformat()
                     d_pre1 = (today - timedelta(days=1)).isoformat()
-                    d_wash = today.isoformat()
-                    fake_daily = {d_pre2: 8.2, d_pre1: 8.0, d_wash: 11.4}
+                    d_wash = d_pre1  # washed after sunset yesterday: today is the first clean day
+                    fake_daily = {d_pre2: 8.2, d_pre1: 8.0, today.isoformat(): 11.4}
                     fake_overview = {
                         "accounts": [{
                             "id": acc_id,

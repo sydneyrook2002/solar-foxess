@@ -47,6 +47,7 @@ export default function PanelCleaningTracker({
   const [washAccountId, setWashAccountId] = useState(editableAccounts[0]?.id || '');
   const [washDate, setWashDate] = useState(todayStr);
   const [washNote, setWashNote] = useState('');
+  const [washTime, setWashTime] = useState('evening');
   const [saving, setSaving] = useState(false);
   const [formErr, setFormErr] = useState('');
 
@@ -272,7 +273,7 @@ export default function PanelCleaningTracker({
     setSaving(true);
     setFormErr('');
     try {
-      await addCleaningLog({ accountId: washAccountId, cleanedDate: washDate, note: washNote });
+      await addCleaningLog({ accountId: washAccountId, cleanedDate: washDate, note: washNote, washTime });
       setWashNote('');
       setShowForm(false);
       setReloadTick((n) => n + 1);
@@ -385,6 +386,13 @@ export default function PanelCleaningTracker({
               className="sp-site-input"
               required
             />
+          </label>
+          <label className="sp-wash-field">
+            <span>When that day</span>
+            <select value={washTime} onChange={(e) => setWashTime(e.target.value)} className="sp-site-input">
+              <option value="evening">After sunset</option>
+              <option value="morning">Morning / daytime</option>
+            </select>
           </label>
           <label className="sp-wash-field sp-wash-note">
             <span>Note (optional)</span>

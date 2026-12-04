@@ -431,7 +431,7 @@ function Technical({ diag, colorOf }) {
             {[['Peak sunlight', diag.weather?.peakGhiWm2, 'W/m²', 0], ['Day sun energy', diag.weather?.daytimeIrradiationKwhM2, 'kWh/m²', 1], ['Cloud cover', diag.weather?.meanCloudPct, '%', 0], ['Air temp', diag.weather?.meanTempC, '°C', 1], ['Morning sun', diag.weather?.morningGhiWm2, 'W/m²', 0], ['Midday sun', diag.weather?.middayGhiWm2, 'W/m²', 0], ['Afternoon sun', diag.weather?.afternoonGhiWm2, 'W/m²', 0]]
               .filter((x) => x[1] != null).map(([l, v, u, d]) => <div key={l}><dt>{l}</dt><dd>{f(v, d)}<small>{u}</small></dd></div>)}
           </dl>
-          <Table head={['Plant', 'Performance ratio', 'Actual vs expected', 'Sun on panels (kWh/m²)', 'Tracks sunlight (r)']} rows={names.map((n) => { const w = diag.weather?.plants?.[n] || {}; return [n, w.performanceRatioPct != null ? `${f(w.performanceRatioPct, 0)}%` : '–', w.actualVsExpectedPct != null ? `${f(w.actualVsExpectedPct, 0)}%` : '–', f(w.irradKwhM2, 1), f(w.ghiPearsonR, 2)]; })} />
+          <Table head={['Plant', 'Performance ratio (matched hours)', 'Actual vs expected', 'Sun on panels (kWh/m²)', 'Tracks sunlight (r)']} rows={names.map((n) => { const w = diag.weather?.plants?.[n] || {}; return [n, w.performanceRatioPct != null ? `${f(w.performanceRatioPct, 0)}%` : '–', w.actualVsExpectedPct != null ? `${f(w.actualVsExpectedPct, 0)}%` : '–', f(w.irradKwhM2, 1), f(w.ghiPearsonR, 2)]; })} />
           <p className="pd-foot">{diag.weather?.note}</p>
         </>
       )}

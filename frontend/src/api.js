@@ -144,11 +144,12 @@ export function getCleaningTracker({ accountIds = [], referenceId = '', days = 4
   return fetchJson(`/api/cleaning?${params.toString()}`, {}, 300_000);
 }
 
-export function addCleaningLog({ accountId, cleanedDate, note = '' }) {
+export function addCleaningLog({ accountId, cleanedDate, note = '', washTime = 'evening' }) {
   return jsonRequest('/api/cleaning', 'POST', {
     accountId,
     cleanedDate,
     note: note.trim() || null,
+    washTime,
   });
 }
 

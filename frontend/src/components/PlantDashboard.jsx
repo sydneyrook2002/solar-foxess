@@ -851,6 +851,7 @@ function WeatherCard({ weather, failed, onRetry, isToday = true }) {
 function SoilingCard({ account, data }) {
   const [note, setNote] = useState('');
   const [when, setWhen] = useState(todayStr());
+  const [washTime, setWashTime] = useState('evening');
   const [adding, setAdding] = useState(false);
   const [saveErr, setSaveErr] = useState('');
   const [saving, setSaving] = useState(false);
@@ -886,7 +887,7 @@ function SoilingCard({ account, data }) {
     ['Trend', tr ? Math.round(tr.perDay * 10) / 10 : null, tr ? ' pts/day' : '', Gauge],
   ].filter((x) => x[1] != null) : [];
   const canEdit = account.canEdit !== false;
-  const submit = (e) => { e.preventDefault(); if (saving) return; setSaving(true); setSaveErr(''); addCleaningLog({ accountId: account.id, cleanedDate: when, note }).then(() => { setNote(''); setAdding(false); data.reload(); }).catch((err) => setSaveErr(err?.message || 'Could not save the wash.')).finally(() => setSaving(false)); };
+  const submit = (e) => { e.preventDefault(); if (saving) return; setSaving(true); setSaveErr(''); addCleaningLog({ accountId: account.id, cleanedDate: when, note, washTime }).then(() => { setNote(''); setAdding(false); data.reload(); }).catch((err) => setSaveErr(err?.message || 'Could not save the wash.')).finally(() => setSaving(false)); };
   const marks = (t) => ({ symbol: 'none', silent: true, data: washLines(logs, t, (d) => d.slice(5)), label: { color: '#38bdf8', fontSize: 10 } });
   return (
     <Card title="Panel health and soiling" icon={Droplets} span="2" subtitle="Is dust costing you energy, and when to wash"
@@ -953,12 +954,16 @@ function SoilingCard({ account, data }) {
         </div>
         {logs.length === 0 && !adding && <p className="pd-foot">No washes logged yet. Log one and the app will measure how much it recovered.</p>}
         {logs.slice(0, 6).map((l) => (
-          <p key={l.id}><Droplets size={13} aria-hidden="true" /><span>{(l.cleanedDate || l.cleaned_date || '').slice(0, 10)}</span>{l.note && <small>{l.note}</small>}{canEdit && <button onClick={() => { if (window.confirm('Remove this wash from the log? The wash-effect measurement will change.')) deleteCleaningLog(l.id).then(data.reload).catch((err) => setSaveErr(err?.message || 'Could not remove the wash.')); }}>Remove</button>}</p>
+          <p key={l.id}><Droplets size={13} aria-hidden="true" /><span>{(l.cleanedDate || l.cleaned_date || '').slice(0, 10)}</span>{l.washTime === 'morning' && <small>daytime wash</small>}{l.note && <small>{l.note}</small>}{canEdit && <button onClick={() => { if (window.confirm('Remove this wash from the log? The wash-effect measurement will change.')) deleteCleaningLog(l.id).then(data.reload).catch((err) => setSaveErr(err?.message || 'Could not remove the wash.')); }}>Remove</button>}</p>
         ))}
         {canEdit && adding && (
           <form onSubmit={submit}>
             {saveErr && <p className="pd-foot" role="alert">{saveErr}</p>}
             <input type="date" value={when} max={todayStr()} onChange={(e) => setWhen(e.target.value)} aria-label="Wash date" />
+            <select value={washTime} onChange={(e) => setWashTime(e.target.value)} aria-label="When on that day">
+              <option value="evening">After sunset (clean from next day)</option>
+              <option value="morning">Morning / daytime (clean from this day)</option>
+            </select>
             <input type="text" value={note} placeholder="Note, e.g. water wash only" onChange={(e) => setNote(e.target.value)} aria-label="Wash note" />
             <button type="submit" className="pd-primary">Save wash</button>
             <button type="button" className="pd-ghost" onClick={() => setAdding(false)}>Cancel</button>
