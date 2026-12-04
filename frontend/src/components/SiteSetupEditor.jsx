@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Compass, MapPin, Sun } from 'lucide-react';
-import LocationPinMap from './LocationPinMap';
+const SiteMap = lazy(() => import('./SiteMap'));
 
 const CARDINALS = [
   { id: '', label: 'Not sure', deg: null },
@@ -60,7 +60,7 @@ export default function SiteSetupEditor({
   onChangeDc,
   defaultMapOpen = false,
 }) {
-  const [showMap, setShowMap] = useState(defaultMapOpen);
+  const [showRoofMap, setShowRoofMap] = useState(defaultMapOpen);
   const meta = siteMeta || {};
   const inputs = Array.isArray(meta.mappedInputs) ? meta.mappedInputs : [];
   const hasPin = meta.latitude != null && meta.longitude != null;
@@ -96,36 +96,39 @@ export default function SiteSetupEditor({
 
   return (
     <div className="sp-site-editor">
-      {/* 1. Location Map Pin */}
+      {/* 1. Location and direction: one satellite map */}
       <div className="sp-site-block">
         <div className="sp-site-row-head">
           <span className="sp-site-label">
-            <MapPin size={13} aria-hidden="true" /> Sky &amp; rooftop location
+            <MapPin size={13} aria-hidden="true" /> Roof location and panel direction
           </span>
-          <button
-            type="button"
-            onClick={() => setShowMap((v) => !v)}
-            className="sp-link-btn"
-          >
-            {showMap ? 'Hide map' : hasPin ? 'Change map pin' : 'Open map pin'}
+          <button type="button" onClick={() => setShowRoofMap(true)} className="sp-link-btn">
+            {hasPin ? 'Change on the map' : 'Open the satellite map'}
           </button>
         </div>
-        {!showMap && (
-          <p className="sp-site-hint">
-            {hasPin
-              ? `${meta.locationLabel || 'Pinned'} (${Number(meta.latitude).toFixed(4)}, ${Number(meta.longitude).toFixed(4)})`
-              : 'Optional — uses Open-Meteo regional weather when pinned or falls back to FoxESS station city.'}
-          </p>
-        )}
-        {showMap && (
-          <LocationPinMap
-            latitude={meta.latitude}
-            longitude={meta.longitude}
-            locationLabel={meta.locationLabel}
-            onChange={({ latitude, longitude, locationLabel }) =>
-              updateField({ latitude, longitude, locationLabel })
-            }
-          />
+        <p className="sp-site-hint">
+          {hasPin
+            ? `${meta.locationLabel || 'Pinned'} (${Number(meta.latitude).toFixed(4)}, ${Number(meta.longitude).toFixed(4)})${meta.facingCardinal ? ` · panels face ${meta.facingCardinal}${meta.facingDeg != null ? ` ${Math.round(meta.facingDeg)}°` : ''}` : ''}`
+            : 'Paste a Google Maps link, place the arrow on your panels and turn the map to set where they face. This also sets the sky used for the weather model.'}
+        </p>
+        {showRoofMap && (
+          <Suspense fallback={null}>
+            <SiteMap
+              latitude={meta.latitude}
+              longitude={meta.longitude}
+              locationLabel={meta.locationLabel}
+              initialFacing={meta.facingDeg}
+              initialMounting={meta.mounting}
+              onClose={() => setShowRoofMap(false)}
+              onApply={(patch) => {
+                // Suggest a tilt only when none is set: laid on roof sheets follows the roof's low slope, a frame is usually steeper.
+                const tilt = !meta.slopePreset && patch.mounting === 'flush' ? { slopePreset: 'low', tiltDeg: 6 }
+                  : !meta.slopePreset && patch.mounting === 'frame' ? { slopePreset: 'medium', tiltDeg: 15 } : {};
+                updateField({ ...patch, ...tilt });
+                setShowRoofMap(false);
+              }}
+            />
+          </Suspense>
         )}
       </div>
 

@@ -165,14 +165,17 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
         },
       });
     } else if (best.vsExpectedPct - worst.vsExpectedPct > 40) {
+      const morningStrong = /morn/i.test(best.label);
+      const lean = morningStrong ? 'east' : 'west';
+      const lowTilt = weather?.siteProfile?.tiltDeg != null && weather.siteProfile.tiltDeg < 10;
       out.push({
         key: 'tod', tone: 'watch', rank: 4, title: `${best.label} runs ${pct(best.vsExpectedPct - 100)} above the model, ${worst.label.toLowerCase()} does not`,
-        body: `${best.label} produced ${pct(best.vsExpectedPct)} of the model's estimate while ${worst.label.toLowerCase()} produced ${pct(worst.vsExpectedPct)}. One day is not proof, but the real panel direction may differ from what is configured.`,
+        body: `${best.label} produced ${pct(best.vsExpectedPct)} of the model's estimate while ${worst.label.toLowerCase()} produced ${pct(worst.vsExpectedPct)}. One day is not proof, but it looks like the panels lean more toward the ${lean} than configured${lowTilt ? ' (with a tilt this low the direction matters little, so a shadow or the tilt itself may matter more)' : ''}.`,
         cta: 'site',
         learn: {
           what: `The model predicts how much power the panels give in each part of the day from the sun's position and the direction and tilt you configured. ${direction} In the ${best.label.toLowerCase()} (${best.window}) the plant made ${f2(best.actualAvgKw)} kW against ${f2(best.expectedAvgKw)} kW predicted, and in the ${worst.label.toLowerCase()} ${f2(worst.actualAvgKw)} against ${f2(worst.expectedAvgKw)}.`,
           why: 'The sun is in the east in the morning and in the west in the afternoon. Panels facing east collect more early, panels facing west collect more late. When one part of the day beats the model by a wide margin and another does not, the real panels most likely face more toward the strong side than configured, or sit at a different tilt. It is not a fault: your plant is fine, the model just has the wrong direction.',
-          action: 'Open plant settings and check the facing direction and tilt (a phone compass on the roof works). A correct direction makes the expected output, performance ratio and soiling numbers across the whole app accurate.',
+          action: 'Open plant settings, press "Change on the map" and check the arrow against the panels. The wrong side is easy to pick, so if the high edge is on the other side, turn the map 180°. A phone compass on the roof also works. A correct direction makes the expected output, performance ratio and soiling numbers across the whole app accurate.',
         },
       });
     }

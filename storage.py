@@ -173,6 +173,11 @@ def normalize_site_meta(raw: Any) -> dict[str, Any] | None:
     if "slopePreset" in clean and "tiltDeg" not in clean:
         clean["tiltDeg"] = _SLOPE_DEGREES[clean["slopePreset"]]
 
+    # 'flush': laid on the roof sheets, so it follows the roof's own (low) slope; 'frame': on a structure with its own angle.
+    mounting = str(raw.get("mounting") or "").strip().lower()
+    if mounting in ("flush", "frame"):
+        clean["mounting"] = mounting
+
     raw_inputs = raw.get("mappedInputs")
     if isinstance(raw_inputs, list):
         valid_inputs = sorted(

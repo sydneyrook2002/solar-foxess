@@ -113,3 +113,10 @@ class SharedDetailsTest(unittest.TestCase):
                 storage.init_storage()
                 self._setup(root, None)
                 self.assertIsNone(self._as("stranger", lambda: storage.contribute_plant_details("p1", site_meta=None, dc_capacity_kwp=5)))
+
+
+class MountingMetaTest(unittest.TestCase):
+    def test_mounting_is_kept_only_when_valid(self):
+        self.assertEqual(storage.normalize_site_meta({"mounting": "flush"}), {"mounting": "flush"})
+        self.assertEqual(storage.normalize_site_meta({"mounting": "Frame", "slopePreset": "medium"}).get("mounting"), "frame")
+        self.assertIsNone(storage.normalize_site_meta({"mounting": "roof-top"}))

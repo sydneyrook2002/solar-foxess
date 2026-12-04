@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { Activity, CheckCircle2, KeyRound, LogIn, LogOut, MapPin, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2, TriangleAlert, Users, Zap } from 'lucide-react';
 import { Card } from './PlantDashboard';
 import './dashboard.css';
@@ -184,7 +184,9 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
     return g;
   };
 
-  const PlantRow = ({ acc }) => {
+  // Called as a plain function, not used as a component: a component defined inside this one is a new type on every
+  // render, so React would rebuild the row (and close the phone keyboard) after every keystroke.
+  const renderPlantRow = (acc) => {
     const devices = acc.devices || [];
     const online = devices.filter((d) => d.status === 1).length;
     const owner = acc.canEdit !== false;
@@ -250,11 +252,11 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
 
         <Card title="My plants" icon={MapPin} span="2" subtitle={`${ownedPlants.length} from your FoxCloud account`}
           help="These come from the FoxCloud account you signed in with. Add the location, panel count and roof direction so insights can judge shade, dirt and orientation instead of guessing.">
-          {ownedPlants.length === 0 ? <p className="pd-empty">No plants from your FoxCloud account are available yet.</p> : <ul className="pd-plants">{ownedPlants.map((a) => <PlantRow key={a.id} acc={a} />)}</ul>}
+          {ownedPlants.length === 0 ? <p className="pd-empty">No plants from your FoxCloud account are available yet.</p> : <ul className="pd-plants">{ownedPlants.map((a) => <Fragment key={a.id}>{renderPlantRow(a)}</Fragment>)}</ul>}
         </Card>
 
         <Card title="Comparison plants" icon={Users} span="2" subtitle={comparisonPlants.length ? `${comparisonPlants.length} linked, read-only` : 'Plants you measure yourself against'}>
-          {comparisonPlants.length === 0 ? <p className="pd-empty">No comparison plants linked yet.</p> : <ul className="pd-plants">{comparisonPlants.map((a) => <PlantRow key={a.id} acc={a} />)}</ul>}
+          {comparisonPlants.length === 0 ? <p className="pd-empty">No comparison plants linked yet.</p> : <ul className="pd-plants">{comparisonPlants.map((a) => <Fragment key={a.id}>{renderPlantRow(a)}</Fragment>)}</ul>}
           <div className="pd-addbox" id="connect-plant">
             <h3 className="pd-sub3"><Plus size={14} aria-hidden="true" /> Add a comparison plant</h3>
             <div className="pd-seg" role="group" aria-label="Connection method">
