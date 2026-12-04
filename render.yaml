@@ -11,8 +11,6 @@ services:
         value: 3.13.5
       - key: FOXESS_BASE_URL
         value: https://www.foxesscloud.com
-      - key: SOLAR_WEB_PASSWORD
-        generateValue: true
       - key: SESSION_SECRET
         generateValue: true
       - key: DATABASE_URL

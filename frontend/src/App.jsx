@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CircleDot,
   GitCompare,
-  LayoutDashboard,
+  House,
   LogOut,
   Moon,
   RefreshCw,
@@ -13,28 +13,20 @@ import {
 import { getAuthSession, getEncryptedVault, getOverview, logoutDashboard, restoreEncryptedVault } from './api';
 import { toSolarDatetimeInput } from './solarTime';
 import { ThemeContext } from './theme';
-import AccountDetailView from './components/AccountDetailView';
-import ComparisonView from './components/ComparisonView';
 import LoginView from './components/LoginView';
-import PlantsSettingsView from './components/PlantsSettingsView';
+
+import PageSkeleton from './components/PageSkeleton';
+const Overview = lazy(() => import('./components/Overview'));
+const ComparisonView = lazy(() => import('./components/ComparisonView'));
+const PlantsSettingsView = lazy(() => import('./components/PlantsSettingsView'));
 
 const REFRESH_INTERVAL = 5 * 60_000;
 
-function readAccountLink() {
-  const params = new URLSearchParams(window.location.hash.slice(1));
-  for (const purpose of ['register', 'recover']) {
-    const token = params.get(purpose);
-    if (token) return { purpose, token };
-  }
-  return null;
-}
-
 export default function App() {
-  const [view, setView] = useState('account');
+  const [view, setView] = useState('home');
   const [comparisonOpened, setComparisonOpened] = useState(false);
   const [theme, setTheme] = useState(() => localStorage.getItem('solar-theme-v2') === 'light' ? 'light' : 'dark');
   const [session, setSession] = useState(null);
-  const [accountLink, setAccountLink] = useState(readAccountLink);
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -97,10 +89,12 @@ export default function App() {
         setOverview(data);
         setError('');
         setBackgroundError('');
-        setSelectedAccountId((current) =>
-          accounts.some((a) => a.id === current) ? current : accounts[0]?.id || ''
-        );
-        setView((current) => accounts.length === 0 && current === 'account' ? 'settings' : current);
+        setSelectedAccountId((current) => {
+          if (accounts.some((a) => a.id === current)) return current;
+          const ownedPrimary = accounts.find((a) => a.isPrimary || a.canEdit);
+          return (ownedPrimary || accounts[0])?.id || '';
+        });
+        setView((current) => accounts.length === 0 && current === 'home' ? 'settings' : current);
       } catch (err) {
         if (generation !== sessionGeneration.current) return;
         if (err.status === 401) {
@@ -185,12 +179,13 @@ export default function App() {
         : `${accounts.length}-Plant Fleet${capLabel ? ` · ${capLabel} Total` : ''}`;
 
   const handleSelectAccount = (accountId) => {
-    if (view === 'account' && accountId !== selectedAccountId) window.scrollTo(0, 0);
+    if (accountId !== selectedAccountId) window.scrollTo(0, 0);
     setSelectedAccountId(accountId);
     openView('account');
   };
 
-  const openView = (next) => {
+  const openView = (rawNext) => {
+    const next = rawNext === 'account' ? 'home' : rawNext;
     if (next === 'compare') setComparisonOpened(true);
     setView(next);
     if (view !== next) {
@@ -216,30 +211,21 @@ export default function App() {
     setOverview(null);
     setSelectedAccountId('');
     setComparisonOpened(false);
-    setView('account');
+    setView('home');
     const s = await getAuthSession().catch(() => ({ authRequired: true, authenticated: false }));
     setSession({ ...s, authenticated: false });
   };
 
-  const dismissAccountLink = () => {
-    setAccountLink(null);
-    window.history.replaceState(null, '', window.location.pathname + window.location.search);
-  };
-
-  if (accountLink || (session?.authRequired && !session?.authenticated)) {
+  if (session?.authRequired && !session?.authenticated) {
     return (
       <ThemeContext.Provider value={{ theme, isLight, toggle: toggleTheme }}>
         <LoginView
-          session={session}
-          link={accountLink}
-          onDismissLink={dismissAccountLink}
           onSuccess={async () => {
-            if (accountLink) dismissAccountLink();
             sessionGeneration.current += 1;
             pending.current = null;
             setOverview(null);
             setComparisonOpened(false);
-            setView('account');
+            setView('home');
             await refreshSessionAndLoad();
           }}
         />
@@ -248,12 +234,12 @@ export default function App() {
   }
 
   const navItems = [
-    { id: 'account', label: 'Single Plant', shortLabel: 'Overview', icon: LayoutDashboard },
+    { id: 'home', label: 'Overview', shortLabel: 'Overview', icon: House },
     ...(accounts.length >= 2 ? [{ id: 'compare', label: 'Compare', icon: GitCompare }] : []),
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
   const brand = (
-    <button className="solar-brand" onClick={() => openView('account')} aria-label="Solar Monitor home">
+    <button className="solar-brand" onClick={() => openView('home')} aria-label="Solar Monitor home">
       <span className="solar-brand-mark"><Sun size={21} aria-hidden="true" /></span>
       <span>Solar Monitor</span>
     </button>
@@ -275,7 +261,7 @@ export default function App() {
           {accounts.length > 0 && <section className="dashboard-plants" aria-label="Plant shortcuts">
             <h2>Plants</h2>
             {accounts.map((account) => <button key={account.id} onClick={() => handleSelectAccount(account.id)}
-              aria-current={view === 'account' && account.id === selectedAccountId ? 'true' : undefined}>
+              aria-current={view === 'home' && account.id === selectedAccountId ? 'true' : undefined}>
               <CircleDot size={14} aria-hidden="true" /><span>{account.name}</span>
             </button>)}
           </section>}
@@ -308,9 +294,7 @@ export default function App() {
         <main className="solar-main">
           {backgroundError && <p className="analysis-note mb-3" role="status">{backgroundError}</p>}
           {loading ? (
-            <div className="flex h-64 items-center justify-center rounded-xl border border-slate-800 bg-slate-900/50 text-sm text-slate-400">
-              Fetching FoxESS Cloud telemetry...
-            </div>
+            <PageSkeleton />
           ) : error ? (
             <div className="flex items-center gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
               <AlertCircle className="h-5 w-5 shrink-0 text-rose-400" />
@@ -320,18 +304,9 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <>
-              {view === 'account' && (
-                <AccountDetailView
-                  accounts={accounts}
-                  selectedAccountId={selectedAccountId}
-                  onSelectAccount={setSelectedAccountId}
-                  settings={settings}
-                  dataVersion={overview?.fetchedAt}
-                  onOpenSettings={() => openView('settings')}
-                  globalTime={globalTime}
-                  onChangeGlobalTime={setGlobalTime}
-                />
+            <Suspense fallback={<PageSkeleton />}>
+              {view === 'home' && (
+                <Overview settings={settings} accounts={accounts} selectedAccountId={selectedAccountId} onOpenSettings={() => openView('settings')} onOpenCompare={() => openView('compare')} />
               )}
               {comparisonOpened && (
                 <div hidden={view !== 'compare'}>
@@ -350,16 +325,10 @@ export default function App() {
               {view === 'settings' && (
                 <PlantsSettingsView
                   accounts={accounts}
-                  settings={settings}
-                  session={session}
-                  onSessionUpdated={refreshSessionAndLoad}
                   onDataChanged={loadData}
-                  onPlantAdded={(plantId) => {
-                    if (!accounts.length) handleSelectAccount(plantId);
-                  }}
                 />
               )}
-            </>
+            </Suspense>
           )}
         </main>
 

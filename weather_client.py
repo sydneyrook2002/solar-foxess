@@ -213,7 +213,7 @@ def fetch_hourly_solar_weather(
 
     b_str = begin_date.isoformat()
     e_str = clamped_end.isoformat()
-    cache_key = f"v3:{geo['latitude']:.4f},{geo['longitude']:.4f}:{tilt_val}:{om_az}:{b_str}:{e_str}"
+    cache_key = f"v4:{geo['latitude']:.4f},{geo['longitude']:.4f}:{use_tilted}:{tilt_val}:{om_az}:{b_str}:{e_str}"
     now = time.monotonic()
     with _lock:
         hit = _wx_cache.get(cache_key)
@@ -280,7 +280,7 @@ def fetch_hourly_solar_weather(
                     "date": t_str[:10],
                     "hour": int(t_str[11:13]),
                     "ghiWm2": ghi_v,
-                    "gtiWm2": gti_v if gti_v is not None else ghi_v,
+                    "gtiWm2": gti_v,
                     "tilted": bool(req_tilted and gti_v is not None),
                     "directWm2": float(direct[idx]) if idx < len(direct) and direct[idx] is not None else None,
                     "diffuseWm2": float(diffuse[idx]) if idx < len(diffuse) and diffuse[idx] is not None else None,
@@ -303,7 +303,7 @@ def fetch_hourly_solar_weather(
                     "date": t_str[:10],
                     "hour": int(t_str[11:13]),
                     "ghiWm2": ghi_v,
-                    "gtiWm2": gti_v if gti_v is not None else ghi_v,
+                    "gtiWm2": gti_v,
                 })
 
             if hours:
@@ -345,9 +345,10 @@ def fetch_hourly_solar_weather(
                             s_ghi, s_gti = hit_sat
                             if s_ghi is not None:
                                 h_row["ghiWm2"] = s_ghi
-                            eff_gti = s_gti if (req_tilted and s_gti is not None) else s_ghi
-                            if eff_gti is not None:
-                                h_row["gtiWm2"] = eff_gti
+                            if s_gti is not None:
+                                h_row["gtiWm2"] = s_gti
+                                h_row["tilted"] = True
+                            if s_ghi is not None or s_gti is not None:
                                 merged_count += 1
                         if merged_count > 0:
                             source_name = (
@@ -361,7 +362,7 @@ def fetch_hourly_solar_weather(
                 payload = {
                     "source": source_name,
                     "location": geo,
-                    "tiltedPlane": req_tilted,
+                    "tiltedPlane": req_tilted and any(row["gtiWm2"] is not None for row in hours),
                     "tiltDeg": tilt_val if req_tilted else None,
                     "compassFacingDeg": compass_facing_deg if req_tilted else None,
                     "gridLatitude": raw.get("latitude"),

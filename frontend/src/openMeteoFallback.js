@@ -124,7 +124,7 @@ export async function resolveWeatherWithFallback(serverWeather) {
         const json = await res.json();
         if (json?.hourly?.time?.length) {
           raw = json;
-          actuallyTilted = attempt.tilted;
+          actuallyTilted = attempt.tilted && json.hourly.global_tilted_irradiance?.some(Number.isFinite) === true;
           _clientWxCache.set(cacheKey, { at: Date.now(), raw, tilted: actuallyTilted });
           break;
         }
@@ -150,15 +150,16 @@ export async function resolveWeatherWithFallback(serverWeather) {
     if (hr < 6 || hr > 18) continue;
     const ghi = h.shortwave_radiation?.[i] ?? null;
     const gti = actuallyTilted ? (h.global_tilted_irradiance?.[i] ?? null) : null;
-    const irrad = Math.max(0, Number(gti ?? ghi ?? 0));
+    const input = actuallyTilted ? gti : ghi;
+    const irrad = Number.isFinite(input) ? Math.max(0, input) : null;
     wxHours.push({
       isoHour: tStr.replace('T', ' '),
       date: tStr.slice(0, 10),
       hour: hr,
       ghiWm2: ghi != null ? Math.round(ghi) : null,
-      gtiWm2: gti != null ? Math.round(gti) : (ghi != null ? Math.round(ghi) : null),
-      irradianceWm2: Math.round(irrad),
-      expectedKw: effCap ? Math.round(effCap * (irrad / 1000) * EXPECTED_PR_FACTOR * 1000) / 1000 : null,
+      gtiWm2: gti != null ? Math.round(gti) : null,
+      irradianceWm2: irrad != null ? Math.round(irrad) : null,
+      expectedKw: effCap && irrad != null ? Math.round(effCap * (irrad / 1000) * EXPECTED_PR_FACTOR * 1000) / 1000 : null,
       cloudPct: h.cloud_cover?.[i] != null ? Math.round(h.cloud_cover[i]) : null,
       tempC: h.temperature_2m?.[i] != null ? Math.round(h.temperature_2m[i] * 10) / 10 : null,
     });
@@ -166,20 +167,13 @@ export async function resolveWeatherWithFallback(serverWeather) {
   if (!wxHours.length) return serverWeather;
 
   const soFar = endHourIso ? wxHours.filter((x) => x.isoHour <= endHourIso) : wxHours;
-  const active = soFar.length ? soFar : wxHours;
+  const active = soFar.filter((hour) => hour.irradianceWm2 != null);
 
   const soFarIrrad = Math.round((active.reduce((s, x) => s + x.irradianceWm2, 0) / 1000) * 100) / 100;
   const fullDayIrrad = Math.round((wxHours.reduce((s, x) => s + x.irradianceWm2, 0) / 1000) * 100) / 100;
   const horizIrrad = Math.round((active.reduce((s, x) => s + Math.max(0, x.ghiWm2 || 0), 0) / 1000) * 100) / 100;
 
-  const expectedAc = effCap && soFarIrrad > 0 ? Math.round(effCap * soFarIrrad * EXPECTED_PR_FACTOR * 100) / 100 : null;
   const expectedFull = effCap && fullDayIrrad > 0 ? Math.round(effCap * fullDayIrrad * EXPECTED_PR_FACTOR * 100) / 100 : null;
-  const prPct = actualAcKwh != null && effCap && soFarIrrad > 0
-    ? Math.round((actualAcKwh / (effCap * soFarIrrad)) * 1000) / 10
-    : null;
-  const actVsExp = actualAcKwh != null && expectedAc && expectedAc > 0
-    ? Math.round((actualAcKwh / expectedAc) * 1000) / 10
-    : null;
 
   const xs = [];
   const ys = [];
@@ -204,11 +198,12 @@ export async function resolveWeatherWithFallback(serverWeather) {
       if (hr < 5 || hr > 19) continue;
       const ghi = m15.shortwave_radiation?.[i] ?? null;
       const gti = actuallyTilted ? (m15.global_tilted_irradiance?.[i] ?? null) : null;
-      const irrad = Math.max(0, Number(gti ?? ghi ?? 0));
+      const input = actuallyTilted ? gti : ghi;
+      const irrad = Number.isFinite(input) ? Math.max(0, input) : null;
       expectedSeries.push({
         isoTime: tStr.replace('T', ' '),
-        irradianceWm2: Math.round(irrad),
-        expectedKw: effCap ? Math.round(effCap * (irrad / 1000) * EXPECTED_PR_FACTOR * 1000) / 1000 : null,
+        irradianceWm2: irrad != null ? Math.round(irrad) : null,
+        expectedKw: effCap && irrad != null ? Math.round(effCap * (irrad / 1000) * EXPECTED_PR_FACTOR * 1000) / 1000 : null,
         resolution: '15m',
       });
     }
@@ -235,17 +230,18 @@ export async function resolveWeatherWithFallback(serverWeather) {
     siteProfile: profile,
     dcCapacityKwp: effCap,
     expectedPrFactor: EXPECTED_PR_FACTOR,
+    calibration: { status: 'browser-fallback' },
     daytimeIrradiationKwhM2: soFarIrrad,
     fullDayIrradiationKwhM2: fullDayIrrad,
     horizontalIrradiationKwhM2: horizIrrad,
-    peakWm2: Math.max(...active.map((x) => x.irradianceWm2)),
+    peakWm2: active.length ? Math.max(...active.map((x) => x.irradianceWm2)) : null,
     meanCloudPct: clouds.length ? Math.round(clouds.reduce((a, b) => a + b, 0) / clouds.length) : null,
     meanTempC: temps.length ? Math.round((temps.reduce((a, b) => a + b, 0) / temps.length) * 10) / 10 : null,
     actualAcKwh,
-    expectedAcKwh: expectedAc,
+    expectedAcKwh: null,
     expectedFullDayAcKwh: expectedFull,
-    actualVsExpectedPct: actVsExp,
-    performanceRatioPct: prPct,
+    actualVsExpectedPct: null,
+    performanceRatioPct: null,
     solarCorrelationR: pearsonR(xs, ys),
     hourly: wxHours,
     expectedSeries,

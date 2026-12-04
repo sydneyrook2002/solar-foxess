@@ -17,24 +17,25 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import uvicorn
 
+import api_key
 import server
 import storage
 
 
-OWNER_PASSWORD = "test-owner-password"
-MEMBER_PASSWORD = "test-member-password"
+USERS = {"owner@site.test": "owner-pass", "member@site.test": "member-pass"}
+
+
+def fake_extract(username, password, **kwargs):
+    if USERS.get(username.lower()) != password:
+        raise api_key.FoxESSAuthError("FoxESS rejected your username or password.", status_code=401)
+    return {"apiKey": f"key-{username.split('@')[0]}-0000", "action": "revealed", "keyId": "k",
+            "maskedKey": "key-****0000", "foxessUsername": username, "foxessName": username.split("@")[0]}
 
 
 class WorkspaceAccessTest(unittest.TestCase):
-    def test_verified_registration_and_workspace_isolation(self):
-        emails = {}
+    def test_foxcloud_login_workspace_isolation_and_removed_routes(self):
         env = {
             "SESSION_SECRET": "test-only-session-secret",
-            "SOLAR_WEB_PASSWORD": OWNER_PASSWORD,
-            "SOLAR_REGISTRATION": "true",
-            "SOLAR_PUBLIC_URL": "https://solar.example.test",
-            "RESEND_API_KEY": "fake-mail-key",
-            "SOLAR_EMAIL_FROM": "solar@example.test",
         }
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, env, clear=True):
             database = Path(root) / "legacy.db"
@@ -58,10 +59,9 @@ class WorkspaceAccessTest(unittest.TestCase):
                 patch.object(server, "RUNNING_ON_RENDER", False),
                 patch.object(server, "_auth_attempts", server.OrderedDict()),
                 patch.object(server, "_cache", server.OrderedDict()),
-                patch.object(server, "send_account_link",
-                             side_effect=lambda email, purpose, token: emails.update({(email, purpose): token})),
+                patch.object(server, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
                 patch.object(server.FoxESSClient, "list_devices", autospec=True,
-                             side_effect=lambda client: {"data": [] if client.api_key == "empty-key" else [{"deviceSN": "test-inverter"}]}),
+                             side_effect=lambda client: {"data": [] if client.api_key == "empty-key" else [{"deviceSN": "sn-" + client.api_key}]}),
                 patch.object(server.FoxESSClient, "get_plant_list", return_value={"data": []}),
                 patch.object(server.FoxESSClient, "get_access_count", return_value=None),
                 patch.object(server, "_fetch_account_snapshot",
@@ -80,56 +80,35 @@ class WorkspaceAccessTest(unittest.TestCase):
                         time.sleep(0.025)
                     self.assertTrue(api.started)
                     self.base_url = f"http://{host}:{port}"
-                    self._exercise(emails)
+                    self._exercise()
                 finally:
                     api.should_exit = True
                     worker.join(timeout=5)
                     self.assertFalse(worker.is_alive())
 
-    def _exercise(self, emails):
+    def _exercise(self):
         owner, member, signed_out = [build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar())) for _ in range(3)]
         self.call(signed_out, "/api/accounts", status=401)
-        self.call(owner, "/api/auth/login", "POST", {"username": "solar", "password": OWNER_PASSWORD})
-        self.assertEqual(self.call(owner, "/api/overview")["accounts"][0]["id"], "owner-plant")
-        self.assertEqual(self.call(owner, "/api/settings")["tariffPerKwh"], 9)
-
-        email = "member@example.test"
-        self.assertTrue(self.call(member, "/api/auth/session")["registrationEnabled"])
-        self.call(member, "/api/auth/register", "POST", {"email": email})
-        verification = emails[(email, "register")]
-        self.call(member, "/api/auth/login", "POST", {"username": email, "password": MEMBER_PASSWORD}, 401)
-        registration = {"token": verification, "password": MEMBER_PASSWORD}
-        self.call(member, "/api/auth/register/complete", "POST", registration)
-        self.call(member, "/api/auth/register/complete", "POST", registration, 400)
-        self.assertFalse(self.call(member, "/api/auth/session")["owner"])
-        self.assertEqual(self.call(member, "/api/overview")["accounts"], [])
-        self.assertEqual(self.call(member, "/api/compare/history")["accounts"], [])
-        self.assertEqual(self.call(member, "/api/config/export")["accounts"], [])
+        for path in ("/api/auth/login", "/api/auth/register", "/api/auth/recover", "/api/auth/setup", "/api/auth/credentials"):
+            self.call(signed_out, path, "GET", status=404)
+        self.call(owner, "/api/auth/foxess", "POST", {"username": "owner@site.test", "password": "wrong"}, 401)
+        self.call(owner, "/api/auth/foxess", "POST", {"username": "owner@site.test", "password": "owner-pass"})
+        self.call(member, "/api/auth/foxess", "POST", {"username": "member@site.test", "password": "member-pass"})
+        owner_accounts = self.call(owner, "/api/accounts")["accounts"]
+        member_accounts = self.call(member, "/api/accounts")["accounts"]
+        self.assertEqual(len(owner_accounts), 1)
+        self.assertEqual(len(member_accounts), 1)
+        self.assertNotEqual(owner_accounts[0]["id"], member_accounts[0]["id"])
+        self.assertTrue(owner_accounts[0]["canEdit"])
+        owner_id = owner_accounts[0]["id"]
+        self.call(member, f"/api/accounts/{owner_id}", "PUT", {"name": "Changed"}, 404)
+        self.call(member, f"/api/accounts/{owner_id}", "DELETE", status=404)
         self.call(member, "/api/config/vault", status=403)
-        self.call(member, "/api/accounts/owner-plant", "PUT", {"name": "Changed"}, 404)
-        self.call(member, "/api/accounts/owner-plant", "DELETE", status=404)
-        self.call(member, "/api/accounts/owner-plant/devices/test-inverter/faults?day=2026-12-01", status=404)
-
         self.assertEqual(self.call(member, "/api/accounts/test", "POST", {"apiKey": "empty-key"})["deviceCount"], 0)
         self.call(member, "/api/accounts", "POST", {"apiKey": "empty-key", "name": "Empty"}, 422)
-        self.assertEqual(self.call(member, "/api/accounts/test", "POST", {"apiKey": "member-test-key"})["deviceCount"], 1)
-        plant = self.call(member, "/api/accounts", "POST", {"apiKey": "member-test-key", "name": "Member Plant"})
-        self.assertEqual(self.call(member, "/api/overview")["accounts"][0]["id"], plant["id"])
-        self.call(owner, f"/api/accounts/{plant['id']}", "DELETE", status=404)
         self.call(member, "/api/settings", "PUT", {"tariffPerKwh": 12})
         self.assertEqual(self.call(member, "/api/settings")["tariffPerKwh"], 12)
-        self.assertEqual(self.call(owner, "/api/settings")["tariffPerKwh"], 9)
-        self.call(member, "/api/config/import", "POST", {"accounts": [], "replace": True})
-        self.assertEqual(self.call(member, "/api/accounts")["accounts"], [])
-        self.assertEqual(self.call(owner, "/api/accounts")["accounts"][0]["id"], "owner-plant")
-
-        self.call(signed_out, "/api/auth/recover", "POST", {"email": email})
-        recovery = emails[(email, "recover")]
-        self.call(signed_out, "/api/auth/recover/complete", "POST", {"token": recovery, "password": "test-replacement-password"})
-        self.call(member, "/api/accounts", status=401)
-        self.call(member, "/api/auth/login", "POST", {"username": email, "password": MEMBER_PASSWORD}, 401)
-        self.call(member, "/api/auth/login", "POST", {"username": email, "password": "test-replacement-password"})
-        self.assertEqual(self.call(owner, "/api/overview")["accounts"][0]["id"], "owner-plant")
+        self.assertNotEqual(self.call(owner, "/api/settings")["tariffPerKwh"], 12)
 
     def call(self, client, path, method="GET", body=None, status=200):
         request = Request(self.base_url + path, method=method,

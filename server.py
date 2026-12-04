@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -30,12 +31,12 @@ from analytics import (
     compute_cleaning_analytics,
     compute_diagnostics,
     diagnostic_variables,
+    assess_plant_pr,
     export_timeline_csv,
     parse_array_spec,
     resolve_site_profile,
     summarize_single_plant_weather,
 )
-from account_email import email_configured, send_account_link
 from api_key import FoxESSAuthError, retrieve_or_create_foxess_api_key
 from foxess_client import FoxESSClient, FoxESSError
 from weather_client import fetch_hourly_solar_weather, get_last_weather_error, resolve_location_query
@@ -43,14 +44,15 @@ from storage import (
     OWNER_WORKSPACE,
     StoredAccount,
     _verify_password,
+    check_storage,
     create_cleaning_log,
-    create_email_token,
+    create_or_link_stored_account,
     create_stored_account,
     delete_cleaning_log,
+    delete_or_unlink_stored_account,
     delete_stored_account,
     export_config_snapshot,
     export_vault_snapshot,
-    get_auth_user_count,
     get_login_record,
     get_settings,
     get_storage_mode,
@@ -59,14 +61,11 @@ from storage import (
     list_cleaning_logs,
     list_stored_accounts,
     load_project_env,
-    redeem_email_token,
     restore_vault_snapshot,
-    set_workspace_password,
+    update_account_primary_sn,
     update_settings,
     update_stored_account,
     upsert_foxess_workspace_login,
-    upsert_user_credentials,
-    verify_user_credentials,
     workspace_account_count,
     workspace_id,
 )
@@ -88,9 +87,9 @@ def load_accounts() -> list[AccountConfig]:
     return list_stored_accounts()
 
 
-def get_account_or_404(account_id: str) -> AccountConfig:
+def get_account_or_404(account_id: str, device_sn: str | None = None) -> AccountConfig:
     for acc in load_accounts():
-        if acc.id == account_id:
+        if acc.id == account_id and (device_sn is None or acc.can_edit or acc.primary_sn == device_sn):
             return acc
     raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
 
@@ -101,7 +100,6 @@ app = FastAPI(title="FoxESS Solar Monitor API", version="1.1.0")
 def _session_secret() -> bytes:
     seed = (
         os.getenv("SESSION_SECRET", "").strip()
-        or os.getenv("SOLAR_WEB_PASSWORD", "").strip()
         or os.getenv("DATABASE_URL", "").strip()
         or "foxess-solar-monitor-session-key"
     )
@@ -145,24 +143,13 @@ def _verify_session_token(token: str | None):
 
 
 def _auth_required() -> bool:
-    return RUNNING_ON_RENDER or email_configured() or bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip()) or get_auth_user_count() > 0
+    return RUNNING_ON_RENDER or os.getenv("SOLAR_LOCAL_PREVIEW", "").lower() != "true"
 
 
 def _current_session_user(request: Request):
     cookie_user = _verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
-    if cookie_user:
+    if cookie_user and cookie_user["auth_source"] == "foxess":
         return cookie_user
-    # Optional Basic Auth fallback for curl/API scripts (without triggering browser popup)
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() == "basic":
-        try:
-            decoded = base64.b64decode(token, validate=True).decode("utf-8")
-            if ":" in decoded:
-                u, p = decoded.split(":", 1)
-                owner = verify_user_credentials(u, p)
-                return get_login_record(owner, OWNER_WORKSPACE) if owner else None
-        except Exception:
-            pass
     return None
 
 
@@ -171,11 +158,16 @@ async def require_dashboard_auth(request: Request, call_next):
     path = request.url.path
     # Serve SPA shell, static PWA files, health check, and auth routes openly so the React Login UI handles sign-in
     if path.startswith("/api/auth/"):
+        if path not in {"/api/auth/session", "/api/auth/foxess", "/api/auth/logout"}:
+            return JSONResponse({"detail": "Sign in with FoxCloud."}, status_code=404, headers={"Cache-Control": "no-store"})
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         return response
     if not path.startswith("/api/") or path == "/api/health":
         return await call_next(request)
+
+    if RUNNING_ON_RENDER and path.startswith("/api/config/"):
+        return JSONResponse({"detail": "Not found."}, status_code=404, headers={"Cache-Control": "no-store"})
 
     if not await run_in_threadpool(_auth_required):
         return await call_next(request)
@@ -257,6 +249,11 @@ def _clear_cache() -> None:
                 del _cache[key]
 
 
+def _clear_all_caches() -> None:
+    with _cache_lock:
+        _cache.clear()
+
+
 def _cached_foxess_read(key: str, ttl: int, fetch):
     cached = _get_cached(key, ttl=ttl)
     return cached if cached is not None else _set_cached(key, fetch())
@@ -284,6 +281,9 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         "arraySpec": acc.array_spec,
         "siteMeta": acc.site_meta,
         "keyPreview": acc.key_preview,
+        "accessRole": acc.access_role,
+        "canEdit": acc.can_edit,
+        "isPrimary": acc.is_primary,
         "status": "ok",
         "error": None,
         "plant": None,
@@ -324,6 +324,8 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
         devices_resp = _cached_foxess_read(f"devices:{acc.id}", 900, client.list_devices)
         raw_devices = devices_resp.get("data", []) if isinstance(devices_resp, dict) else []
+        if not acc.can_edit:
+            raw_devices = [device for device in raw_devices if acc.primary_sn and device.get("deviceSN") == acc.primary_sn]
     except Exception as exc:
         account_data["status"] = "error"
         account_data["error"] = str(exc)
@@ -331,55 +333,56 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
 
     # Enrich with plant metadata (exact DC kWp capacity, city, timezone, install date), logger modules, and API quota
     plant_details_by_id: dict[str, dict[str, Any]] = {}
-    try:
-        plant_list_resp = _cached_foxess_read(f"plants:{acc.id}", DEVICE_METADATA_SECONDS, client.get_plant_list)
-        plant_items = plant_list_resp.get("data", []) if isinstance(plant_list_resp, dict) else []
-        for p_item in plant_items[:3]:
-            sid = p_item.get("stationID")
-            if not sid:
-                continue
-            try:
-                p_det = _cached_foxess_read(f"plant:{acc.id}:{sid}", DEVICE_METADATA_SECONDS, lambda: client.get_plant_detail(sid))
-                if isinstance(p_det, dict):
+    if acc.can_edit:
+        try:
+            plant_list_resp = _cached_foxess_read(f"plants:{acc.id}", DEVICE_METADATA_SECONDS, client.get_plant_list)
+            plant_items = plant_list_resp.get("data", []) if isinstance(plant_list_resp, dict) else []
+            for p_item in plant_items[:3]:
+                sid = p_item.get("stationID")
+                if not sid:
+                    continue
+                try:
+                    p_det = _cached_foxess_read(f"plant:{acc.id}:{sid}", DEVICE_METADATA_SECONDS, lambda: client.get_plant_detail(sid))
+                    if isinstance(p_det, dict):
+                        plant_details_by_id[sid] = {
+                            "stationID": sid,
+                            "stationName": p_det.get("stationName") or p_item.get("name"),
+                            "capacityKwp": p_det.get("capacity"),
+                            "city": p_det.get("city"),
+                            "country": p_det.get("country"),
+                            "address": p_det.get("address"),
+                            "postcode": p_det.get("postcode"),
+                            "timezone": p_det.get("timezone") or p_item.get("ianaTimezone"),
+                            "createDate": p_det.get("createDate"),
+                            "vppControl": p_item.get("vppControl"),
+                        }
+                except Exception:
                     plant_details_by_id[sid] = {
                         "stationID": sid,
-                        "stationName": p_det.get("stationName") or p_item.get("name"),
-                        "capacityKwp": p_det.get("capacity"),
-                        "city": p_det.get("city"),
-                        "country": p_det.get("country"),
-                        "address": p_det.get("address"),
-                        "postcode": p_det.get("postcode"),
-                        "timezone": p_det.get("timezone") or p_item.get("ianaTimezone"),
-                        "createDate": p_det.get("createDate"),
-                        "vppControl": p_item.get("vppControl"),
+                        "stationName": p_item.get("name"),
+                        "timezone": p_item.get("ianaTimezone"),
                     }
-            except Exception:
-                plant_details_by_id[sid] = {
-                    "stationID": sid,
-                    "stationName": p_item.get("name"),
-                    "timezone": p_item.get("ianaTimezone"),
-                }
-        if plant_details_by_id:
-            account_data["plant"] = next(iter(plant_details_by_id.values()))
-    except Exception:
-        pass
+            if plant_details_by_id:
+                account_data["plant"] = next(iter(plant_details_by_id.values()))
+        except Exception:
+            pass
 
-    try:
-        mod_resp = _cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list)
-        if isinstance(mod_resp, dict):
-            account_data["modules"] = mod_resp.get("data", [])
-    except Exception:
-        pass
+        try:
+            mod_resp = _cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list)
+            if isinstance(mod_resp, dict):
+                account_data["modules"] = mod_resp.get("data", [])
+        except Exception:
+            pass
 
-    try:
-        quota_key = f"quota:{acc.id}"
-        quota_resp = client.get_access_count() if force_refresh else _cached_foxess_read(quota_key, 120, client.get_access_count)
-        if force_refresh and quota_resp is not None:
-            _set_cached(quota_key, quota_resp)
-        if isinstance(quota_resp, dict):
-            account_data["apiQuota"] = quota_resp
-    except Exception:
-        pass
+        try:
+            quota_key = f"quota:{acc.id}"
+            quota_resp = client.get_access_count() if force_refresh else _cached_foxess_read(quota_key, 120, client.get_access_count)
+            if force_refresh and quota_resp is not None:
+                _set_cached(quota_key, quota_resp)
+            if isinstance(quota_resp, dict):
+                account_data["apiQuota"] = quota_resp
+        except Exception:
+            pass
 
     soc_values: list[float] = []
 
@@ -514,9 +517,12 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
 
     site_prof = resolve_site_profile(acc.site_meta, acc.array_spec)
     effective_dc_kwp = acc.dc_capacity_kwp or plant_dc_kwp or site_prof.get("specCapacityKwp")
+    dc_source = "configured" if acc.dc_capacity_kwp else "foxcloud" if plant_dc_kwp else "array-spec" if site_prof.get("specCapacityKwp") else None
     if site_prof.get("specCapacityKwp") and acc.dc_capacity_kwp is None:
         effective_dc_kwp = site_prof["specCapacityKwp"]
+        dc_source = "array-spec"
     if effective_dc_kwp:
+        account_data["dcCapacitySource"] = dc_source  # "foxcloud" means unverified: FoxCloud's own plant size
         account_data["dcCapacityKwp"] = effective_dc_kwp
         account_data["totals"]["dcCapacityKwp"] = effective_dc_kwp
 
@@ -527,6 +533,13 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
                 totals[yield_key] = round(totals[generation_key] / effective_dc_kwp, 2)
 
     devices = account_data["devices"]
+    if devices and not acc.primary_sn:
+        first_sn = devices[0].get("deviceSN")
+        if first_sn:
+            try:
+                update_account_primary_sn(acc.id, first_sn)
+            except Exception:
+                pass
     if len(devices) == 1 and devices[0]["hasBattery"] is False and devices[0]["detail"].get("batteryList") == []:
         metrics = devices[0]["metricMap"]
         pv_p = metrics.get("pvPower", {}).get("value")
@@ -557,7 +570,8 @@ class AccountPayload(BaseModel):
     apiKey: str | None = Field(None, min_length=6)
     foxessUsername: str | None = Field(None, min_length=2, max_length=120)
     foxessPassword: str | None = Field(None, min_length=1, max_length=200)
-    createIfMissing: bool = True
+    createIfMissing: bool = False
+    forComparison: bool = False
     baseUrl: str = Field("https://www.foxesscloud.com")
     dcCapacityKwp: float | None = Field(None, gt=0)
     arraySpec: str | None = Field(None, max_length=200)
@@ -569,7 +583,7 @@ class AccountUpdatePayload(BaseModel):
     apiKey: str | None = Field(None, min_length=6)
     foxessUsername: str | None = Field(None, min_length=2, max_length=120)
     foxessPassword: str | None = Field(None, min_length=1, max_length=200)
-    createIfMissing: bool = True
+    createIfMissing: bool = False
     baseUrl: str | None = None
     dcCapacityKwp: float | None = Field(None, gt=0)
     clearDcCapacity: bool = False
@@ -583,7 +597,7 @@ class FoxESSLoginPayload(BaseModel):
     username: str = Field(..., min_length=2, max_length=120)
     password: str = Field(..., min_length=1, max_length=200)
     baseUrl: str = Field("https://www.foxesscloud.com")
-    createIfMissing: bool = True
+    createIfMissing: bool = False
 
 
 class LocationResolvePayload(BaseModel):
@@ -660,44 +674,17 @@ def _decrypt_vault(token: str) -> dict[str, Any] | None:
         return None
 
 
-class LoginPayload(BaseModel):
-    username: str = Field(..., min_length=1, max_length=120)
-    password: str = Field(..., min_length=1, max_length=200)
-    remember: bool = True
-
-
 class FoxessWorkspaceAuthPayload(BaseModel):
     username: str = Field(..., min_length=2, max_length=120)
     password: str = Field(..., min_length=1, max_length=200)
     remember: bool = True
-    createIfMissing: bool = True
+    createIfMissing: bool = False
 
 
 class CleaningLogPayload(BaseModel):
     accountId: str = Field(..., min_length=1, max_length=80)
     cleanedDate: str = Field(..., min_length=10, max_length=10)
     note: str | None = Field(None, max_length=160)
-
-
-class SetupAuthPayload(BaseModel):
-    username: str = Field(..., min_length=2, max_length=120)
-    password: str = Field(..., min_length=4, max_length=200)
-    remember: bool = True
-
-
-class UpdateCredentialsPayload(BaseModel):
-    currentPassword: str | None = Field(None, max_length=200)
-    newUsername: str = Field(..., min_length=2, max_length=120)
-    newPassword: str = Field(..., min_length=4, max_length=200)
-
-
-class AccountEmailPayload(BaseModel):
-    email: str = Field(..., min_length=3, max_length=120)
-
-
-class AccountEmailCompletion(BaseModel):
-    token: str = Field(..., min_length=40, max_length=100)
-    password: str = Field(..., min_length=12, max_length=200)
 
 
 _auth_attempts: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
@@ -720,15 +707,6 @@ def _limit_auth(request: Request, action: str, limit: int) -> None:
             _auth_attempts.popitem(last=False)
 
 
-def _registration_enabled() -> bool:
-    return (
-        os.getenv("SOLAR_REGISTRATION", "").lower() == "true"
-        and email_configured()
-        and bool(os.getenv("SESSION_SECRET", "").strip())
-        and get_auth_user_count() > 0
-    )
-
-
 def _set_session_cookie(response: JSONResponse, request: Request, record, remember: bool) -> None:
     is_https = RUNNING_ON_RENDER or request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
     response.set_cookie(
@@ -745,33 +723,14 @@ def _set_session_cookie(response: JSONResponse, request: Request, record, rememb
 @app.get("/api/auth/session")
 def get_auth_session(request: Request) -> dict[str, Any]:
     required = _auth_required()
-    user_count = get_auth_user_count()
-    env_pw = bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip())
-    needs_setup = required and not RUNNING_ON_RENDER and user_count == 0 and not env_pw
     user = _current_session_user(request) if required else None
     return {
         "authRequired": required,
         "authenticated": bool(not required or user),
-        "needsSetup": needs_setup,
         "username": user["email"] if user else None if required else "local",
-        "owner": user["id"] == OWNER_WORKSPACE if user else not required,
-        "registrationEnabled": _registration_enabled(),
-        "recoveryEnabled": email_configured(),
-        "foxessLoginEnabled": True,
         "storageMode": get_storage_mode(),
         "persistent": get_storage_mode() == "postgres",
     }
-
-
-@app.post("/api/auth/login")
-def login_dashboard(payload: LoginPayload, request: Request) -> JSONResponse:
-    _limit_auth(request, "login", 20)
-    user = get_login_record(payload.username.strip().lower())
-    if not user or not _verify_password(payload.password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Invalid username or password.")
-    resp = JSONResponse({"authenticated": True, "username": user["email"], "remember": payload.remember})
-    _set_session_cookie(resp, request, user, payload.remember)
-    return resp
 
 
 @app.post("/api/auth/foxess")
@@ -780,7 +739,7 @@ def login_dashboard_with_foxess(payload: FoxessWorkspaceAuthPayload, request: Re
     _limit_auth(request, "foxess-auth", 15)
     clean_user = payload.username.strip().lower()
     existing = get_login_record(clean_user)
-    if existing and _verify_password(payload.password, existing["password_hash"]):
+    if existing and (existing["auth_source"] == "foxess") and _verify_password(payload.password, existing["password_hash"]):
         if workspace_account_count(existing["id"]) > 0:
             resp = JSONResponse({
                 "authenticated": True,
@@ -806,6 +765,8 @@ def login_dashboard_with_foxess(payload: FoxessWorkspaceAuthPayload, request: Re
         ) from exc
 
     plant_info = inspection.get("plant") or {}
+    devs = inspection.get("devices") or []
+    first_sn = devs[0].get("deviceSN") if devs else None
     cap_raw = plant_info.get("capacityKwp")
     cap_val = float(cap_raw) if isinstance(cap_raw, (int, float)) and cap_raw > 0 else None
     try:
@@ -816,9 +777,11 @@ def login_dashboard_with_foxess(payload: FoxessWorkspaceAuthPayload, request: Re
             plant_name=plant_info.get("stationName") or key_info.get("foxessName"),
             base_url="https://www.foxesscloud.com",
             dc_capacity_kwp=cap_val,
+            primary_sn=first_sn,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _clear_all_caches()
 
     resp = JSONResponse({
         "authenticated": True,
@@ -832,71 +795,6 @@ def login_dashboard_with_foxess(payload: FoxessWorkspaceAuthPayload, request: Re
     return resp
 
 
-def _request_account_email(payload: AccountEmailPayload, request: Request, purpose: str):
-    _limit_auth(request, "email", 6)
-    enabled = _registration_enabled() if purpose == "register" else email_configured()
-    if not enabled:
-        raise HTTPException(status_code=404, detail="This account feature is unavailable.")
-    email = payload.email.strip().lower()
-    if not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+", email):
-        raise HTTPException(status_code=422, detail="Enter a valid email address.")
-    user = get_login_record(email)
-    eligible = not user if purpose == "register" else user and user["id"] != OWNER_WORKSPACE
-    if eligible:
-        token = create_email_token(purpose, email)
-        try:
-            send_account_link(email, purpose, token)
-        except Exception:
-            logging.getLogger(__name__).warning("Solar Monitor account email could not be delivered.")
-    return {"ok": True}
-
-
-@app.post("/api/auth/register")
-def register_dashboard(payload: AccountEmailPayload, request: Request):
-    return _request_account_email(payload, request, "register")
-
-
-@app.post("/api/auth/recover")
-def recover_dashboard(payload: AccountEmailPayload, request: Request):
-    return _request_account_email(payload, request, "recover")
-
-
-def _complete_account_email(payload: AccountEmailCompletion, request: Request, purpose: str):
-    _limit_auth(request, "email-completion", 20)
-    enabled = _registration_enabled() if purpose == "register" else email_configured()
-    if not enabled:
-        raise HTTPException(status_code=404, detail="This account feature is unavailable.")
-    user = redeem_email_token(purpose, payload.token, payload.password)
-    if not user:
-        raise HTTPException(status_code=400, detail="This link is invalid or has expired. Request a new link.")
-    response = JSONResponse({"authenticated": True, "username": user["email"]})
-    _set_session_cookie(response, request, user, False)
-    return response
-
-
-@app.post("/api/auth/register/complete")
-def complete_registration(payload: AccountEmailCompletion, request: Request):
-    return _complete_account_email(payload, request, "register")
-
-
-@app.post("/api/auth/recover/complete")
-def complete_recovery(payload: AccountEmailCompletion, request: Request):
-    return _complete_account_email(payload, request, "recover")
-
-
-@app.post("/api/auth/setup")
-def setup_dashboard_user(payload: SetupAuthPayload, request: Request) -> JSONResponse:
-    if RUNNING_ON_RENDER or get_auth_user_count() > 0 or bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip()):
-        raise HTTPException(status_code=409, detail="Dashboard sign-in is already configured. Sign in instead.")
-    try:
-        user = upsert_user_credentials(payload.username, payload.password, first_owner=True)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    resp = JSONResponse({"authenticated": True, "username": user})
-    _set_session_cookie(resp, request, get_login_record(user, OWNER_WORKSPACE), payload.remember)
-    return resp
-
-
 @app.post("/api/auth/logout")
 def logout_dashboard() -> JSONResponse:
     resp = JSONResponse({"authenticated": False})
@@ -904,40 +802,14 @@ def logout_dashboard() -> JSONResponse:
     return resp
 
 
-@app.put("/api/auth/credentials")
-def update_dashboard_credentials(payload: UpdateCredentialsPayload, request: Request) -> JSONResponse:
-    required = _auth_required()
-    current_user = _current_session_user(request) if required else None
-    if required and not current_user:
-        raise HTTPException(status_code=401, detail="Sign in required.")
-    _limit_auth(request, "credentials", 15)
-    if current_user and not _verify_password(payload.currentPassword or "", current_user["password_hash"]):
-        raise HTTPException(status_code=403, detail="Current password is incorrect.")
-    new_username = payload.newUsername.strip().lower()
-    if current_user and current_user["id"] != OWNER_WORKSPACE:
-        if new_username != current_user["email"] or len(payload.newPassword) < 12:
-            raise HTTPException(status_code=422, detail="Keep your verified email and choose a password of at least 12 characters.")
-        scope = current_user["id"]
-        set_workspace_password(scope, payload.newPassword)
-        record = get_login_record(new_username, scope)
-        resp = JSONResponse({"authenticated": True, "username": new_username})
-        _set_session_cookie(resp, request, record, True)
-        return resp
-    existing = get_login_record(new_username)
-    if existing and existing["id"] != OWNER_WORKSPACE:
-        raise HTTPException(status_code=409, detail="That username is in use.")
-    try:
-        updated_user = upsert_user_credentials(payload.newUsername, payload.newPassword)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    resp = JSONResponse({"authenticated": True, "username": updated_user})
-    _set_session_cookie(resp, request, get_login_record(updated_user, OWNER_WORKSPACE), True)
-    return resp
-
-
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    init_storage()
+    try:
+        if RUNNING_ON_RENDER and (get_storage_mode() != "postgres" or not os.getenv("SESSION_SECRET", "").strip()):
+            raise RuntimeError("Render requires DATABASE_URL and SESSION_SECRET.")
+        check_storage()
+    except Exception:
+        raise HTTPException(status_code=503, detail="Storage or deployment configuration is unavailable.") from None
     return {
         "status": "ok",
         "timestamp": int(time.time() * 1000),
@@ -955,6 +827,9 @@ def _serialize_account_summary(acc: AccountConfig) -> dict[str, Any]:
         "arraySpec": acc.array_spec,
         "siteMeta": acc.site_meta,
         "keyPreview": acc.key_preview,
+        "accessRole": acc.access_role,
+        "canEdit": acc.can_edit,
+        "isPrimary": acc.is_primary,
     }
 
 
@@ -1070,7 +945,7 @@ def _verified_foxess_devices(client: FoxESSClient) -> list[dict[str, Any]]:
     return response.get("data", []) if isinstance(response, dict) else []
 
 
-def _require_valid_foxess_key(api_key: str, base_url: str) -> None:
+def _require_valid_foxess_key(api_key: str, base_url: str) -> str | None:
     try:
         devices = _verified_foxess_devices(FoxESSClient(api_key=api_key, base_url=base_url))
     except FoxESSError as exc:
@@ -1080,11 +955,13 @@ def _require_valid_foxess_key(api_key: str, base_url: str) -> None:
         raise HTTPException(status_code=400, detail="Could not read from FoxESS. Check the key and region, then try again.") from exc
     if not devices:
         raise HTTPException(status_code=422, detail="FoxESS accepted this key, but returned no inverters.")
+    return devices[0].get("deviceSN")
 
 
 @app.post("/api/accounts")
 def add_account(payload: AccountPayload, request: Request) -> dict[str, Any]:
     api_key = (payload.apiKey or "").strip()
+    for_comparison = _auth_required() or payload.forComparison
     if not api_key and payload.foxessUsername and payload.foxessPassword:
         _limit_auth(request, "foxess-login", 15)
         api_key = _extract_foxess_key_from_login(
@@ -1094,15 +971,17 @@ def add_account(payload: AccountPayload, request: Request) -> dict[str, Any]:
             payload.createIfMissing,
         )["apiKey"]
     if len(api_key) < 6:
-        raise HTTPException(status_code=422, detail="Provide either FoxESS login credentials or an Open API key.")
-    _require_valid_foxess_key(api_key, payload.baseUrl)
-    created = create_stored_account(
+        raise HTTPException(status_code=422, detail="Provide the plant's Open API key.")
+    first_sn = _require_valid_foxess_key(api_key, payload.baseUrl)
+    created = create_or_link_stored_account(
         name=payload.name,
         api_key=api_key,
         base_url=payload.baseUrl,
-        dc_capacity_kwp=payload.dcCapacityKwp,
-        array_spec=payload.arraySpec,
-        site_meta=payload.siteMeta,
+        dc_capacity_kwp=None if for_comparison else payload.dcCapacityKwp,
+        array_spec=None if for_comparison else payload.arraySpec,
+        site_meta=None if for_comparison else payload.siteMeta,
+        primary_sn=first_sn,
+        for_comparison=for_comparison,
     )
     _clear_cache()
     return _serialize_account_summary(created)
@@ -1111,6 +990,8 @@ def add_account(payload: AccountPayload, request: Request) -> dict[str, Any]:
 @app.put("/api/accounts/{account_id}")
 def edit_account(account_id: str, payload: AccountUpdatePayload, request: Request) -> dict[str, Any]:
     previous = get_account_or_404(account_id)
+    if not previous.can_edit:
+        raise HTTPException(status_code=403, detail="Comparison plants are read-only. Only the plant owner can edit its setup.")
     api_key = (payload.apiKey or "").strip() or None
     base_url = payload.baseUrl or previous.base_url
     if not api_key and payload.foxessUsername and payload.foxessPassword:
@@ -1122,7 +1003,9 @@ def edit_account(account_id: str, payload: AccountUpdatePayload, request: Reques
             payload.createIfMissing,
         )["apiKey"]
     if api_key or payload.baseUrl:
-        _require_valid_foxess_key(api_key or previous.api_key, base_url)
+        sn = _require_valid_foxess_key(api_key or previous.api_key, base_url)
+        if sn and not previous.primary_sn:
+            update_account_primary_sn(account_id, sn)
     updated = update_stored_account(
         account_id,
         name=payload.name,
@@ -1137,16 +1020,20 @@ def edit_account(account_id: str, payload: AccountUpdatePayload, request: Reques
     )
     if not updated:
         raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
-    _clear_cache()
+    _clear_all_caches()
     return _serialize_account_summary(updated)
 
 
 @app.delete("/api/accounts/{account_id}")
 def remove_account(account_id: str) -> dict[str, Any]:
-    if not delete_stored_account(account_id):
+    outcome = delete_or_unlink_stored_account(account_id)
+    if not outcome:
         raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
-    _clear_cache()
-    return {"deleted": True, "id": account_id}
+    if outcome == "deleted":
+        _clear_all_caches()
+    else:
+        _clear_cache()
+    return {"deleted": outcome == "deleted", "unlinked": outcome == "unlinked", "id": account_id}
 
 
 @app.get("/api/settings")
@@ -1250,7 +1137,7 @@ def get_device_report(
     month: int | None = Query(None),
     day: int | None = Query(None),
 ) -> dict[str, Any]:
-    acc = get_account_or_404(account_id)
+    acc = get_account_or_404(account_id, sn)
     now = datetime.now(SOLAR_TIMEZONE)
     y = year or now.year
     m = month or now.month
@@ -1292,7 +1179,7 @@ def get_device_history(
     end_date: str | None = Query(None, description="YYYY-MM-DD or YYYY-MM-DDTHH:MM"),
     variables: str = Query("pvPower,loadsPower,feedinPower,gridConsumptionPower,SoC"),
 ) -> dict[str, Any]:
-    acc = get_account_or_404(account_id)
+    acc = get_account_or_404(account_id, sn)
     var_list = [v.strip() for v in variables.split(",") if v.strip()]
     if start_date or end_date:
         begin_dt, end_dt = _resolve_window(start_date, end_date or start_date, days=1)
@@ -1328,6 +1215,39 @@ def _fleet_weather_fallback(acc_list: list[dict[str, Any]]) -> tuple[dict[str, A
         None,
     )
     return wx_plant, None, None, None
+
+
+def _plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profile: dict):
+    start = cutoff - timedelta(days=14)
+    last = cutoff - timedelta(days=1)
+    key = repr(("plant-pr-v2", acc.id, sn, cutoff, capacity, profile))
+    cached = _get_cached(key, ttl=3600)
+    if cached is not None:
+        return cached["calibration"], cached["diagnostics"]
+
+    weather = fetch_hourly_solar_weather(
+        None, start, last,
+        latitude=profile["latitude"], longitude=profile["longitude"],
+        location_label=profile.get("locationLabel"), tilt_deg=profile.get("tiltDeg"),
+        compass_facing_deg=profile.get("facingDeg"),
+    )
+    if not weather:
+        return None, {"status": "weather-unavailable"}
+
+    generation = {}
+    report_unavailable = False
+    for year, month in sorted({(day.year, day.month) for day in (start, last)}):
+        try:
+            generation.update(_fetch_monthly_daily_kwh(acc, sn, year, month, fail_on_error=True))
+        except Exception:
+            report_unavailable = True
+    generation = {day: energy for day, energy in generation.items() if start.isoformat() <= day <= last.isoformat()}
+    calibration, diagnostics = assess_plant_pr(weather, generation, capacity)
+    if not calibration and report_unavailable:
+        diagnostics["status"] = "generation-unavailable"
+    if not report_unavailable or calibration:
+        _set_cached(key, {"calibration": calibration, "diagnostics": diagnostics})
+    return calibration, diagnostics
 
 
 @app.get("/api/accounts/{account_id}/weather")
@@ -1393,7 +1313,7 @@ def get_account_weather(
     sn = devs[0].get("deviceSN") if devs else None
     today_gen = devs[0].get("generation", {}).get("today") if devs else None
     if sn:
-        var_list = ["generationPower", "pvPower", "pv1Power"]
+        var_list = ["generationPower"]
         h_key = f"weather-hist:{account_id}:{sn}:{begin_ms // 60_000}:{end_ms // 60_000}"
         history_series = _get_cached(h_key, force_refresh=refresh) or []
         if not history_series:
@@ -1406,6 +1326,15 @@ def get_account_weather(
                 history_series = []
 
     dc_kwp = acc_snap.get("dcCapacityKwp") or acc_snap.get("totals", {}).get("dcCapacityKwp")
+    calibration = None
+    calibration_diagnostics = {"status": "site-setup-required"}
+    if sn and dc_kwp and weather_data and weather_data.get("tiltedPlane") and profile.get("latitude") is not None and profile.get("longitude") is not None:
+        try:
+            calibration, calibration_diagnostics = _plant_weather_calibration(acc, sn, begin_dt.date(), dc_kwp, profile)
+        except Exception:
+            calibration_diagnostics = {"status": "calibration-unavailable"}
+    elif not weather_data or not weather_data.get("tiltedPlane"):
+        calibration_diagnostics = {"status": "weather-unavailable"}
     summary = summarize_single_plant_weather(
         history_series,
         weather_data,
@@ -1415,8 +1344,10 @@ def get_account_weather(
         begin_ms=begin_ms,
         end_ms=end_ms,
         today_generation_kwh=today_gen if begin_dt.date() == end_dt.date() == datetime.now(SOLAR_TIMEZONE).date() else None,
+        calibration=calibration,
     )
     if summary and summary.get("available"):
+        summary["calibration"] = calibration_diagnostics
         return _set_cached(cache_key, summary)
     return {
         **(summary or {"available": False, "siteProfile": profile, "dcCapacityKwp": dc_kwp}),
@@ -1432,7 +1363,7 @@ def get_account_weather(
 
 @app.get("/api/accounts/{account_id}/devices/{sn}/faults")
 def get_device_faults(account_id: str, sn: str, day: date) -> dict[str, Any]:
-    acc = get_account_or_404(account_id)
+    acc = get_account_or_404(account_id, sn)
     today = datetime.now(SOLAR_TIMEZONE).date()
     if day > today:
         raise HTTPException(status_code=422, detail="Choose a plant-local date today or earlier.")
@@ -1501,6 +1432,7 @@ def compare_history(
 
     series_by_var: dict[str, dict[str, dict[str, Any]]] = {v: {} for v in var_list}
     account_meta: list[dict[str, Any]] = []
+    unavailable: list[str] = []
 
     for acc_snap in overview.get("accounts", []):
         acc_id = acc_snap["id"]
@@ -1518,9 +1450,11 @@ def compare_history(
         try:
             res = client.get_history_data(sn=sn, variables=var_list, begin_ms=begin_ms, end_ms=end_ms)
         except Exception:
+            unavailable.append(acc_name)
             continue
 
         if not isinstance(res, list) or not res:
+            unavailable.append(acc_name)
             continue
         for item in res[0].get("datas", []):
             var_name = item.get("variable")
@@ -1544,7 +1478,7 @@ def compare_history(
 
     return _set_cached(
         cache_key,
-        {"hours": hours, "accounts": account_meta, "series": formatted_series},
+        {"hours": hours, "accounts": account_meta, "series": formatted_series, "unavailable": unavailable},
     )
 
 
@@ -1638,9 +1572,11 @@ def compare_monthly_drift(
         acc_cfg = get_account_or_404(acc_id)
         client = FoxESSClient(api_key=acc_cfg.api_key, base_url=acc_cfg.base_url)
         values: list[float] = [0.0] * 12
+        data_available = False
         try:
             res = client.get_report(sn=sn, dimension="year", year=y, variables=["generation"])
             if isinstance(res, list) and res:
+                data_available = True
                 raw_vals = res[0].get("values", [])
                 for idx in range(min(12, len(raw_vals))):
                     val = round(float(raw_vals[idx]), 2) if isinstance(raw_vals[idx], (int, float)) else 0.0
@@ -1658,6 +1594,7 @@ def compare_monthly_drift(
             "dcCapacityKwp": acc_snap.get("dcCapacityKwp"),
             "cumulativeKwh": acc_snap.get("totals", {}).get("cumulativeGeneration"),
             "monthlyKwh": values,
+            "dataAvailable": data_available,  # False means FoxESS did not answer; zeros are not real readings
         })
 
     if not active_month_indices:
@@ -1678,7 +1615,7 @@ def compare_monthly_drift(
     )
 
 
-def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: int, refresh: bool = False) -> dict[str, float]:
+def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: int, refresh: bool = False, *, fail_on_error: bool = False) -> dict[str, float]:
     cache_key = f"daily-report:{acc_cfg.id}:{sn}:{year}:{month:02d}"
     cached = _get_cached(cache_key, force_refresh=refresh, ttl=1800)
     if cached is not None:
@@ -1688,10 +1625,12 @@ def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: 
     try:
         res = client.get_report(sn=sn, dimension="month", year=year, month=month, variables=["generation"])
         if isinstance(res, list) and res:
-            for idx, val in enumerate(res[0].get("values", []), start=1):
+            for idx, val in enumerate(res[0].get("values", [])[:calendar.monthrange(year, month)[1]], start=1):
                 if isinstance(val, (int, float)) and val > 0:
                     daily_map[f"{year:04d}-{month:02d}-{idx:02d}"] = round(float(val), 3)
     except Exception:
+        if fail_on_error:
+            raise
         return {}
     return _set_cached(cache_key, daily_map)
 
@@ -1712,9 +1651,10 @@ def get_cleaning_tracker(
     now = datetime.now(SOLAR_TIMEZONE)
     now_local = now.replace(tzinfo=None)
     today_date = now.date()
+    # Every calendar month the requested window touches (a 90-day window spans up to four).
     months_needed = sorted({
-        (today_date.year, today_date.month),
-        ((today_date.replace(day=1) - timedelta(days=1)).year, (today_date.replace(day=1) - timedelta(days=1)).month),
+        ((today_date - timedelta(days=offset)).year, (today_date - timedelta(days=offset)).month)
+        for offset in range(0, days + 1)
     })
 
     name_by_id: dict[str, str] = {}
@@ -1788,6 +1728,64 @@ def get_cleaning_tracker(
                 wx_memo[memo_key] = None
         plant_weather_map[label] = wx_memo[memo_key]
 
+    # Inspect FoxESS fault history for any past low-output anomaly days (<65% of Open-Meteo sky expected or fleet ref)
+    faults_by_plant_day: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    today_iso = today_date.isoformat()
+    ref_label = next(iter(daily_by_plant.keys()), None)
+    for label, (acc_cfg, acc_snap) in cfg_by_label.items():
+        devs = acc_snap.get("devices") or []
+        sn = devs[0].get("deviceSN") if devs else None
+        if not sn:
+            continue
+        cap = plant_capacities.get(label)
+        wx_obj = plant_weather_map.get(label)
+        daily_irrad: dict[str, float] = {}
+        if wx_obj and cap and cap > 0:
+            use_tilted = bool(wx_obj.get("tiltedPlane"))
+            for h in wx_obj.get("hours") or []:
+                d_s = h.get("date")
+                if not d_s or not (5 <= h.get("hour", -1) <= 19):
+                    continue
+                v = h.get("gtiWm2") if use_tilted else h.get("ghiWm2")
+                if v is None:
+                    v = h.get("ghiWm2")
+                daily_irrad[d_s] = daily_irrad.get(d_s, 0.0) + max(0.0, float(v or 0.0)) / 1000.0
+        flagged_days: list[str] = []
+        for d_s in all_dates:
+            if d_s >= today_iso:
+                continue
+            kwh = daily_by_plant[label].get(d_s)
+            if kwh is None:
+                continue
+            exp_kwh = (daily_irrad.get(d_s, 0.0) * cap * 0.78) if (cap and cap > 0) else None
+            ref_kwh = daily_by_plant.get(ref_label or "", {}).get(d_s)
+            if (exp_kwh and exp_kwh >= 3.0 and kwh < exp_kwh * 0.65) or (ref_kwh and ref_kwh >= 5.0 and label != ref_label and kwh < ref_kwh * 0.55):
+                flagged_days.append(d_s)
+        for d_s in flagged_days[-4:]:
+            fc_key = f"fault-hist-clean:{acc_cfg.id}:{sn}:{d_s}"
+            evs = _get_cached(fc_key, ttl=86400, force_refresh=refresh)
+            if evs is None:
+                try:
+                    raw_faults = FoxESSClient(api_key=acc_cfg.api_key, base_url=acc_cfg.base_url).get_fault_history(sn, d_s)
+                    recs = raw_faults.get("faults") if isinstance(raw_faults, dict) else []
+                    evs = []
+                    seen_codes: set[str] = set()
+                    for item in recs or []:
+                        if not isinstance(item, dict):
+                            continue
+                        code = str(item.get("faultCode") or "").strip()
+                        msg = str(item.get("faultMessage") or "Inverter fault").strip()
+                        key_cm = f"{code}:{msg}"
+                        if key_cm in seen_codes:
+                            continue
+                        seen_codes.add(key_cm)
+                        evs.append({"code": code, "message": msg})
+                except Exception:
+                    evs = []
+                _set_cached(fc_key, evs)
+            if evs:
+                faults_by_plant_day.setdefault(label, {})[d_s] = evs
+
     ref_name = name_by_id.get(reference_id or "") or next(iter(name_by_id.values()), None)
     raw_logs = list_cleaning_logs()
     filtered_logs = [
@@ -1804,11 +1802,15 @@ def get_cleaning_tracker(
         max_days=days,
         plant_weather_map=plant_weather_map,
         now_ist=now_local,
+        faults_by_plant_day=faults_by_plant_day,
     )
 
 
 @app.post("/api/cleaning")
 def add_cleaning_entry(payload: CleaningLogPayload) -> dict[str, Any]:
+    acc = get_account_or_404(payload.accountId)
+    if not acc.can_edit:
+        raise HTTPException(status_code=403, detail="Comparison plants are read-only. Only the plant owner can log washes.")
     today_str = datetime.now(SOLAR_TIMEZONE).date().isoformat()
     try:
         parsed_date = datetime.strptime(payload.cleanedDate.strip()[:10], "%Y-%m-%d").date().isoformat()
@@ -1819,16 +1821,16 @@ def add_cleaning_entry(payload: CleaningLogPayload) -> dict[str, Any]:
     try:
         created = create_cleaning_log(payload.accountId, parsed_date, payload.note)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    _clear_cache()
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    _clear_all_caches()
     return created
 
 
 @app.delete("/api/cleaning/{log_id}")
 def remove_cleaning_entry(log_id: str) -> dict[str, Any]:
     if not delete_cleaning_log(log_id):
-        raise HTTPException(status_code=404, detail="Cleaning log entry not found.")
-    _clear_cache()
+        raise HTTPException(status_code=404, detail="Cleaning log entry not found or you do not have edit access.")
+    _clear_all_caches()
     return {"deleted": True, "id": log_id}
 
 
@@ -1913,6 +1915,7 @@ def _build_diagnostics_payload(
             "id": acc_id,
             "name": acc_name,
             "dcCapacityKwp": dc_cap,
+            "dcCapacitySource": acc_snap.get("dcCapacitySource"),
             "arraySpec": acc_snap.get("arraySpec"),
             "siteMeta": acc_snap.get("siteMeta"),
             "inverterCapacityKw": inv_cap,

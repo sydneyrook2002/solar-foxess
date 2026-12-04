@@ -30,39 +30,19 @@ export function getAuthSession() {
   return fetchJson('/api/auth/session');
 }
 
-export function loginDashboard(username, password, remember = true) {
-  return jsonRequest('/api/auth/login', 'POST', { username, password, remember });
-}
-
-export function loginDashboardWithFoxess(username, password, remember = true) {
-  return jsonRequest('/api/auth/foxess', 'POST', { username, password, remember });
-}
-
-export function setupDashboardAccount(username, password, remember = true) {
-  return jsonRequest('/api/auth/setup', 'POST', { username, password, remember });
-}
-
-export function requestAccountLink(purpose, email) {
-  return jsonRequest(`/api/auth/${purpose}`, 'POST', { email });
-}
-
-export function completeAccountLink(purpose, token, password) {
-  return jsonRequest(`/api/auth/${purpose}/complete`, 'POST', { token, password });
+export function loginDashboardWithFoxess(username, password, remember = true, createIfMissing = false) {
+  return jsonRequest('/api/auth/foxess', 'POST', { username, password, remember, createIfMissing });
 }
 
 export function logoutDashboard() {
   return jsonRequest('/api/auth/logout', 'POST', {});
 }
 
-export function updateDashboardCredentials(payload) {
-  return jsonRequest('/api/auth/credentials', 'PUT', payload);
-}
-
 export function testAccountConnection(apiKey, baseUrl = 'https://www.foxesscloud.com') {
   return jsonRequest('/api/accounts/test', 'POST', { apiKey, baseUrl });
 }
 
-export function loginWithFoxess({ username, password, baseUrl = 'https://www.foxesscloud.com', createIfMissing = true }) {
+export function loginWithFoxess({ username, password, baseUrl = 'https://www.foxesscloud.com', createIfMissing = false }) {
   return jsonRequest('/api/accounts/foxess-login', 'POST', {
     username,
     password,

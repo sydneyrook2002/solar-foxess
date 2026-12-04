@@ -28,6 +28,12 @@ export function analyzePlantPeriods(rows, now) {
   let possible = 0;
   let first = null;
   let last = null;
+  const pairs = [];
+  const intervalEnergy = (a, b, start, stop) => {
+    const slope = (b.power - a.power) / (b.time - a.time);
+    const middle = (start + stop) / 2;
+    return (a.power + slope * (middle - a.time)) * (stop - start) / HOUR;
+  };
   for (const [index, sample] of today) {
     const next = today.get(index + 1);
     if (!next || next.time - sample.time > sampleInterval * 1.5) continue;
@@ -35,13 +41,68 @@ export function analyzePlantPeriods(rows, now) {
     const prior = yesterday.get(index);
     const priorNext = yesterday.get(index + 1);
     if (!prior || !priorNext || priorNext.time - prior.time > sampleInterval * 1.5) continue;
+    const start = Math.max(sample.time, prior.time + DAY);
+    const stop = Math.min(next.time, priorNext.time + DAY);
+    if (stop <= start) continue;
+    const currentEnergy = intervalEnergy(sample, next, start, stop);
+    const priorEnergy = intervalEnergy(prior, priorNext, start - DAY, stop - DAY);
     intervals++;
-    first ??= sample.time;
-    last = next.time;
-    todayKwh += (sample.power + next.power) / 2 * sampleInterval / HOUR;
-    yesterdayKwh += (prior.power + priorNext.power) / 2 * sampleInterval / HOUR;
+    first ??= start;
+    last = stop;
+    pairs.push({
+      today: [start, stop],
+      yesterday: [start - DAY, stop - DAY],
+      todayKwh: currentEnergy,
+      yesterdayKwh: priorEnergy,
+    });
+    todayKwh += currentEnergy;
+    yesterdayKwh += priorEnergy;
   }
-  return intervals >= 3 ? { todayKwh, yesterdayKwh, intervals, possible, first, last } : null;
+  return intervals >= 3 ? { todayKwh, yesterdayKwh, intervals, possible, first, last, pairs } : null;
+}
+
+export function compareWeatherPacing(match, todayWeather, yesterdayWeather) {
+  if (!match?.pairs?.length || !todayWeather?.available || !yesterdayWeather?.available ||
+    todayWeather.tiltedPlane !== yesterdayWeather.tiltedPlane) return null;
+
+  // Open-Meteo values represent the preceding interval. Apportion each interval
+  // by overlap so the model and inverter energy use the same observed windows.
+  const referencePr = yesterdayWeather.expectedPrFactor ?? 0.78;
+  const binsFor = (weather) => (weather.expectedSeries?.length ? weather.expectedSeries : weather.hourly || [])
+    .map((row) => {
+      const timestamp = new Date((row.isoTime || row.isoHour || '').replace(' ', 'T') + ':00+05:30').getTime();
+      return {
+        end: timestamp,
+        start: timestamp - (row.resolution === '15m' ? HOUR / 4 : HOUR),
+        power: row.expectedKw == null ? null : row.expectedKw * referencePr / (weather.expectedPrFactor ?? 0.78),
+      };
+    })
+    .filter((row) => Number.isFinite(row.end) && Number.isFinite(row.power) && row.power >= 0);
+  const expectedEnergy = ([start, end], bins) => {
+    let covered = 0;
+    let energy = 0;
+    for (const bin of bins) {
+      const overlap = Math.min(end, bin.end) - Math.max(start, bin.start);
+      if (overlap <= 0) continue;
+      covered += overlap;
+      energy += bin.power * overlap / HOUR;
+    }
+    return covered === end - start ? energy : null;
+  };
+  const today = binsFor(todayWeather);
+  const yesterday = binsFor(yesterdayWeather);
+  const result = { todayKwh: 0, yesterdayKwh: 0, todayExpected: 0, yesterdayExpected: 0, intervals: 0 };
+  for (const pair of match.pairs) {
+    const todayExpected = expectedEnergy(pair.today, today);
+    const yesterdayExpected = expectedEnergy(pair.yesterday, yesterday);
+    if (todayExpected === null || yesterdayExpected === null) continue;
+    result.todayKwh += pair.todayKwh;
+    result.yesterdayKwh += pair.yesterdayKwh;
+    result.todayExpected += todayExpected;
+    result.yesterdayExpected += yesterdayExpected;
+    result.intervals++;
+  }
+  return result.intervals >= 3 && result.todayExpected >= .1 && result.yesterdayExpected >= .1 ? result : null;
 }
 
 export function summarizeSeries(rows, reader) {
@@ -121,7 +182,7 @@ function classifyZeroCause({ minGridVolt, maxGridVolt, peakPvPower, peakPvVolt }
   if (maxGridVolt !== null && maxGridVolt >= 244) {
     return {
       causeKey: 'overvoltage',
-      label: 'High grid voltage / protection trip',
+      label: 'High grid voltage; possible protection trip',
       detail: `Panels stayed live (${peakPvVolt != null ? `${peakPvVolt.toFixed(0)} V DC` : 'sunlit'}), while grid voltage reached ${maxGridVolt.toFixed(1)} V.`,
     };
   }
@@ -195,6 +256,21 @@ export function analyzePlantWindow(rows, begin, end, guide = 245, batteryFree = 
     const dcDrop = priorPV !== null && nextPV !== null ? priorPV - nextPV : null;
     return { row, previous, acDrop: before - after, dcDrop, priorPV };
   }, null);
+  if (largestDrop) {
+    const start = largestDrop.row.timestamp;
+    let lastTime = start;
+    for (const sample of daylight) {
+      if (sample.timestamp <= start) continue;
+      if (sample.timestamp - lastTime > sampleInterval * 1.5 || acPower(sample) == null) break;
+      if (acPower(sample) >= acPower(largestDrop.previous) - largestDrop.acDrop * 0.1) {
+        largestDrop.recovery = sample.timestamp;
+        break;
+      }
+      lastTime = sample.timestamp;
+    }
+    largestDrop.observedThrough = largestDrop.recovery ?? lastTime;
+    largestDrop.observedMinutes = Math.round((largestDrop.observedThrough - start) / 60_000);
+  }
 
   // Energy & conversion efficiency across window intervals
   let dcKwh = 0;

@@ -71,15 +71,18 @@ class FoxESSClient:
             raise FoxESSError("FoxESS requests are paused after rate limiting. Try again later.")
         url = f"{self.base_url}{path}"
         headers = self._build_headers(path)
-        response = self._session.request(
-            method=method,
-            url=url,
-            headers=headers,
-            params=params,
-            json=json_body,
-            timeout=self.timeout,
-            allow_redirects=False,
-        )
+        try:
+            response = self._session.request(
+                method=method,
+                url=url,
+                headers=headers,
+                params=params,
+                json=json_body,
+                timeout=self.timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException:
+            raise FoxESSError("FoxESS could not be reached. Try again later.", status_code=502) from None
         if response.status_code == 429:
             retry_after = response.headers.get("Retry-After", "")
             try:
@@ -98,8 +101,14 @@ class FoxESSClient:
             )
         if 300 <= response.status_code < 400:
             raise FoxESSError("FoxESS redirected this API request. Check the configured region.")
-        response.raise_for_status()
-        payload = response.json()
+        if response.status_code >= 400:
+            raise FoxESSError(f"FoxESS returned HTTP {response.status_code}.", status_code=502)
+        try:
+            payload = response.json()
+        except ValueError:
+            raise FoxESSError("FoxESS returned an unreadable response.", status_code=502) from None
+        if not isinstance(payload, dict):
+            raise FoxESSError("FoxESS returned an unexpected response.", status_code=502)
 
         errno = payload.get("errno")
         if str(errno) == "40400":

@@ -60,9 +60,19 @@ class StoredAccount:
     sort_order: int = 0
     array_spec: str | None = None
     site_meta: dict[str, Any] | None = None
+    owner_workspace_id: str = OWNER_WORKSPACE
+    primary_sn: str | None = None
+    access_role: str = "owner"
+    is_primary: bool = False
+
+    @property
+    def can_edit(self) -> bool:
+        return self.access_role == "owner"
 
     @property
     def key_preview(self) -> str:
+        if not self.can_edit:
+            return "Shared (read-only)"
         if len(self.api_key) <= 6:
             return "****"
         return f"{self.api_key[:4]}...{self.api_key[-4:]}"
@@ -291,6 +301,12 @@ def init_storage() -> None:
             _schema_ready = True
 
 
+def check_storage() -> None:
+    init_storage()
+    with closing(_connect()) as conn:
+        conn.execute("SELECT 1").fetchone()
+
+
 def _initialize_storage() -> None:
     """Create tables if missing and seed from .env/config env when empty."""
     load_project_env()
@@ -318,6 +334,7 @@ def _initialize_storage() -> None:
             cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS array_spec TEXT")
             cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS site_meta TEXT")
             cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'owner'")
+            cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS primary_sn TEXT")
         else:
             cur.execute("PRAGMA table_info(accounts)")
             cols = {r["name"] for r in cur.fetchall()}
@@ -327,7 +344,27 @@ def _initialize_storage() -> None:
                 cur.execute("ALTER TABLE accounts ADD COLUMN site_meta TEXT")
             if "workspace_id" not in cols:
                 cur.execute("ALTER TABLE accounts ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'owner'")
+            if "primary_sn" not in cols:
+                cur.execute("ALTER TABLE accounts ADD COLUMN primary_sn TEXT")
         cur.execute("CREATE INDEX IF NOT EXISTS accounts_workspace_idx ON accounts (workspace_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS accounts_primary_sn_idx ON accounts (primary_sn)")
+        cur.execute("""CREATE TABLE IF NOT EXISTS plant_share_invites (
+            digest TEXT PRIMARY KEY, account_id TEXT NOT NULL, owner_scope TEXT NOT NULL,
+            expires_at BIGINT NOT NULL
+        )""")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_plant_links (
+                workspace_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'viewer',
+                alias_name TEXT,
+                is_primary INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (workspace_id, account_id)
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS user_plant_links_acc_idx ON user_plant_links (account_id)")
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -350,8 +387,15 @@ def _initialize_storage() -> None:
             PRIMARY KEY (workspace_id, key)
         )""")
         cur.execute("""CREATE TABLE IF NOT EXISTS workspace_users (
-            id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL
+            id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+            auth_source TEXT NOT NULL DEFAULT 'local'
         )""")
+        if mode == "postgres":
+            cur.execute("ALTER TABLE workspace_users ADD COLUMN IF NOT EXISTS auth_source TEXT NOT NULL DEFAULT 'local'")
+        else:
+            cur.execute("PRAGMA table_info(workspace_users)")
+            if "auth_source" not in {row["name"] for row in cur.fetchall()}:
+                cur.execute("ALTER TABLE workspace_users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'")
         cur.execute("""CREATE TABLE IF NOT EXISTS workspace_email_tokens (
             digest TEXT PRIMARY KEY, purpose TEXT NOT NULL, email TEXT NOT NULL,
             expires_at BIGINT NOT NULL
@@ -403,21 +447,6 @@ def _initialize_storage() -> None:
                 cur.execute(
                     f"INSERT OR IGNORE INTO settings (key, value) VALUES ({ph}, {ph})",
                     ("seeded_known_site_meta_v1", "1"),
-                )
-
-        # Seed initial dashboard user if SOLAR_WEB_PASSWORD is configured and users table is empty
-        env_pass = os.getenv("SOLAR_WEB_PASSWORD", "").strip()
-        env_user = (os.getenv("SOLAR_WEB_USERNAME", "solar").strip() or "solar").lower()
-        if env_pass:
-            cur.execute("SELECT COUNT(*) AS cnt FROM users")
-            u_row = cur.fetchone()
-            u_count = u_row["cnt"] if isinstance(u_row, dict) else u_row[0]
-            if u_count == 0:
-                ph = _placeholder(mode)
-                now_iso = datetime.now(timezone.utc).isoformat()
-                cur.execute(
-                    f"INSERT INTO users (username, password_hash, updated_at) VALUES ({ph}, {ph}, {ph})",
-                    (env_user, _hash_password(env_pass), now_iso),
                 )
 
         if mode == "sqlite":
@@ -574,30 +603,299 @@ def _seed_from_env(cur: Any, mode: str) -> None:
             )
 
 
+def _upsert_plant_link(
+    cur,
+    mode: str,
+    scope: str,
+    account_id: str,
+    *,
+    role: str,
+    alias_name: str | None = None,
+    is_primary: bool = False,
+    sort_order: int = 0,
+) -> None:
+    ph = _placeholder(mode)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    prim_int = 1 if is_primary else 0
+    if mode == "postgres":
+        cur.execute(
+            f"""
+            INSERT INTO user_plant_links (workspace_id, account_id, role, alias_name, is_primary, sort_order, created_at)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            ON CONFLICT (workspace_id, account_id) DO UPDATE SET
+                role = CASE WHEN EXCLUDED.role = 'owner' THEN 'owner' ELSE user_plant_links.role END,
+                alias_name = COALESCE(EXCLUDED.alias_name, user_plant_links.alias_name),
+                is_primary = GREATEST(user_plant_links.is_primary, EXCLUDED.is_primary)
+            """,
+            (scope, account_id, role, alias_name, prim_int, sort_order, now_iso),
+        )
+    else:
+        cur.execute(
+            f"""
+            INSERT OR IGNORE INTO user_plant_links (workspace_id, account_id, role, alias_name, is_primary, sort_order, created_at)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            """,
+            (scope, account_id, role, alias_name, prim_int, sort_order, now_iso),
+        )
+        if role == "owner" or is_primary or alias_name is not None:
+            cur.execute(
+                f"""
+                UPDATE user_plant_links
+                SET role = CASE WHEN {ph} = 'owner' THEN 'owner' ELSE role END,
+                    alias_name = COALESCE({ph}, alias_name),
+                    is_primary = MAX(is_primary, {ph})
+                WHERE workspace_id = {ph} AND account_id = {ph}
+                """,
+                (role, alias_name, prim_int, scope, account_id),
+            )
+
+
+def _sync_missing_owner_links(cur, mode: str, scope: str) -> None:
+    ph = _placeholder(mode)
+    cur.execute(
+        f"""
+        SELECT id, sort_order, created_at
+        FROM accounts
+        WHERE workspace_id = {ph}
+          AND NOT EXISTS (
+              SELECT 1 FROM user_plant_links l WHERE l.workspace_id = {ph} AND l.account_id = accounts.id
+          )
+        ORDER BY sort_order ASC, created_at ASC
+        """,
+        (scope, scope),
+    )
+    missing = cur.fetchall()
+    for idx, row in enumerate(missing):
+        _upsert_plant_link(
+            cur,
+            mode,
+            scope,
+            row["id"],
+            role="owner",
+            is_primary=(idx == 0 and int(row["sort_order"] or 0) <= 1),
+            sort_order=int(row["sort_order"] or idx + 1),
+        )
+
+
 def list_stored_accounts() -> list[StoredAccount]:
     init_storage()
-    ph = _placeholder(get_storage_mode())
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    scope = workspace_id.get()
     conn = _connect()
     try:
         cur = conn.cursor()
+        _sync_missing_owner_links(cur, mode, scope)
         cur.execute(
-            f"SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec, site_meta FROM accounts WHERE workspace_id = {ph} ORDER BY sort_order ASC, created_at ASC",
-            (workspace_id.get(),),
+            f"""
+            SELECT a.id, a.name, a.api_key, a.base_url, a.dc_capacity_kwp, a.sort_order,
+                   a.array_spec, a.site_meta, a.workspace_id AS owner_workspace_id, a.primary_sn,
+                   l.role AS link_role, l.alias_name, l.is_primary, l.sort_order AS link_order
+            FROM accounts a
+            JOIN user_plant_links l ON l.account_id = a.id
+            WHERE l.workspace_id = {ph}
+            ORDER BY l.is_primary DESC, CASE WHEN a.workspace_id = {ph} THEN 0 ELSE 1 END,
+                     l.sort_order ASC, a.sort_order ASC, a.created_at ASC
+            """,
+            (scope, scope),
         )
         rows = cur.fetchall()
+        if mode == "sqlite":
+            conn.commit()
         return [
             StoredAccount(
                 id=r["id"],
-                name=r["name"],
+                name=(r["alias_name"] or r["name"]) if r["owner_workspace_id"] != scope else r["name"],
                 api_key=r["api_key"],
                 base_url=r["base_url"],
                 dc_capacity_kwp=r["dc_capacity_kwp"],
-                sort_order=r["sort_order"],
+                sort_order=int(r["link_order"] or r["sort_order"] or 0),
                 array_spec=r["array_spec"],
                 site_meta=normalize_site_meta(r["site_meta"]),
+                owner_workspace_id=r["owner_workspace_id"],
+                primary_sn=r["primary_sn"],
+                access_role="owner" if r["owner_workspace_id"] == scope else (r["link_role"] or "viewer"),
+                is_primary=bool(r["is_primary"]),
             )
             for r in rows
         ]
+    finally:
+        conn.close()
+
+
+def update_account_primary_sn(account_id: str, primary_sn: str | None) -> None:
+    clean_sn = (primary_sn or "").strip()
+    if not clean_sn:
+        return
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            f"UPDATE accounts SET primary_sn = {ph} WHERE id = {ph} AND (primary_sn IS NULL OR primary_sn = '')",
+            (clean_sn, account_id),
+        )
+        if mode == "sqlite":
+            conn.commit()
+
+
+def create_or_link_stored_account(
+    name: str,
+    api_key: str,
+    base_url: str = "https://www.foxesscloud.com",
+    dc_capacity_kwp: float | None = None,
+    array_spec: str | None = None,
+    site_meta: dict[str, Any] | None = None,
+    *,
+    primary_sn: str | None = None,
+    for_comparison: bool = False,
+    is_primary: bool = False,
+    claim_by_sn: bool = False,
+) -> StoredAccount:
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    scope = workspace_id.get()
+    clean_name = name.strip()
+    clean_key = api_key.strip()
+    clean_url = base_url.strip().rstrip("/") or "https://www.foxesscloud.com"
+    clean_sn = (primary_sn or "").strip() or None
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    conn = _connect()
+    try:
+        if mode == "postgres":
+            conn.autocommit = False
+        cur = conn.cursor()
+        if mode == "postgres" and clean_sn:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (clean_sn,))
+        existing = None
+        if clean_sn and (for_comparison or claim_by_sn):
+            cur.execute(
+                f"SELECT * FROM accounts WHERE primary_sn = {ph} ORDER BY created_at ASC LIMIT 1",
+                (clean_sn,),
+            )
+            existing = cur.fetchone()
+        if not existing:
+            cur.execute(
+                f"SELECT * FROM accounts WHERE api_key = {ph} ORDER BY created_at ASC LIMIT 1",
+                (clean_key,),
+            )
+            existing = cur.fetchone()
+
+        if existing:
+            acc_id = existing["id"]
+            owner_ws = existing["workspace_id"]
+            should_claim = claim_by_sn and (owner_ws == OWNER_WORKSPACE or owner_ws.startswith("unclaimed:") or owner_ws == scope)
+            if should_claim and owner_ws != scope:
+                if owner_ws == OWNER_WORKSPACE:
+                    _upsert_plant_link(
+                        cur,
+                        mode,
+                        OWNER_WORKSPACE,
+                        acc_id,
+                        role="viewer",
+                        is_primary=False,
+                        sort_order=int(existing["sort_order"] or 0),
+                    )
+                    cur.execute(
+                        f"UPDATE user_plant_links SET role = 'viewer', is_primary = 0 WHERE workspace_id = {ph} AND account_id = {ph}",
+                        (OWNER_WORKSPACE, acc_id),
+                    )
+                cur.execute(
+                    f"UPDATE accounts SET workspace_id = {ph}, api_key = {ph} WHERE id = {ph}",
+                    (scope, clean_key, acc_id),
+                )
+                owner_ws = scope
+            elif owner_ws == scope and clean_key and existing["api_key"] != clean_key:
+                cur.execute(f"UPDATE accounts SET api_key = {ph} WHERE id = {ph}", (clean_key, acc_id))
+
+            if clean_sn and not existing["primary_sn"]:
+                cur.execute(f"UPDATE accounts SET primary_sn = {ph} WHERE id = {ph}", (clean_sn, acc_id))
+
+            cur.execute(f"SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM user_plant_links WHERE workspace_id = {ph}", (scope,))
+            ord_row = cur.fetchone()
+            next_link_ord = int((ord_row["max_ord"] if isinstance(ord_row, dict) else ord_row[0]) or 0) + 1
+            role = "owner" if owner_ws == scope else "viewer"
+            alias = clean_name if (role == "viewer" and clean_name and clean_name != existing["name"]) else None
+            _upsert_plant_link(
+                cur,
+                mode,
+                scope,
+                acc_id,
+                role=role,
+                alias_name=alias,
+                is_primary=is_primary and role == "owner",
+                sort_order=next_link_ord,
+            )
+            conn.commit()
+            return StoredAccount(
+                id=acc_id,
+                name=alias or existing["name"],
+                api_key=existing["api_key"],
+                base_url=existing["base_url"],
+                dc_capacity_kwp=existing["dc_capacity_kwp"],
+                sort_order=next_link_ord,
+                array_spec=existing["array_spec"],
+                site_meta=normalize_site_meta(existing["site_meta"]),
+                owner_workspace_id=owner_ws,
+                primary_sn=clean_sn or existing["primary_sn"],
+                access_role=role,
+                is_primary=is_primary and role == "owner",
+            )
+
+        cur.execute("SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM accounts")
+        row = cur.fetchone()
+        next_order = int((row["max_ord"] if isinstance(row, dict) else row[0]) or 0) + 1
+        acc_id = f"plant-{uuid.uuid4().hex[:8]}"
+        clean_meta = normalize_site_meta(site_meta) if not for_comparison else None
+        site_json = json.dumps(clean_meta, separators=(",", ":")) if clean_meta else None
+        clean_spec = None if for_comparison else ((array_spec.strip() if array_spec and array_spec.strip() else None) or format_array_spec(clean_meta))
+        eff_dc = dc_capacity_kwp
+        if eff_dc is None and clean_meta and clean_meta.get("panelCount") and clean_meta.get("panelWatts"):
+            eff_dc = round((clean_meta["panelCount"] * clean_meta["panelWatts"]) / 1000.0, 2)
+        owner_ws = (
+            f"unclaimed:{clean_sn or uuid.uuid4().hex[:8]}"
+            if for_comparison
+            else scope
+        )
+        link_role = "viewer" if for_comparison else "owner"
+
+        cur.execute(
+            f"""
+            INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at, array_spec, site_meta, workspace_id, primary_sn)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            """,
+            (acc_id, clean_name, clean_key, clean_url, eff_dc, next_order, now_iso, clean_spec, site_json, owner_ws, clean_sn),
+        )
+        cur.execute(f"SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM user_plant_links WHERE workspace_id = {ph}", (scope,))
+        ord_row = cur.fetchone()
+        link_ord = int((ord_row["max_ord"] if isinstance(ord_row, dict) else ord_row[0]) or 0) + 1
+        _upsert_plant_link(
+            cur,
+            mode,
+            scope,
+            acc_id,
+            role=link_role,
+            is_primary=is_primary and link_role == "owner",
+            sort_order=link_ord,
+        )
+        conn.commit()
+        return StoredAccount(
+            id=acc_id,
+            name=clean_name,
+            api_key=clean_key,
+            base_url=clean_url,
+            dc_capacity_kwp=eff_dc,
+            sort_order=link_ord,
+            array_spec=clean_spec,
+            site_meta=clean_meta,
+            owner_workspace_id=owner_ws,
+            primary_sn=clean_sn,
+            access_role=link_role,
+            is_primary=is_primary and link_role == "owner",
+        )
     finally:
         conn.close()
 
@@ -610,45 +908,14 @@ def create_stored_account(
     array_spec: str | None = None,
     site_meta: dict[str, Any] | None = None,
 ) -> StoredAccount:
-    init_storage()
-    mode = get_storage_mode()
-    ph = _placeholder(mode)
-    conn = _connect()
-    try:
-        cur = conn.cursor()
-        cur.execute(f"SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM accounts WHERE workspace_id = {ph}", (workspace_id.get(),))
-        row = cur.fetchone()
-        next_order = int((row["max_ord"] if isinstance(row, dict) else row[0]) or 0) + 1
-        acc_id = f"plant-{uuid.uuid4().hex[:8]}"
-        now_iso = datetime.now(timezone.utc).isoformat()
-        clean_url = base_url.strip().rstrip("/") or "https://www.foxesscloud.com"
-        clean_meta = normalize_site_meta(site_meta)
-        site_json = json.dumps(clean_meta, separators=(",", ":")) if clean_meta else None
-        clean_spec = (array_spec.strip() if array_spec and array_spec.strip() else None) or format_array_spec(clean_meta)
-        eff_dc = dc_capacity_kwp
-        if eff_dc is None and clean_meta and clean_meta.get("panelCount") and clean_meta.get("panelWatts"):
-            eff_dc = round((clean_meta["panelCount"] * clean_meta["panelWatts"]) / 1000.0, 2)
-        cur.execute(
-            f"""
-            INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at, array_spec, site_meta, workspace_id)
-            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
-            """,
-            (acc_id, name.strip(), api_key.strip(), clean_url, eff_dc, next_order, now_iso, clean_spec, site_json, workspace_id.get()),
-        )
-        if mode == "sqlite":
-            conn.commit()
-        return StoredAccount(
-            id=acc_id,
-            name=name.strip(),
-            api_key=api_key.strip(),
-            base_url=clean_url,
-            dc_capacity_kwp=eff_dc,
-            sort_order=next_order,
-            array_spec=clean_spec,
-            site_meta=clean_meta,
-        )
-    finally:
-        conn.close()
+    return create_or_link_stored_account(
+        name=name,
+        api_key=api_key,
+        base_url=base_url,
+        dc_capacity_kwp=dc_capacity_kwp,
+        array_spec=array_spec,
+        site_meta=site_meta,
+    )
 
 
 def update_stored_account(
@@ -725,27 +992,40 @@ def update_stored_account(
             sort_order=existing["sort_order"],
             array_spec=new_spec,
             site_meta=new_meta,
+            owner_workspace_id=workspace_id.get(),
+            access_role="owner",
         )
     finally:
         conn.close()
 
 
-def delete_stored_account(account_id: str) -> bool:
+def delete_or_unlink_stored_account(account_id: str) -> str | None:
+    """Owner deletes canonical plant + links/logs; comparison viewer only unlinks their view."""
     init_storage()
     mode = get_storage_mode()
     ph = _placeholder(mode)
+    scope = workspace_id.get()
     conn = _connect()
     try:
+        if mode == "postgres":
+            conn.autocommit = False
         cur = conn.cursor()
-        cur.execute(f"DELETE FROM accounts WHERE id = {ph} AND workspace_id = {ph}", (account_id, workspace_id.get()))
-        deleted = cur.rowcount > 0
-        if deleted:
-            cur.execute(f"DELETE FROM cleaning_logs WHERE account_id = {ph} AND workspace_id = {ph}", (account_id, workspace_id.get()))
-        if mode == "sqlite":
+        cur.execute(f"DELETE FROM accounts WHERE id = {ph} AND workspace_id = {ph}", (account_id, scope))
+        if cur.rowcount > 0:
+            cur.execute(f"DELETE FROM user_plant_links WHERE account_id = {ph}", (account_id,))
+            cur.execute(f"DELETE FROM cleaning_logs WHERE account_id = {ph}", (account_id,))
             conn.commit()
-        return deleted
+            return "deleted"
+        cur.execute(f"DELETE FROM user_plant_links WHERE workspace_id = {ph} AND account_id = {ph}", (scope, account_id))
+        unlinked = cur.rowcount > 0
+        conn.commit()
+        return "unlinked" if unlinked else None
     finally:
         conn.close()
+
+
+def delete_stored_account(account_id: str) -> bool:
+    return delete_or_unlink_stored_account(account_id) is not None
 
 
 def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
@@ -755,26 +1035,31 @@ def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
     scope = workspace_id.get()
     with closing(_connect()) as conn:
         cur = conn.cursor()
+        _sync_missing_owner_links(cur, mode, scope)
         if account_id:
             cur.execute(
                 f"""
-                SELECT id, account_id, cleaned_date, note, created_at
-                FROM cleaning_logs
-                WHERE workspace_id = {ph} AND account_id = {ph}
-                ORDER BY cleaned_date DESC, created_at DESC
+                SELECT c.id, c.account_id, c.cleaned_date, c.note, c.created_at
+                FROM cleaning_logs c
+                JOIN user_plant_links l ON l.account_id = c.account_id AND l.workspace_id = {ph}
+                WHERE c.account_id = {ph}
+                ORDER BY c.cleaned_date DESC, c.created_at DESC
                 """,
                 (scope, account_id),
             )
         else:
             cur.execute(
                 f"""
-                SELECT id, account_id, cleaned_date, note, created_at
-                FROM cleaning_logs
-                WHERE workspace_id = {ph}
-                ORDER BY cleaned_date DESC, created_at DESC
+                SELECT c.id, c.account_id, c.cleaned_date, c.note, c.created_at
+                FROM cleaning_logs c
+                JOIN user_plant_links l ON l.account_id = c.account_id AND l.workspace_id = {ph}
+                ORDER BY c.cleaned_date DESC, c.created_at DESC
                 """,
                 (scope,),
             )
+        rows = cur.fetchall()
+        if mode == "sqlite":
+            conn.commit()
         return [
             {
                 "id": r["id"],
@@ -783,7 +1068,7 @@ def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
                 "note": r["note"],
                 "createdAt": r["created_at"],
             }
-            for r in cur.fetchall()
+            for r in rows
         ]
 
 
@@ -824,9 +1109,17 @@ def delete_cleaning_log(log_id: str) -> bool:
     init_storage()
     mode = get_storage_mode()
     ph = _placeholder(mode)
+    scope = workspace_id.get()
     with closing(_connect()) as conn:
         cur = conn.cursor()
-        cur.execute(f"DELETE FROM cleaning_logs WHERE id = {ph} AND workspace_id = {ph}", (log_id, workspace_id.get()))
+        cur.execute(
+            f"""
+            DELETE FROM cleaning_logs
+            WHERE id = {ph}
+              AND account_id IN (SELECT id FROM accounts WHERE workspace_id = {ph})
+            """,
+            (log_id, scope),
+        )
         deleted = cur.rowcount > 0
         if mode == "sqlite":
             conn.commit()
@@ -924,6 +1217,7 @@ def export_config_snapshot() -> dict[str, Any]:
                 "siteMeta": a.site_meta,
             }
             for a in accounts
+            if a.can_edit
         ],
     }
 
@@ -947,7 +1241,16 @@ def import_config_snapshot(payload: dict[str, Any], replace: bool = False) -> di
         conn = _connect()
         try:
             cur = conn.cursor()
-            cur.execute(f"DELETE FROM accounts WHERE workspace_id = {ph}", (workspace_id.get(),))
+            scope = workspace_id.get()
+            cur.execute(
+                f"DELETE FROM user_plant_links WHERE account_id IN (SELECT id FROM accounts WHERE workspace_id = {ph}) OR workspace_id = {ph}",
+                (scope, scope),
+            )
+            cur.execute(
+                f"DELETE FROM cleaning_logs WHERE account_id IN (SELECT id FROM accounts WHERE workspace_id = {ph})",
+                (scope,),
+            )
+            cur.execute(f"DELETE FROM accounts WHERE workspace_id = {ph}", (scope,))
             if mode == "sqlite":
                 conn.commit()
         finally:
@@ -974,38 +1277,6 @@ def import_config_snapshot(payload: dict[str, Any], replace: bool = False) -> di
     return {"added": added, "totalAccounts": len(list_stored_accounts())}
 
 
-def get_auth_user_count() -> int:
-    init_storage()
-    conn = _connect()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) AS cnt FROM users")
-        row = cur.fetchone()
-        return int(row["cnt"] if isinstance(row, dict) else row[0])
-    finally:
-        conn.close()
-
-
-def verify_user_credentials(username: str, password: str) -> str | None:
-    """Validate the existing owner dashboard login."""
-    clean_user = (username or "").strip().lower()
-    if not clean_user or not password:
-        return None
-    init_storage()
-    conn = _connect()
-    try:
-        cur = conn.cursor()
-        ph = _placeholder(get_storage_mode())
-        cur.execute(f"SELECT username, password_hash FROM users WHERE LOWER(username) = {ph}", (clean_user,))
-        row = cur.fetchone()
-        if row and _verify_password(password, row["password_hash"]):
-            return str(row["username"])
-    finally:
-        conn.close()
-
-    return None
-
-
 def get_login_record(username: str, scope: str | None = None):
     """Resolve a login and its workspace, optionally pinned to a signed session scope."""
     init_storage()
@@ -1014,13 +1285,13 @@ def get_login_record(username: str, scope: str | None = None):
         cur = conn.cursor()
         if scope in (None, OWNER_WORKSPACE):
             cur.execute(
-                f"SELECT username AS email, 'owner' AS id, password_hash FROM users WHERE LOWER(username) = {ph}",
+                f"SELECT username AS email, 'owner' AS id, password_hash, 'local' AS auth_source FROM users WHERE LOWER(username) = {ph}",
                 (username,),
             )
             owner = cur.fetchone()
             if owner or scope == OWNER_WORKSPACE:
                 return owner
-        cur.execute(f"SELECT id, email, password_hash FROM workspace_users WHERE email = {ph}", (username,))
+        cur.execute(f"SELECT id, email, password_hash, auth_source FROM workspace_users WHERE email = {ph}", (username,))
         member = cur.fetchone()
         return member if member and scope in (None, member["id"]) else None
 
@@ -1043,8 +1314,9 @@ def upsert_foxess_workspace_login(
     plant_name: str | None = None,
     base_url: str = "https://www.foxesscloud.com",
     dc_capacity_kwp: float | None = None,
+    primary_sn: str | None = None,
 ) -> dict[str, Any]:
-    """Create or update a FoxESS-backed workspace login and store its plant key if not yet saved."""
+    """Create or update a FoxESS-backed workspace login and claim/link its canonical plant."""
     clean_user = (username or "").strip().lower()
     if len(clean_user) < 2 or not password:
         raise ValueError("FoxESS username and password are required.")
@@ -1063,134 +1335,43 @@ def upsert_foxess_workspace_login(
         owner = cur.fetchone()
         if owner:
             if not _verify_password(password, owner["password_hash"]):
-                raise ValueError("This username is reserved for the owner login. Use Owner / Classic login.")
+                raise ValueError("This username belongs to the existing deployment owner. Sign in with the FoxCloud password you used before.")
             record = dict(owner)
         else:
             cur.execute(f"SELECT id, email, password_hash FROM workspace_users WHERE email = {ph}", (clean_user,))
             existing = cur.fetchone()
             if existing:
                 cur.execute(
-                    f"UPDATE workspace_users SET password_hash = {ph} WHERE id = {ph}",
+                    f"UPDATE workspace_users SET password_hash = {ph}, auth_source = 'foxess' WHERE id = {ph}",
                     (pw_hash, existing["id"]),
                 )
                 record = {"id": existing["id"], "email": existing["email"], "password_hash": pw_hash}
             else:
                 ws_id = uuid.uuid4().hex
                 cur.execute(
-                    f"INSERT INTO workspace_users (id, email, password_hash) VALUES ({ph}, {ph}, {ph})",
+                    f"INSERT INTO workspace_users (id, email, password_hash, auth_source) VALUES ({ph}, {ph}, {ph}, 'foxess')",
                     (ws_id, clean_user, pw_hash),
                 )
                 record = {"id": ws_id, "email": clean_user, "password_hash": pw_hash}
 
     scope_token = workspace_id.set(record["id"])
     try:
-        existing_accounts = list_stored_accounts()
-        if foxess_api_key and not any(a.api_key == foxess_api_key.strip() for a in existing_accounts):
+        if foxess_api_key:
             label = (plant_name or "").strip() or clean_user.split("@")[0] or "My FoxESS Plant"
-            create_stored_account(
+            create_or_link_stored_account(
                 name=label[:80],
                 api_key=foxess_api_key.strip(),
                 base_url=base_url,
                 dc_capacity_kwp=dc_capacity_kwp,
+                primary_sn=primary_sn,
+                for_comparison=False,
+                is_primary=True,
+                claim_by_sn=True,
             )
     finally:
         workspace_id.reset(scope_token)
 
     return record
-
-
-def set_workspace_password(scope: str, password: str) -> None:
-    ph = _placeholder(get_storage_mode())
-    with closing(_connect()) as conn:
-        conn.cursor().execute(f"UPDATE workspace_users SET password_hash = {ph} WHERE id = {ph}",
-                              (_hash_password(password), scope))
-        if get_storage_mode() == "sqlite":
-            conn.commit()
-
-
-def create_email_token(purpose: str, email: str) -> str:
-    init_storage()
-    ph = _placeholder(get_storage_mode())
-    token = secrets.token_urlsafe(32)
-    now = int(time.time())
-    with closing(_connect()) as conn:
-        cur = conn.cursor()
-        cur.execute(f"DELETE FROM workspace_email_tokens WHERE expires_at < {ph}", (now,))
-        cur.execute(
-            f"""INSERT INTO workspace_email_tokens (digest, purpose, email, expires_at)
-                VALUES ({ph}, {ph}, {ph}, {ph})""",
-            (hashlib.sha256(token.encode()).hexdigest(), purpose, email, now + 1800),
-        )
-        if get_storage_mode() == "sqlite":
-            conn.commit()
-    return token
-
-
-def redeem_email_token(purpose: str, token: str, password: str):
-    init_storage()
-    mode = get_storage_mode()
-    ph = _placeholder(mode)
-    with closing(_connect()) as conn, (conn.transaction() if mode == "postgres" else conn):
-        cur = conn.cursor()
-        cur.execute(
-            f"""DELETE FROM workspace_email_tokens WHERE digest = {ph} AND purpose = {ph} AND expires_at >= {ph}
-                RETURNING email""",
-            (hashlib.sha256(token.encode()).hexdigest(), purpose, int(time.time())),
-        )
-        row = cur.fetchone()
-        if not row:
-            return None
-        email = row["email"]
-        if purpose == "register":
-            cur.execute(f"SELECT 1 FROM users WHERE LOWER(username) = {ph}", (email,))
-            if cur.fetchone():
-                return None
-            cur.execute(
-                f"""INSERT INTO workspace_users (id, email, password_hash) VALUES ({ph}, {ph}, {ph})
-                    ON CONFLICT (email) DO NOTHING RETURNING id, email, password_hash""",
-                (uuid.uuid4().hex, email, _hash_password(password)),
-            )
-        else:
-            cur.execute(f"""UPDATE workspace_users SET password_hash = {ph} WHERE email = {ph}
-                RETURNING id, email, password_hash""", (_hash_password(password), email))
-        result = cur.fetchone()
-        if result:
-            cur.execute(f"DELETE FROM workspace_email_tokens WHERE purpose = {ph} AND email = {ph}", (purpose, email))
-        return result
-
-
-def upsert_user_credentials(username: str, password: str, *, first_owner: bool = False) -> str:
-    """Set the owner login atomically, optionally requiring an uninitialized owner."""
-    clean_user = (username or "").strip().lower()
-    if len(clean_user) < 2:
-        raise ValueError("Username must be at least 2 characters.")
-    if len(password or "") < 4:
-        raise ValueError("Password must be at least 4 characters.")
-
-    init_storage()
-    mode = get_storage_mode()
-    ph = _placeholder(mode)
-    now_iso = datetime.now(timezone.utc).isoformat()
-    pw_hash = _hash_password(password)
-    with closing(_connect()) as conn, (conn.transaction() if mode == "postgres" else conn):
-        cur = conn.cursor()
-        if mode == "postgres":
-            cur.execute("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
-        else:
-            cur.execute("BEGIN IMMEDIATE")
-        if first_owner:
-            cur.execute("SELECT 1 FROM users LIMIT 1")
-            if cur.fetchone():
-                raise ValueError("The owner login is already configured.")
-        cur.execute(f"SELECT 1 FROM workspace_users WHERE email = {ph}", (clean_user,))
-        if cur.fetchone():
-            raise ValueError("That username is in use.")
-        cur.execute("DELETE FROM users")
-        cur.execute(
-            f"INSERT INTO users (username, password_hash, updated_at) VALUES ({ph}, {ph}, {ph})",
-            (clean_user, pw_hash, now_iso),
-        )
-    return clean_user
 
 
 def export_vault_snapshot() -> dict[str, Any]:

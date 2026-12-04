@@ -7,11 +7,43 @@ import io
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from statistics import median
 from typing import Any
 
 SOLAR_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 BUCKET_MS = 5 * 60 * 1000
 EXPECTED_PR_FACTOR = 0.78
+
+
+def _fit_reference_pr(ratios: list[float]) -> tuple[float, int] | None:
+    usable = [value for value in ratios if .35 <= value <= 1.15]
+    if len(usable) < 5:
+        return None
+    middle = median(usable)
+    typical = [value for value in usable if abs(value - middle) <= middle * .25]
+    return (round(median(typical), 4), len(typical)) if len(typical) >= 5 else None
+
+
+def assess_plant_pr(weather: dict[str, Any], generation: dict[str, float], capacity: float) -> tuple[tuple[float, int] | None, dict[str, Any]]:
+    """Fit completed days and report which input limited calibration."""
+    days: dict[str, dict[int, float]] = {}
+    for row in weather.get("hours", []):
+        day, hour, value = row.get("date"), row.get("hour"), row.get("gtiWm2")
+        if row.get("tilted") is not False and isinstance(hour, int) and 5 <= hour <= 19 and isinstance(value, (int, float)) and math.isfinite(value):
+            days.setdefault(day, {})[hour] = max(0, value)
+    irradiation = {day: sum(hours.values()) / 1000 for day, hours in days.items() if len(hours) == 15}
+    paired = {day: energy for day, energy in generation.items() if day in irradiation and irradiation[day] >= 1.8}
+    fit = _fit_reference_pr([energy / (capacity * irradiation[day]) for day, energy in paired.items()]) if capacity > 0 else None
+    return fit, {
+        "generationDays": len(generation),
+        "completeIrradianceDays": len(irradiation),
+        "pairedDays": len(paired),
+        "status": "fitted" if fit else "insufficient-paired-data" if len(paired) < 5 else "inconsistent-days",
+    }
+
+
+def estimate_plant_pr(weather: dict[str, Any], generation: dict[str, float], capacity: float) -> tuple[float, int] | None:
+    return assess_plant_pr(weather, generation, capacity)[0]
 
 _CARDINAL_NAMES: dict[str, str] = {
     "N": "North",
@@ -177,6 +209,113 @@ def resolve_site_profile(site_meta: dict[str, Any] | None, array_spec: str | Non
     }
 
 
+def _build_wx_interp_points(weather_data: dict[str, Any] | None, use_tilted: bool) -> list[tuple[int, float]]:
+    """Build sorted (epoch_ms, irradiance_Wm2) midpoints from 15m (or 1h fallback) Open-Meteo data."""
+    if not weather_data:
+        return []
+    m15 = weather_data.get("minutely15") or []
+    rows = m15 if m15 else (weather_data.get("hours") or [])
+    shift_ms = 450_000 if m15 else 1_800_000
+    pts: list[tuple[int, float]] = []
+    for item in rows:
+        raw_t = item.get("isoTime") or item.get("isoHour")
+        if not raw_t or len(str(raw_t)) < 16:
+            continue
+        val = item.get("gtiWm2") if use_tilted else item.get("ghiWm2")
+        if val is None:
+            val = item.get("ghiWm2")
+        if val is None:
+            continue
+        try:
+            dt = datetime.fromisoformat(f"{str(raw_t)[:16].replace(' ', 'T')}:00").replace(tzinfo=SOLAR_TIMEZONE)
+        except ValueError:
+            continue
+        pts.append((int(dt.timestamp() * 1000) - shift_ms, max(0.0, float(val))))
+    pts.sort(key=lambda x: x[0])
+    return pts
+
+
+def _interp_irrad_at(wx_pts: list[tuple[int, float]], ts_ms: int) -> float | None:
+    if len(wx_pts) < 2 or ts_ms < wx_pts[0][0] or ts_ms > wx_pts[-1][0]:
+        return None
+    lo, hi = 0, len(wx_pts) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if wx_pts[mid][0] <= ts_ms:
+            lo = mid
+        else:
+            hi = mid
+    t0, v0 = wx_pts[lo]
+    t1, v1 = wx_pts[hi]
+    if t1 <= t0:
+        return v0
+    frac = (ts_ms - t0) / (t1 - t0)
+    return v0 + frac * (v1 - v0)
+
+
+def _compute_time_of_day_alignment(
+    weather_data: dict[str, Any] | None,
+    pts_ms_kw: list[tuple[int, float]],
+    dc_capacity_kwp: float | None,
+    use_tilted: bool,
+    expected_pr: float = EXPECTED_PR_FACTOR,
+) -> dict[str, Any]:
+    """Interpolate Open-Meteo irradiance onto exact FoxESS 5-min buckets and compute Morning/Midday/Afternoon averages."""
+    wx_pts = _build_wx_interp_points(weather_data, use_tilted)
+    if not wx_pts or not pts_ms_kw or not dc_capacity_kwp or dc_capacity_kwp <= 0:
+        return {"timeOfDay": [], "alignedSamples": 0, "bucketPearsonR": None}
+
+    segments = [
+        ("morning", "Morning", "06:00–10:30", 360, 630),
+        ("midday", "Midday", "10:30–14:30", 630, 870),
+        ("afternoon", "Afternoon / Eve", "14:30–18:30", 870, 1110),
+    ]
+    buckets: dict[str, dict[str, list[float]]] = {
+        key: {"actual": [], "expected": []} for key, *_ in segments
+    }
+    xs: list[float] = []
+    ys: list[float] = []
+    for ts_ms, actual_kw in pts_ms_kw:
+        irrad = _interp_irrad_at(wx_pts, ts_ms)
+        if irrad is None:
+            continue
+        dt_local = datetime.fromtimestamp(ts_ms / 1000.0, tz=SOLAR_TIMEZONE)
+        mins = dt_local.hour * 60 + dt_local.minute
+        if irrad >= 20:
+            xs.append(irrad)
+            ys.append(float(actual_kw))
+        exp_kw = dc_capacity_kwp * (irrad / 1000.0) * expected_pr
+        for key, _, _, lo_m, hi_m in segments:
+            if lo_m <= mins < hi_m and (irrad >= 30 or actual_kw >= 0.03):
+                buckets[key]["actual"].append(float(actual_kw))
+                buckets[key]["expected"].append(exp_kw)
+                break
+
+    tod_rows: list[dict[str, Any]] = []
+    for key, label, window_lbl, _, _ in segments:
+        acts = buckets[key]["actual"]
+        exps = buckets[key]["expected"]
+        if not acts or not exps:
+            continue
+        act_avg = sum(acts) / len(acts)
+        exp_avg = sum(exps) / len(exps)
+        tod_rows.append({
+            "key": key,
+            "label": label,
+            "window": window_lbl,
+            "samples": len(acts),
+            "actualAvgKw": round(act_avg, 2),
+            "expectedAvgKw": round(exp_avg, 2),
+            "vsExpectedPct": round((act_avg / exp_avg) * 100.0, 1) if exp_avg >= 0.08 else None,
+        })
+
+    return {
+        "timeOfDay": tod_rows,
+        "alignedSamples": len(xs),
+        "bucketPearsonR": pearson_corr(xs, ys) if len(xs) >= 6 else None,
+    }
+
+
 def _evaluate_irradiance_fit(
     wx_by_iso_hr: dict[str, dict[str, Any]],
     hourly_actual_for_plant: dict[str, list[float]],
@@ -184,6 +323,7 @@ def _evaluate_irradiance_fit(
     dc_capacity_kwp: float | None,
     daytime_irrad_kwh_m2: float,
     use_tilted: bool,
+    expected_pr: float = EXPECTED_PR_FACTOR,
 ) -> dict[str, Any]:
     """Shared weather correlation, clear-vs-cloudy means, and Expected AC (~78% PR) calculation."""
     xs_irrad: list[float] = []
@@ -208,7 +348,7 @@ def _evaluate_irradiance_fit(
                 cloudy_kws.append(mean_kw)
 
     expected_ac = (
-        round(dc_capacity_kwp * daytime_irrad_kwh_m2 * EXPECTED_PR_FACTOR, 2)
+        round(dc_capacity_kwp * daytime_irrad_kwh_m2 * expected_pr, 2)
         if dc_capacity_kwp and dc_capacity_kwp > 0 and daytime_irrad_kwh_m2 > 0
         else None
     )
@@ -323,6 +463,16 @@ def _correlate_weather(
             daytime_irrad_kwh_m2=p_irrad,
             use_tilted=use_tilted,
         )
+        p_pts_5m = [
+            (row["ts"], float(row["plants"][p]["generationPower"]))
+            for row in daytime_rows
+            if row["plants"].get(p, {}).get("generationPower") is not None
+        ]
+        align_5m = _compute_time_of_day_alignment(p_wx, p_pts_5m, ps.get("dcCapacityKwp"), use_tilted)
+        fit["timeOfDay"] = align_5m["timeOfDay"]
+        fit["alignedSamples"] = align_5m["alignedSamples"]
+        if align_5m["bucketPearsonR"] is not None:
+            fit["ghiPearsonR"] = align_5m["bucketPearsonR"]
         fit["facingLabel"] = site_prof.get("facingLabel")
         plant_wx[p] = fit
         if use_tilted and site_prof.get("facingLabel"):
@@ -374,17 +524,19 @@ def summarize_single_plant_weather(
     begin_ms: int | None = None,
     end_ms: int | None = None,
     today_generation_kwh: float | None = None,
+    calibration: tuple[float, int] | None = None,
 ) -> dict[str, Any] | None:
     """Summarize Open-Meteo sunlight, Expected AC vs Actual AC, PR, and hourly irradiance for Overview."""
     profile = resolve_site_profile(site_meta, array_spec)
     eff_cap = dc_capacity_kwp or profile.get("specCapacityKwp")
+    expected_pr, calibration_days = calibration or (EXPECTED_PR_FACTOR, 0)
 
     # Parse single-plant AC & PV series in window first so client fallback still gets actual kWh & hourly kW
     ac_pts: list[tuple[int, float, str]] = []
     hourly_actual: dict[str, list[float]] = {}
     for var_obj in history_series or []:
         var_name = var_obj.get("variable")
-        if var_name not in ("generationPower", "pvPower", "pv1Power"):
+        if var_name != "generationPower":
             continue
         for pt in var_obj.get("data", []) or []:
             val = pt.get("value")
@@ -396,30 +548,27 @@ def summarize_single_plant_weather(
                 continue
             if end_ms is not None and ts_ms > end_ms:
                 continue
-            fval = float(val)
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(fval) or fval < 0:
+                continue
             iso_hr = f"{dt.strftime('%Y-%m-%d %H')}:00"
-            if var_name == "generationPower":
-                ac_pts.append((ts_ms, fval, iso_hr))
-            if var_name in ("pvPower", "pv1Power") or not ac_pts:
-                if 6 <= dt.hour <= 18:
-                    hourly_actual.setdefault(iso_hr, []).append(fval)
-
-    # Prefer AC power in hourly correlation when pvPower isn't populated separately
-    if not hourly_actual and ac_pts:
-        for _, val, iso_hr in ac_pts:
-            if 6 <= int(iso_hr[11:13]) <= 18:
-                hourly_actual.setdefault(iso_hr, []).append(val)
+            ac_pts.append((ts_ms, fval, iso_hr))
+            if 6 <= dt.hour <= 18:
+                hourly_actual.setdefault(iso_hr, []).append(fval)
 
     # Integrate single-plant AC energy over continuous <=15-min intervals
     ac_pts.sort(key=lambda x: x[0])
     integrated_ac_kwh: float | None = None
-    if len(ac_pts) >= 2:
-        tot = 0.0
-        for (t0, p0, _), (t1, p1, _) in zip(ac_pts, ac_pts[1:]):
-            dt_hours = (t1 - t0) / 3_600_000.0
-            if 0 < dt_hours <= 0.25:
-                tot += ((p0 + p1) * 0.5) * dt_hours
-        integrated_ac_kwh = round(tot, 2)
+    actual_intervals = [
+        (t0, t1, (p0 + p1) * 0.5 * (t1 - t0) / 3_600_000)
+        for (t0, p0, _), (t1, p1, _) in zip(ac_pts, ac_pts[1:])
+        if 0 < t1 - t0 <= 900_000
+    ]
+    if actual_intervals:
+        integrated_ac_kwh = round(sum(energy for _, _, energy in actual_intervals), 2)
 
     actual_ac_kwh = integrated_ac_kwh if integrated_ac_kwh is not None else today_generation_kwh
     hourly_actual_kw = {
@@ -445,37 +594,65 @@ def summarize_single_plant_weather(
     end_ref = datetime.fromtimestamp(end_ms / 1000.0, tz=SOLAR_TIMEZONE).replace(tzinfo=None) if end_ms else now_ist
     end_iso_hr = f"{end_ref.strftime('%Y-%m-%d %H')}:00"
 
-    so_far_hours = [h for h in wx_hours if h["isoHour"] <= end_iso_hr]
-    if not so_far_hours:
-        so_far_hours = wx_hours
+    start_iso_hr = datetime.fromtimestamp(begin_ms / 1000.0, tz=SOLAR_TIMEZONE).strftime("%Y-%m-%d %H:00") if begin_ms is not None else ""
+    so_far_hours = [h for h in wx_hours if start_iso_hr < h["isoHour"] <= end_iso_hr]
 
-    def _irrad_val(h: dict[str, Any]) -> float:
-        v = h.get("gtiWm2") if use_tilted else h.get("ghiWm2")
-        if v is None:
-            v = h.get("ghiWm2")
-        return max(0.0, float(v or 0.0))
+    def _irrad_val(h: dict[str, Any]) -> float | None:
+        value = h.get("gtiWm2" if use_tilted else "ghiWm2")
+        return max(0.0, float(value)) if value is not None else None
 
-    so_far_irrad = round(sum(_irrad_val(h) for h in so_far_hours) / 1000.0, 2)
-    full_day_irrad = round(sum(_irrad_val(h) for h in wx_hours) / 1000.0, 2)
+    so_far_irrad = round(sum(_irrad_val(h) or 0 for h in so_far_hours) / 1000.0, 2)
+    full_day_irrad = round(sum(_irrad_val(h) or 0 for h in wx_hours) / 1000.0, 2)
     horiz_irrad = round(sum(max(0.0, float(h.get("ghiWm2") or 0.0)) for h in so_far_hours) / 1000.0, 2)
+
+    irrad_by_end = {}
+    for hour in wx_hours:
+        dt = datetime.fromisoformat(hour["isoHour"])
+        value = _irrad_val(hour)
+        if dt is not None and value is not None:
+            irrad_by_end[int(dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)] = value
+    paired_energy = paired_irradiation = 0.0
+    paired_count = 0
+    for t0, t1, energy in actual_intervals:
+        # Radiation is a backward-looking mean. IST hour boundaries are
+        # offset by 30 minutes from UTC boundaries.
+        offset = 1_800_000
+        boundary = ((t0 + offset) // 3_600_000 + 1) * 3_600_000 - offset
+        parts = [(boundary, min(t1, boundary) - t0)]
+        if t1 > boundary:
+            parts.append((boundary + 3_600_000, t1 - boundary))
+        if all(end in irrad_by_end for end, _ in parts):
+            paired_irradiation += sum(irrad_by_end[end] * duration / 3_600_000_000 for end, duration in parts)
+            paired_energy += energy
+            paired_count += 1
 
     fit = _evaluate_irradiance_fit(
         wx_by_iso_hr={h["isoHour"]: h for h in so_far_hours},
         hourly_actual_for_plant=hourly_actual,
-        ac_kwh=actual_ac_kwh,
+        ac_kwh=paired_energy if paired_count else None,
         dc_capacity_kwp=eff_cap,
-        daytime_irrad_kwh_m2=so_far_irrad,
+        daytime_irrad_kwh_m2=paired_irradiation,
         use_tilted=use_tilted,
+        expected_pr=expected_pr,
     )
+    align_5m = _compute_time_of_day_alignment(
+        weather_data,
+        [(ts, kw) for ts, kw, _ in ac_pts],
+        eff_cap,
+        use_tilted,
+        expected_pr,
+    )
+    if align_5m["bucketPearsonR"] is not None:
+        fit["ghiPearsonR"] = align_5m["bucketPearsonR"]
 
     cloud_vals = [h["cloudPct"] for h in so_far_hours if h.get("cloudPct") is not None]
     temp_vals = [h["tempC"] for h in so_far_hours if h.get("tempC") is not None]
-    irrad_vals = [_irrad_val(h) for h in so_far_hours]
+    irrad_vals = [value for h in so_far_hours if (value := _irrad_val(h)) is not None]
     loc = weather_data.get("location") or {}
     loc_label = ", ".join(part for part in (loc.get("name"), loc.get("admin1")) if part) or "Pinned site"
 
     expected_full_day = (
-        round(eff_cap * full_day_irrad * EXPECTED_PR_FACTOR, 2)
+        round(eff_cap * full_day_irrad * expected_pr, 2)
         if eff_cap and eff_cap > 0 and full_day_irrad > 0
         else None
     )
@@ -489,8 +666,8 @@ def summarize_single_plant_weather(
             "hour": h["hour"],
             "ghiWm2": round(h["ghiWm2"]) if h.get("ghiWm2") is not None else None,
             "gtiWm2": round(h["gtiWm2"]) if h.get("gtiWm2") is not None else None,
-            "irradianceWm2": round(irrad_v),
-            "expectedKw": round(eff_cap * (irrad_v / 1000.0) * EXPECTED_PR_FACTOR, 3) if eff_cap else None,
+            "irradianceWm2": round(irrad_v) if irrad_v is not None else None,
+            "expectedKw": round(eff_cap * (irrad_v / 1000.0) * expected_pr, 3) if eff_cap and irrad_v is not None else None,
             "cloudPct": round(h["cloudPct"]) if h.get("cloudPct") is not None else None,
             "tempC": round(h["tempC"], 1) if h.get("tempC") is not None else None,
         })
@@ -499,11 +676,12 @@ def summarize_single_plant_weather(
     expected_series = [
         {
             "isoTime": m["isoTime"],
-            "irradianceWm2": round(_irrad_val(m)),
-            "expectedKw": round(eff_cap * (_irrad_val(m) / 1000.0) * EXPECTED_PR_FACTOR, 3) if eff_cap else None,
+            "irradianceWm2": round(value) if value is not None else None,
+            "expectedKw": round(eff_cap * (value / 1000.0) * expected_pr, 3) if eff_cap and value is not None else None,
             "resolution": "15m",
         }
         for m in m15_list
+        for value in [_irrad_val(m)]
     ] or [
         {
             "isoTime": item["isoHour"],
@@ -525,19 +703,27 @@ def summarize_single_plant_weather(
         "compassFacingDeg": weather_data.get("compassFacingDeg"),
         "siteProfile": profile,
         "dcCapacityKwp": eff_cap,
-        "expectedPrFactor": EXPECTED_PR_FACTOR,
+        "expectedPrFactor": expected_pr,
+        "calibrationDays": calibration_days,
         "daytimeIrradiationKwhM2": so_far_irrad,
         "fullDayIrradiationKwhM2": full_day_irrad,
         "horizontalIrradiationKwhM2": horiz_irrad,
         "peakWm2": round(max(irrad_vals)) if irrad_vals else None,
         "meanCloudPct": round(sum(cloud_vals) / len(cloud_vals)) if cloud_vals else None,
         "meanTempC": round(sum(temp_vals) / len(temp_vals), 1) if temp_vals else None,
-        "actualAcKwh": actual_ac_kwh,
+        "actualAcKwh": round(paired_energy, 2) if paired_count else actual_ac_kwh,
+        "weatherMatchedIntervals": paired_count,
         "expectedAcKwh": fit["expectedAcKwh"],
         "expectedFullDayAcKwh": expected_full_day,
         "actualVsExpectedPct": fit["actualVsExpectedPct"],
         "performanceRatioPct": fit["performanceRatioPct"],
         "solarCorrelationR": fit["ghiPearsonR"],
+        "alignedSamples": align_5m["alignedSamples"],
+        "timeOfDay": align_5m["timeOfDay"],
+        "prBasisNote": (
+            f"Plant baseline fitted at {expected_pr:.0%} PR over {calibration_days} prior complete days."
+            if calibration_days else "Generic weather estimate uses an assumed 78% performance ratio. This plant has insufficient calibration data."
+        ),
         "clearMeanKw": fit["clearMeanKw"],
         "cloudyMeanKw": fit["cloudyMeanKw"],
         "hourly": hourly_out,
@@ -1409,6 +1595,24 @@ def _diagnose_root_causes(
                 )
                 actions.append("Inspect glass for dust/soiling, check midday shade (10:00 AM–1:30 PM IST), and verify panel/string specs.")
 
+            # Timing gaps only mean shade if the arrays face the same way; say so instead of guessing.
+            ref_profile = resolve_site_profile(ref_s.get("siteMeta"), ref_s.get("arraySpec"))
+            facing, ref_facing = parsed_spec.get("facingDeg"), ref_profile.get("facingDeg")
+            if category in {"morning_shade", "afternoon_shade", "dc_derate"}:
+                if facing is not None and ref_facing is not None:
+                    turn = abs((facing - ref_facing + 180.0) % 360.0 - 180.0)
+                    if turn >= 60.0:
+                        possible_cause_label = f"Different array direction ({int(round(facing))}° vs {int(round(ref_facing))}° on {reference_plant}); not necessarily shade"
+                        reasons.append(
+                            f"Arrays face {int(round(turn))}° apart, so morning/afternoon differences are expected from direction alone and are not evidence of shading or soiling."
+                        )
+                        actions.insert(0, "Compare against a plant with the same facing, or use the weather-normalised PR in Panel cleaning, before acting on this gap.")
+                else:
+                    unset = [name for name, value in ((p, facing), (reference_plant, ref_facing)) if value is None]
+                    reasons.append(
+                        f"Array direction is not set for {' and '.join(unset)}, so timing differences cannot be separated from facing; set it in Plants."
+                    )
+
             if parsed_spec.get("specCapacityKwp") and ps.get("dcCapacityKwp") and abs(parsed_spec["specCapacityKwp"] - ps["dcCapacityKwp"]) >= 0.15:
                 reasons.append(
                     f"Array spec implies {parsed_spec['specCapacityKwp']} kWp ({parsed_spec['panelCount']}×{int(parsed_spec['panelWatts'])}W) vs {ps['dcCapacityKwp']} kWp rated."
@@ -1426,7 +1630,18 @@ def _diagnose_root_causes(
                 reasons.append(
                     f"Telemetry disturbance: {ex['interruptionCount']} sunlit zero-AC interruption(s) (~{ex['interruptionMinutes']} min total, {ex['gridZeroCount']} samples with RVolt < 50 V); check FoxESS fault logs to confirm any trips."
                 )
-                actions.append(f"Inspect the {ex['primaryInterruptionTime'] or ''} interruption and cross-check FoxESS fault logs.".strip())
+                if ex["interruptionCount"] >= 1:
+                    actions.append(f"Inspect the {ex['primaryInterruptionTime']} interruption and cross-check FoxESS fault logs.")
+                else:
+                    actions.append("Check FoxESS fault logs for brief grid dropouts (RVolt under 50 V) in this window.")
+
+        capacity_verified = ps.get("dcCapacitySource") != "foxcloud"
+        if use_ac_spec and p != reference_plant and (not capacity_verified or ref_s.get("dcCapacitySource") == "foxcloud"):
+            unverified = [name for name in (p, reference_plant) if plant_stats.get(name, {}).get("dcCapacitySource") == "foxcloud"]
+            reasons.append(
+                f"Specific yield uses FoxCloud's recorded size ({ps.get('dcCapacityKwp')} kWp) for {' and '.join(unverified)}, which may not match the real panels; "
+                "set the DC size in Plants before trusting the % gap."
+            )
 
         if cov_pct is not None and cov_pct < 75.0 and p != reference_plant:
             reasons.append(f"Data coverage is {cov_pct}% in this window — inspect missing-reading timestamps before assuming shade/derate.")
@@ -1461,6 +1676,7 @@ def _diagnose_root_causes(
             "inverterStatus": inverter_status,
             "efficiencyPct": eff,
             "gapPct": gap_pct,
+            "capacityVerified": capacity_verified,
             "morningRatio": am_ratio,
             "middayRatio": mid_ratio,
             "afternoonRatio": pm_ratio,
@@ -2196,6 +2412,9 @@ def _summarize_daily_open_meteo(
             v = row.get("ghiWm2")
         return max(0.0, float(v or 0.0))
 
+    def _has_irrad(row: dict[str, Any]) -> bool:
+        return (row.get("gtiWm2") if use_tilted else row.get("ghiWm2")) is not None or row.get("ghiWm2") is not None
+
     daily_hours: dict[str, list[dict[str, Any]]] = {}
     for h in wx_data.get("hours") or []:
         d = h.get("date")
@@ -2233,10 +2452,16 @@ def _summarize_daily_open_meteo(
                 irrad_kwh_m2 += _irrad_val(h) * weight / 1000.0
                 if h.get("cloudPct") is not None and _irrad_val(h) >= 40:
                     clouds.append(float(h["cloudPct"]))
+        covered = len({h["hour"] for h in hrs if _has_irrad(h)})
+        fallback = len({h["hour"] for h in hrs if use_tilted and h.get("gtiWm2") is None and h.get("ghiWm2") is not None})
         out[d] = {
+            # A past day is only trustworthy when every daytime hour (05:00-19:00) has irradiance.
+            "complete": covered == 15,
+            "fallbackHours": fallback,
             "irradKwhM2": round(irrad_kwh_m2, 3),
             "cloudPct": round(sum(clouds) / len(clouds)) if clouds else None,
             "tiltedPlane": use_tilted,
+            "tiltedHours": len({h["hour"] for h in hrs if h.get("gtiWm2") is not None}),
         }
     return out
 
@@ -2251,6 +2476,7 @@ def compute_cleaning_analytics(
     max_days: int = 45,
     plant_weather_map: dict[str, dict[str, Any] | None] | None = None,
     now_ist: datetime | None = None,
+    faults_by_plant_day: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
     """Compute pre/post-wash yield changes and weather-normalized soiling drift across daily generation."""
     now_local = now_ist or datetime.now(SOLAR_TIMEZONE).replace(tzinfo=None)
@@ -2277,14 +2503,16 @@ def compute_cleaning_analytics(
         all_dates = all_dates[-max_days:]
 
     series: list[dict[str, Any]] = []
+    prior_ratios: dict[str, list[tuple[str, float]]] = {name: [] for name in plant_names}
     for d in all_dates:
+        baseline_start = (datetime.strptime(d, "%Y-%m-%d").date() - timedelta(days=14)).isoformat()
         ref_kwh = daily_by_plant.get(reference_plant or "", {}).get(d)
         ref_cap = plant_capacities.get(reference_plant or "") if reference_plant else None
         ref_yield = (
             (ref_kwh / ref_cap)
             if (ref_kwh is not None and ref_cap and ref_cap > 0)
             else ref_kwh
-        )
+        )  # per kWp when the reference has a capacity, else raw kWh
         day_plants: dict[str, dict[str, Any]] = {}
         day_clouds: list[float] = []
         is_partial_today = d == today_str and now_local.hour < 17
@@ -2292,7 +2520,12 @@ def compute_cleaning_analytics(
             kwh = daily_by_plant[p].get(d)
             cap = plant_capacities.get(p)
             spec = round(kwh / cap, 3) if (kwh is not None and cap and cap > 0) else None
-            p_yield = spec if (spec is not None and ref_cap and ref_cap > 0) else kwh
+            # Compare like with like: kWh/kWp only when both plants have a capacity, raw kWh when neither does.
+            ref_specific = bool(ref_cap and ref_cap > 0)
+            if ref_specific:
+                p_yield = spec
+            else:
+                p_yield = kwh
             ratio_pct = None
             # Only compute fleet ratio when reference has meaningful solar day (or live today partial >= 0.25)
             min_ref = 0.25 if d == today_str else 1.2
@@ -2302,6 +2535,9 @@ def compute_cleaning_analytics(
             wx_day = daily_wx_by_plant.get(p, {}).get(d)
             expected_kwh = None
             weather_pr_pct = None
+            day_faults = ((faults_by_plant_day or {}).get(p) or {}).get(d) or []
+            calibration = _fit_reference_pr([pr for day, pr in prior_ratios[p] if day >= baseline_start])
+            expected_pr, calibration_days = calibration or (EXPECTED_PR_FACTOR, 0)
             cloud_pct = wx_day.get("cloudPct") if wx_day else None
             if cloud_pct is not None:
                 day_clouds.append(float(cloud_pct))
@@ -2312,20 +2548,40 @@ def compute_cleaning_analytics(
                 and cap
                 and cap > 0
                 and wx_day["irradKwhM2"] >= 0.9
+                and (d == today_str or wx_day.get("complete"))
             ):
                 irrad = wx_day["irradKwhM2"]
-                expected_kwh = round(cap * irrad * EXPECTED_PR_FACTOR, 2)
+                expected_kwh = round(cap * irrad * expected_pr, 2)
                 if kwh is not None and kwh > 0.05 and (cap * irrad) > 0:
                     raw_pr = (kwh / (cap * irrad)) * 100.0
                     weather_pr_pct = round(min(115.0, raw_pr), 1)
+                    if d < today_str and not day_faults and wx_day["tiltedPlane"] and wx_day["tiltedHours"] == 15 and irrad >= 1.8:
+                        prior_ratios[p].append((d, raw_pr / 100.0))
+
+            anomaly_note = None
+            if day_faults:
+                codes = ", ".join(f"{f['code']}: {f['message']}" if f.get("code") else f["message"] for f in day_faults[:2])
+                anomaly_note = f"Fault logged ({codes})"
+            elif not is_partial_today and expected_kwh and expected_kwh >= 3.0 and kwh is not None and kwh < expected_kwh * 0.65:
+                anomaly_note = "Severe drop vs sky baseline (inspect outage / shade)"
 
             day_plants[p] = {
                 "kwh": round(kwh, 2) if kwh is not None else None,
                 "expectedKwh": expected_kwh,
+                "expectedPrPct": round(expected_pr * 100, 1) if expected_kwh is not None else None,
+                "calibrationDays": calibration_days,
                 "weatherPrPct": weather_pr_pct,
+                "irradianceBasis": (
+                    None if expected_kwh is None
+                    else "tilted" if wx_day["tiltedPlane"] and not wx_day.get("fallbackHours")
+                    else "mixed" if wx_day["tiltedPlane"]
+                    else "horizontal"
+                ),
                 "specificYield": spec,
                 "ratioVsRefPct": ratio_pct,
                 "cloudPct": cloud_pct,
+                "faults": day_faults,
+                "anomalyNote": anomaly_note,
             }
         series.append({
             "date": d,
@@ -2350,17 +2606,23 @@ def compute_cleaning_analytics(
         pr_pts = [
             (row["date"], row["plants"][p]["weatherPrPct"])
             for row in series
-            if row["plants"][p].get("weatherPrPct") is not None and row["plants"][p]["weatherPrPct"] > 0
+            if row["plants"][p].get("weatherPrPct") is not None
+            and row["plants"][p]["weatherPrPct"] > 0
+            and not row["plants"][p].get("faults")
         ]
         ratio_pts = [
             (row["date"], row["plants"][p]["ratioVsRefPct"])
             for row in series
-            if row["plants"][p].get("ratioVsRefPct") is not None and row["plants"][p]["ratioVsRefPct"] > 0
+            if row["plants"][p].get("ratioVsRefPct") is not None
+            and row["plants"][p]["ratioVsRefPct"] > 0
+            and not row["plants"][p].get("faults")
         ]
         kwh_pts = [
             (row["date"], row["plants"][p]["kwh"])
             for row in series
-            if row["plants"][p].get("kwh") is not None and row["plants"][p]["kwh"] > 0
+            if row["plants"][p].get("kwh") is not None
+            and row["plants"][p]["kwh"] > 0
+            and not row["plants"][p].get("faults")
         ]
 
         use_weather_pr = len(pr_pts) >= 4
@@ -2483,6 +2745,13 @@ def compute_cleaning_analytics(
             "decayFromPeakPct": decay_pct,
             "cleanRecommended": clean_recommended,
             "recommendationText": rec_text,
+            "dataPoints": len(usable_pts),
+            "confidence": (
+                "high" if len(usable_pts) >= 14 and metric_key != "kwh"
+                else "medium" if len(usable_pts) >= 7
+                else "low"
+            ),
+            "calibrated": bool(series and (series[-1]["plants"][p].get("calibrationDays") or 0) > 0),
         }
 
     return {

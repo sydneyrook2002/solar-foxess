@@ -3,17 +3,17 @@ import { connect, init, use } from 'echarts/core';
 import { BarChart, BoxplotChart, HeatmapChart, LineChart, ScatterChart } from 'echarts/charts';
 import {
   AriaComponent, DataZoomComponent, GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent,
-  TitleComponent, TooltipComponent, VisualMapComponent,
+  MarkPointComponent, TitleComponent, TooltipComponent, VisualMapComponent,
 } from 'echarts/components';
-import { SVGRenderer } from 'echarts/renderers';
+import { CanvasRenderer, SVGRenderer } from 'echarts/renderers';
 import { Maximize2, Minimize2 } from 'lucide-react';
 import { useTheme } from '../theme';
 import { formatSolarTime } from '../solarTime';
 
 use([
-  SVGRenderer, BarChart, BoxplotChart, HeatmapChart, LineChart, ScatterChart, AriaComponent,
-  DataZoomComponent, GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent, TitleComponent,
-  TooltipComponent, VisualMapComponent,
+  CanvasRenderer, SVGRenderer, BarChart, BoxplotChart, HeatmapChart, LineChart, ScatterChart, AriaComponent,
+  DataZoomComponent, GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent, MarkPointComponent,
+  TitleComponent, TooltipComponent, VisualMapComponent,
 ]);
 
 function mapAxis(axis, transform) {
@@ -97,7 +97,7 @@ function tuneChart(option, isLight, description) {
       option: {
         xAxis: mapAxis(option.xAxis, (axis) => ({
           splitNumber: axis?.type === 'category' ? undefined : 3,
-          axisLabel: { ...axis.axisLabel, fontSize: 11, hideOverlap: true },
+          axisLabel: { ...axis.axisLabel, fontSize: 11, hideOverlap: true, margin: 7 },
           nameTextStyle: { fontSize: 11 },
         })),
         yAxis: mapAxis(option.yAxis, (axis) => ({
@@ -105,7 +105,10 @@ function tuneChart(option, isLight, description) {
           axisLabel: { ...axis.axisLabel, fontSize: 11, hideOverlap: true },
           nameTextStyle: { fontSize: 11 },
         })),
-        ...(legend && { legend: { itemWidth: 13, itemGap: 8, textStyle: { fontSize: 11 } } }),
+        ...(legend && { legend: {
+          type: option.series?.length > 3 ? 'scroll' : legend.type,
+          itemWidth: 14, itemHeight: 10, itemGap: 8, textStyle: { fontSize: 11 },
+        } }),
       },
     }, { option: {} }],
   };
@@ -119,6 +122,8 @@ export function EChart({
   const { isLight } = useTheme();
   const timeSelection = useRef(null);
   const interactive = Boolean(onTimeSelect);
+  const pointCount = option?.series?.reduce((total, series) => total + (series.data?.length || 0), 0) || 0;
+  const renderer = pointCount > 1000 ? 'canvas' : 'svg';
   useEffect(() => {
     timeSelection.current = onTimeSelect;
   }, [onTimeSelect]);
@@ -135,7 +140,7 @@ export function EChart({
     const el = containerRef.current;
     if (!el) return;
 
-    const chart = init(el, undefined, { renderer: 'svg' });
+    const chart = init(el, undefined, { renderer });
     chartRef.current = chart;
 
     if (group) {
@@ -162,17 +167,18 @@ export function EChart({
       chart.dispose();
       chartRef.current = null;
     };
-  }, [group]);
+  }, [group, renderer]);
 
   useEffect(() => {
     if (chartRef.current && themedOption) {
       chartRef.current.setOption(themedOption, { notMerge: true, lazyUpdate: true });
     }
-  }, [themedOption]);
+  }, [themedOption, renderer]);
 
   useEffect(() => {
     if (!interactive || !option?.series?.length || !chartRef.current) return;
     const originalMarkLine = option.series[0].markLine;
+    const originalMarkArea = option.series[0].markArea;
     chartRef.current.setOption({
       series: [{
         id: 'selected-reading',
@@ -188,12 +194,19 @@ export function EChart({
           ],
         },
         markArea: {
-          silent: true, itemStyle: { color: 'rgba(79, 214, 251, 0.13)' },
-          data: cursorRange ? [[{ xAxis: cursorRange.start }, { xAxis: cursorRange.end }]] : [],
+          silent: true,
+          ...originalMarkArea,
+          data: [
+            ...(originalMarkArea?.data || []),
+            ...(cursorRange ? [[
+              { xAxis: cursorRange.start, itemStyle: { color: 'rgba(79, 214, 251, 0.13)' } },
+              { xAxis: cursorRange.end },
+            ]] : []),
+          ],
         },
       }],
     });
-  }, [interactive, option, themedOption, cursorTimestamp, cursorRange, isLight]);
+  }, [interactive, option, themedOption, cursorTimestamp, cursorRange, isLight, renderer]);
 
   return <div ref={containerRef} className={`solar-chart-plot ${className}`} />;
 }
@@ -215,6 +228,11 @@ export function ChartCard({
   cursorRange,
 }) {
   const [expanded, setExpanded] = useState(false);
+  const expandRef = useRef(null);
+  const closeChart = () => {
+    setExpanded(false);
+    expandRef.current?.focus();
+  };
   const plot = option && <EChart option={option} group={group} description={[title, subtitle].filter(Boolean).join('. ')}
     className={`${heightClass} w-full`} onTimeSelect={onTimeSelect} cursorTimestamp={cursorTimestamp} cursorRange={cursorRange} />;
 
@@ -243,6 +261,7 @@ export function ChartCard({
               </span>
             )}
             <button
+              ref={expandRef}
               onClick={() => setExpanded(true)}
               title="Expand chart"
               aria-label={`Expand ${title}`}
@@ -258,16 +277,16 @@ export function ChartCard({
       </div>
 
       {expanded && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3" onKeyDown={(event) => event.key === 'Escape' && setExpanded(false)}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3" onKeyDown={(event) => event.key === 'Escape' && closeChart()}>
           <div role="dialog" aria-modal="true" aria-label={title} className="solar-chart-dialog flex h-[88dvh] w-full max-w-6xl flex-col rounded-xl p-3 sm:p-5">
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-base font-semibold text-slate-100">{title}</h3>
+                <h3 className="text-base font-semibold">{title}</h3>
                 {subtitle && <p className="solar-chart-description">{subtitle}</p>}
               </div>
               <button
-                onClick={() => setExpanded(false)}
-                className="solar-button" autoFocus
+                onClick={closeChart}
+                className="solar-button shrink-0" autoFocus
               >
                 <Minimize2 className="h-3.5 w-3.5" />
                 Close

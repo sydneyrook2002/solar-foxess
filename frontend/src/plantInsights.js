@@ -1,0 +1,237 @@
+// Turns raw telemetry, weather model and cleaning stats into a short ranked list of findings.
+// Each finding carries a plain-language explanation (learn) so the page teaches as well as reports.
+const pct = (v) => `${Math.round(v)}%`;
+const kwh = (v) => `${v.toFixed(1)} kWh`;
+
+const MODEL_NOTE = 'The "expected" value is not a guess: it is computed from satellite-measured sunlight at your exact location, on a panel tilted and facing the way you configured, scaled by your plant\'s own calibrated efficiency (its performance ratio).';
+
+export function buildInsights({ account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis }) {
+  const noise = Math.max(5, Math.round(soil?.model?.noise ?? 8));
+  const out = [];
+  const t = account.totals || {};
+  const siteFacing = weather?.siteProfile?.facingLabel || account.siteMeta?.facingCardinal;
+
+  const cu = diagnosis?.curtail;
+  if (cu && cu.linked >= 2) {
+    out.push({
+      key: 'curtail', tone: cu.linked >= 6 || cu.lostKwh >= 0.5 ? 'issue' : 'watch', rank: 0,
+      title: `High grid voltage cut your output ${cu.linked} times`,
+      body: `Sudden drops followed grid voltage peaks of up to ${Math.round(cu.peakV)} V. About ${cu.lostKwh.toFixed(1)} kWh lost in this window. It is the grid, not your panels.`,
+      learn: {
+        what: 'When the grid voltage at your connection rises above the safe limit, the inverter reduces its power for a few minutes until the voltage falls back. On the output curve this looks like sudden dips even in full sun.',
+        why: 'Around midday many rooftop plants on the same feeder export at once and push the local voltage up. Plants on the same feeder, even on opposite roofs, drop at the same minutes. That is the sign it is the grid and not shade or dust.',
+        action: 'Note the times and report it to the electricity board. An installer can also check cable size and the voltage limit setting on the inverter, and a nearby plant dipping at the same time confirms it.',
+      },
+    });
+  }
+  const modelOk = !profile || (profile.lat != null && profile.facingDeg != null);
+  if (profile && !profile.complete) {
+    out.push({
+      key: 'meta', tone: 'watch', rank: -1, cta: 'site',
+      title: 'Finish your plant profile for sharper insights',
+      body: `Missing: ${profile.gaps.map((g) => g.label).join(', ')}. Without it the sunlight model and the checks built on it are rough.`,
+      learn: {
+        what: 'Every comparison in this app starts from what your plant is: where it is, how many panels it has, which way they face and how steeply they tilt.',
+        why: profile.gaps.map((g) => `Without ${g.label} we cannot give exact ${g.why}.`).join(' '),
+        action: 'Open plant settings and fill the missing details. Insights that depend on them stay quiet until then.',
+      },
+    });
+  }
+  if (modelOk && weather?.available && weather.actualVsExpectedPct != null && weather.expectedAcKwh > 0.3) {
+    const v = weather.actualVsExpectedPct;
+    const dev = v - 100;
+    const inside = Math.abs(dev) <= noise;
+    const tone = dev >= -noise ? 'good' : dev >= -(noise + 12) ? 'watch' : 'issue';
+    out.push({
+      key: 'sky', tone, rank: tone === 'issue' ? 0 : 5,
+      title: inside ? 'In line with the sunlight model' : dev > 0 ? `${pct(dev)} above the sunlight model` : `${pct(-dev)} below the sunlight model`,
+      body: `${kwh(weather.actualAcKwh)} so far against ${kwh(weather.expectedAcKwh)} the model expects. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.`,
+      learn: {
+        what: `The model turns satellite-measured sunlight at your location into expected energy, using your configured panel size, direction and tilt. Today it says ${kwh(weather.expectedAcKwh)}; the plant made ${kwh(weather.actualAcKwh)}. ${MODEL_NOTE}`,
+        why: inside ? `The difference is smaller than this plant's normal day-to-day swing (about ±${noise}%), so it carries no signal either way.`
+          : dev > 0 ? 'Above the model usually means the model is conservative here: satellite sunlight is averaged over an area and an hour, and it misses short bright spells when sun breaks through cloud edges. It is not evidence of anything wrong.'
+            : 'Well below the model can mean shade, dust, a limiting inverter or a fault, but it can also be a satellite timing error. Treat it as a prompt to look at the checks in Electrical health, not as proof.',
+        action: inside ? 'No action needed.' : dev > 0 ? 'No action needed.' : 'Check the diagnosis in Electrical health and compare with a neighbouring plant under the same sky.',
+      },
+    });
+  }
+
+  if (pacing && pacing.yesterdayKwh > 0.2 && pacing.yesterdayExpected > 0.1) {
+    const raw = (pacing.todayKwh / pacing.yesterdayKwh - 1) * 100;
+    const weatherEffect = (pacing.todayExpected / pacing.yesterdayExpected - 1) * 100;
+    const adjusted = ((pacing.todayKwh / pacing.todayExpected) / (pacing.yesterdayKwh / pacing.yesterdayExpected) - 1) * 100;
+    const tone = adjusted > -5 ? 'good' : adjusted > -12 ? 'watch' : 'issue';
+    out.push({
+      key: 'yesterday', tone, rank: tone === 'issue' ? 1 : 4,
+      title: Math.abs(adjusted) < 3 ? 'Same efficiency as the day before' : adjusted > 0 ? `${pct(adjusted)} more efficient than the day before` : `${pct(-adjusted)} less efficient than the day before`,
+      body: `Same hours of the day: ${raw >= 0 ? '+' : ''}${pct(raw)} energy, but the sky was ${weatherEffect >= 0 ? pct(weatherEffect) + ' brighter' : pct(-weatherEffect) + ' dimmer'}. The weather-adjusted change is the real one.`,
+      learn: {
+        what: 'Comparing two days kWh against kWh is unfair because sunshine changes. This compares the exact same clock hours on both days and then divides out how much sun each day had.',
+        why: adjusted >= -5 ? 'The plant converted sunlight into power as well as it did the day before.' : 'The plant turned the same sunlight into noticeably less power than the day before. That points at the plant, not the weather.',
+        action: adjusted >= -5 ? 'No action needed.' : 'Check for a new fault, a tripped string, or something shading the array that was not there yesterday.',
+      },
+    });
+  }
+
+  const m = modelOk ? soil?.model : null;
+  const pw = soil?.peerWash;
+  const ow = soil?.ownWash;
+  if (ow && ow.pending) {
+    out.push({
+      key: 'ownwash', tone: 'info', rank: 3,
+      title: `Washed on ${ow.date}: waiting for one full day to measure the gain`,
+      body: `We compare whole days against ${ow.peer}, because part of today is still ahead and the two plants face different ways. Check back tomorrow.`,
+      learn: { what: `${ow.peer} sits under the same sky, so dividing your output by theirs cancels the weather. Before the wash your share was steady within ±${ow.noisePct.toFixed(1)}% over ${ow.beforeDays} days.`, why: 'Roofs facing different directions make their energy at different hours, so a half-finished day would give a wrong ratio. A full day is fair.', action: 'No action needed.' },
+    });
+  } else if (ow) {
+    out.push({
+      key: 'ownwash', tone: ow.clear && ow.jumpPct >= 3 ? 'good' : 'info', rank: 1,
+      title: ow.clear && ow.jumpPct >= 3 ? `Your wash on ${ow.date} lifted you about ${pct(ow.jumpPct)} against ${ow.peer}` : `No clear change yet since the ${ow.date} wash`,
+      body: `Per kWp you made a steady share of ${ow.peer}'s output before the wash (within ±${ow.noisePct.toFixed(1)}% over ${ow.beforeDays} days). Over ${ow.afterDays} full day${ow.afterDays > 1 ? 's' : ''} since, it is ${ow.jumpPct >= 0 ? '+' : ''}${pct(ow.jumpPct)}.`,
+      learn: {
+        what: `${ow.peer} sits under the same sky, so dividing your output by theirs cancels the weather. A measured jump after your wash is the energy dust was costing you.`,
+        why: ow.clear ? 'Nothing else changed for your plant except clean glass, so the jump is the wash.' : `The change is inside the normal day-to-day wobble (about ±${ow.noisePct.toFixed(1)}%).`,
+        action: ow.afterDays < 3 ? 'Check again in a few days: the figure firms up as more clear days arrive.' : 'No action needed.',
+      },
+    });
+  }
+  if (pw && pw.clear && pw.jumpPct >= 3) {
+    out.push({
+      key: 'wash', tone: pw.jumpPct >= 8 ? 'issue' : 'watch', rank: 0,
+      title: `${pw.plant}'s wash lifted it ${pct(pw.jumpPct)} above yours`,
+      body: `Before the wash on ${pw.date} it made ${pct(pw.beforePct)} of your per-kWp output day after day (steady within ±${pw.noisePct.toFixed(1)}%). Since then it is ${pct(pw.jumpPct)} higher against yours. That gap is the dust it removed.`,
+      learn: {
+        what: `Two plants under the same sky should keep the same ratio from day to day. ${pw.plant} kept a steady ratio against yours for ${pw.beforeDays} days, then jumped by ${pct(pw.jumpPct)} after its wash. That jump is measured, not modelled.`,
+        why: 'Nothing else changed for that plant except clean glass, so the jump is the energy dust was costing it. Plants in the same area collect dust at a similar rate, so yours has probably lost a similar share. The two plants face different directions, which keeps the comparison approximate.',
+        action: pw.afterDays < 3 ? `Only ${pw.afterDays} day since the wash, so treat the number as preliminary. Wash yours and log it: your own before and after will confirm it.` : 'Wash yours and log it: your own before and after will confirm the gain.',
+      },
+    });
+  } else if (m && m.verdict === 'washed') {
+    out.push({
+      key: 'panels', tone: 'good', rank: 6,
+      title: `Washed on ${m.washDate}, too early to judge dust`,
+      body: m.lift != null ? `Performance since the wash is ${pct(m.after)} against ${pct(m.before)} in the 10 days before (${m.days} day${m.days === 1 ? '' : 's'} of data).` : 'Only partial-day data since the wash so far.',
+      learn: {
+        what: 'Performance ratio (PR) is energy made divided by the energy the sunlight should give. A wash resets dust to zero, so judging starts from the wash date.',
+        why: 'Dust needs a couple of weeks to build up again. If output still looks low right after a wash, the cause is not dust: look at the Electrical health checks and the plant direction and tilt settings.',
+        action: 'No action needed. We start watching for dust again from the wash date.',
+      },
+    });
+  } else if (m) {
+    const t2 = m.verdict === 'likely' ? 'issue' : m.verdict === 'possible' ? 'watch' : m.verdict === 'none' ? 'good' : 'info';
+    out.push({
+      key: 'panels', tone: t2, rank: t2 === 'issue' ? 0 : t2 === 'watch' ? 2 : 6,
+      title: m.verdict === 'likely' ? 'Dust is likely costing you energy' : m.verdict === 'possible' ? 'Possible dust build-up, cannot confirm' : m.verdict === 'none' ? 'No sign of dust yet' : 'Too early to judge dust',
+      body: m.verdict === 'insufficient' ? `Only ${m.days} usable days so far. Dust shows as a slow slide over weeks.`
+        : `Recent performance is ${pct(m.recent)} against ${pct(m.best)} on your best days, a ${pct(m.gap)}-point gap. This plant's daily figure swings about ±${pct(m.noise)} on its own.`,
+      learn: {
+        what: 'Performance ratio (PR) is the energy your plant made divided by the energy the sunlight should have given it. Dust lowers it slowly, rain or a wash lifts it.',
+        why: m.verdict === 'none' ? `The recent gap (${pct(m.gap || 0)} points) is inside this plant's normal day-to-day swing (about ±${pct(m.noise || 0)}), so there is no evidence of dust. Absence of a signal is not proof of clean glass, because the sunlight model is only a rough baseline.`
+          : m.verdict === 'insufficient' ? 'We need roughly two weeks of clear and cloudy days to separate dust from weather noise.'
+            : `PR is ${pct(m.gap)} points under your best days, which is ${(m.gap / Math.max(m.noise, 1)).toFixed(1)} times this plant's normal swing. ${m.verdict === 'likely' ? 'That is large enough to suspect dust.' : 'That is suggestive but not conclusive, because the sunlight model is only a rough baseline.'}`,
+        action: m.verdict === 'likely' ? 'Wash the panels and log it. Your own before and after, and a neighbouring plant if you compare, will show the gain.' : 'The most reliable test is a wash: log it and watch the gap against a neighbouring plant. Panels in dry weather usually need washing every 3 to 4 weeks.',
+      },
+    });
+  }
+
+  const tod = !modelOk ? [] : weather?.timeOfDay?.filter((p) => p.vsExpectedPct != null && p.samples >= 12) || [];
+  if (tod.length >= 2) {
+    const worst = [...tod].sort((a, b) => a.vsExpectedPct - b.vsExpectedPct)[0];
+    const best = [...tod].sort((a, b) => b.vsExpectedPct - a.vsExpectedPct)[0];
+    const direction = siteFacing ? `Right now the array is set as: ${siteFacing}.` : 'The array direction is not set.';
+    if (worst.vsExpectedPct < 85) {
+      out.push({
+        key: 'tod', tone: 'watch', rank: 1, title: `${worst.label} produced only ${pct(worst.vsExpectedPct)} of expected`,
+        body: `${worst.label} (${worst.window}) delivered ${pct(worst.vsExpectedPct)} of what the model predicted, while ${best.label.toLowerCase()} reached ${pct(best.vsExpectedPct)}. A dip at one time of day usually means shade.`,
+        learn: {
+          what: `We split the day into morning, midday and afternoon and compared real output with the model in each part. ${worst.label} was the weak one: ${f2(worst.actualAvgKw)} kW real against ${f2(worst.expectedAvgKw)} kW expected.`,
+          why: 'If it happens day after day at the same hours, something is blocking the sun then: a tree, a building, a water tank, or a neighbouring roof. Shade on even one panel can pull down a whole string, so the loss is bigger than the shaded area.',
+          action: 'Look at the roof at that hour for shadows. If a shadow is the cause, trimming or moving the object recovers the energy. If nothing shades the array, check the configured direction and tilt in plant settings.',
+        },
+      });
+    } else if (best.vsExpectedPct - worst.vsExpectedPct > 30) {
+      out.push({
+        key: 'tod', tone: 'watch', rank: 4, title: `${best.label} runs ${pct(best.vsExpectedPct - 100)} above the model, ${worst.label.toLowerCase()} does not`,
+        body: `${best.label} produced ${pct(best.vsExpectedPct)} of the model's estimate while ${worst.label.toLowerCase()} produced ${pct(worst.vsExpectedPct)}. The real panel direction probably differs from what is configured.`,
+        cta: 'site',
+        learn: {
+          what: `The model predicts how much power the panels give in each part of the day from the sun's position and the direction and tilt you configured. ${direction} In the ${best.label.toLowerCase()} (${best.window}) the plant made ${f2(best.actualAvgKw)} kW against ${f2(best.expectedAvgKw)} kW predicted, and in the ${worst.label.toLowerCase()} ${f2(worst.actualAvgKw)} against ${f2(worst.expectedAvgKw)}.`,
+          why: 'The sun is in the east in the morning and in the west in the afternoon. Panels facing east collect more early, panels facing west collect more late. When one part of the day beats the model by a wide margin and another does not, the real panels most likely face more toward the strong side than configured, or sit at a different tilt. It is not a fault: your plant is fine, the model just has the wrong direction.',
+          action: 'Open plant settings and check the facing direction and tilt (a phone compass on the roof works). A correct direction makes the expected output, performance ratio and soiling numbers across the whole app accurate.',
+        },
+      });
+    }
+  }
+
+  const pp = (soil?.peerPace || [])[0];
+  if (pp) {
+    const dev = pp.devPct;
+    const tone = !pp.clear ? 'good' : dev <= -4 ? 'issue' : 'watch';
+    out.push({
+      key: 'peer', tone: tone === 'watch' && dev > 0 ? 'good' : tone, rank: pp.clear && dev < 0 ? 0 : 5,
+      title: !pp.clear ? `Tracking ${pp.plant} as usual` : dev < 0 ? `${pct(-dev)} behind ${pp.plant} compared with normal` : `${pct(dev)} ahead of ${pp.plant} compared with normal`,
+      body: `Per kWp you normally make ${pct(pp.usualPct)} of ${pp.plant}'s output (steady within ±${pp.noisePct.toFixed(1)}% over ${pp.days} days). On ${pp.date} that ratio ${pp.clear ? (dev < 0 ? 'slipped' : 'rose') : 'held'}.`,
+      learn: {
+        what: `Both plants sit under the same sky, so cloud and sunshine cancel out when you divide one by the other. This is a measured comparison with no weather model involved. Your usual ratio to ${pp.plant} is ${pct(pp.usualPct)}.`,
+        why: pp.clear ? (dev < 0 ? 'When your share drops while theirs holds, something changed on your side: dust, a new shadow, a string or the inverter. It could also be a short outage that hit only one of you.' : 'A rise usually means they lost output (dust, shade, outage) or you just cleaned.') : `The change is inside the normal day-to-day wobble (about ±${pp.noisePct.toFixed(1)}%), so nothing stands out.`,
+        action: pp.clear && dev < 0 ? 'Check the diagnosis in Electrical health, then look at the panels and inverter.' : 'No action needed.',
+      },
+    });
+  }
+  if (profile?.panels && profile.watts && profile.kwp) {
+    const sum = (profile.panels * profile.watts) / 1000;
+    if (Math.abs(sum / profile.kwp - 1) > 0.05) out.push({ key: 'cap2', tone: 'watch', rank: 3, cta: 'site', title: 'Panel size does not add up', body: `${profile.panels} × ${profile.watts} W is ${sum.toFixed(2)} kWp but the plant is set to ${profile.kwp} kWp.`, learn: { what: 'Yield per kWp and expected output both scale with the array size.', why: 'If the two numbers disagree, every percentage in the app is off by the same amount.', action: 'Correct the panel count, wattage or capacity in plant settings.' } });
+  }
+  if (profile?.dcAcRatio && profile.kwp && profile.acKw) {
+    const o = profile.orientation?.(new Date(Date.now() + 19_800_000).toISOString().slice(0, 10));
+    const yr = profile.annualOrientationPct;
+    out.push({
+      key: 'site', tone: 'info', rank: 7,
+      title: `${profile.panels ? `${profile.panels} panels` : `${profile.kwp} kWp`} on a ${profile.acKw} kW inverter${o ? `, ${pct(o.relativePct)} of an ideal angle today` : ''}`,
+      body: `The array is ${pct(profile.dcAcRatio * 100)} of the inverter's size${profile.dcAcRatio < 0.9 ? `, so it will almost never clip and has room for about ${(profile.acKw * 1.1 - profile.kwp).toFixed(1)} kWp more` : profile.dcAcRatio > 1.3 ? ', so it will clip on bright days' : ''}.${o && profile.facingLabel ? ` Facing ${profile.facingLabel} at ${Math.round(profile.tiltDeg)}° tilt collects ${pct(o.relativePct)} of what a south-facing panel at your latitude would today${yr ? ` and about ${pct(yr)} over a year` : ''}.` : ''}`,
+      learn: {
+        what: 'These come from your plant settings and the sun\'s path over your location, not from readings.',
+        why: `${profile.tiltDeg != null && profile.tiltDeg < 15 ? 'With a flat tilt, direction matters little, so a north-east roof costs less than you might expect. ' : ''}A fixed panel collects most when it faces the equator at a tilt close to your latitude. How far yours is from that explains part of any gap to the model.`,
+        action: 'Nothing to do. This is the context behind the numbers elsewhere on the page.',
+      },
+    });
+  }
+
+  const rated = Number(device?.detail?.capacity);
+  const peak = rows?.length ? rows.filter((r) => r.timestamp > Date.now() - 36 * 3_600_000).reduce((m, r) => Math.max(m, r.generationPower || 0), 0) : 0;
+  if (rated > 0 && peak >= rated * 0.95) {
+    out.push({
+      key: 'clip', tone: 'watch', rank: 3, title: 'Inverter reached its limit',
+      body: `Output touched ${peak.toFixed(2)} kW, the inverter's ${rated} kW rating. Extra sun above that is wasted.`,
+      learn: {
+        what: 'An inverter can only push out its rated power. If the panels could give more, the inverter holds the output flat. That flat top is called clipping.',
+        why: 'Occasional clipping on the sunniest hour is normal and cheap. Frequent clipping means the array is larger than the inverter suits.',
+        action: 'No action unless this happens for hours every sunny day.',
+      },
+    });
+  }
+
+  if (flow?.efficiency != null && flow.pv > 0.3 && flow.efficiency < 90) {
+    out.push({ key: 'conv', tone: 'watch', rank: 2, title: `Inverter converting at ${pct(flow.efficiency)}`, body: 'DC to AC conversion is below the usual 94 to 98%. Check inverter temperature and ventilation.',
+      learn: { what: 'The inverter turns the panels\' DC power into AC for your home. Some energy is always lost as heat.', why: 'Below about 94% the unit is losing more than normal, often because it is hot or running outside its best range.', action: 'Check airflow and direct sun on the inverter, and compare the inverter temperature trend.' } });
+  }
+  if (Number(t.invTemp) >= 70) out.push({ key: 'temp', tone: 'watch', rank: 2, title: `Inverter running hot (${Math.round(t.invTemp)}°C)`, body: 'Sustained heat reduces output. Check ventilation and direct sun on the unit.',
+    learn: { what: 'Inverters protect themselves by cutting power when they get too hot.', why: 'Heat usually comes from poor ventilation, direct afternoon sun on the casing, or dust on the cooling fins.', action: 'Give it shade and airflow. If it keeps happening, ask an installer to check the fan and fins.' } });
+  if (Number(t.rVolt) > (profile?.gridMax ?? 253) - 3) out.push({ key: 'volt', tone: 'issue', rank: 0, title: `Grid voltage high (${Math.round(t.rVolt)} V)`, body: 'The inverter may curtail or trip above its voltage limit.',
+    learn: { what: `Your inverter must stay below the grid voltage limit (about ${profile?.gridMax ?? 253} V here). Above it, the inverter reduces power or switches off to protect the grid.`, why: 'High voltage at midday is common when many neighbours export at once.', action: 'If output drops while voltage is high, tell your electricity board; an installer can also adjust cable size or tap settings.' } });
+  if (Number(t.faultCount) > 0) out.push({ key: 'fault', tone: 'issue', rank: 0, title: `${t.faultCount} active fault${t.faultCount > 1 ? 's' : ''}`, body: 'Open the inverter app for the fault code.',
+    learn: { what: 'The inverter has reported a fault to FoxCloud.', why: 'Faults can be grid problems (voltage, frequency), insulation or hardware issues.', action: 'Note the fault code and time, then contact your installer if it repeats.' } });
+  if (account.dcCapacitySource === 'foxcloud') out.push({ key: 'cap', tone: 'info', rank: 6, title: 'Panel size is unverified', body: 'Capacity comes from FoxCloud. Set the real panel count and wattage so yield and expected output are exact.', cta: 'site',
+    learn: { what: 'Yield per kWp and expected output both depend on how many panels you have and their wattage.', why: 'FoxCloud\'s recorded capacity is whatever the installer typed in and is often rounded or wrong.', action: 'Enter panel count and wattage in plant settings.' } });
+
+  if (!out.length) out.push({ key: 'wait', tone: 'info', rank: 9, title: 'Waiting for more data', body: 'Insights appear once the plant has produced for a while.', learn: { what: 'Insights compare real output with measured sunlight, which needs a few hours of generation.', why: 'Early in the morning there is not enough data to judge.', action: 'Check back later today.' } });
+  return out.sort((a, b) => a.rank - b.rank);
+}
+
+const f2 = (v) => (v == null ? '–' : Number(v).toFixed(2));
+
+export function verdict(insights) {
+  if (insights.some((i) => i.tone === 'issue')) return { tone: 'issue', text: 'Needs attention' };
+  if (insights.some((i) => i.tone === 'watch')) return { tone: 'watch', text: 'Worth a look' };
+  return { tone: 'good', text: 'Running well' };
+}

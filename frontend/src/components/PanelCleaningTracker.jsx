@@ -11,6 +11,7 @@ export default function PanelCleaningTracker({
   focusAccountId = '',
   referenceName = '',
   title = 'Panel wash history & soiling decay',
+  onInspectDay,
 }) {
   const { isLight } = useTheme();
   const todayStr = toSolarDatetimeInput(new Date()).slice(0, 10);
@@ -38,7 +39,12 @@ export default function PanelCleaningTracker({
   const [chartMode, setChartMode] = useState('auto');
   const [showForm, setShowForm] = useState(false);
 
-  const [washAccountId, setWashAccountId] = useState(focusAccountId || accounts[0]?.id || '');
+  const editableAccounts = useMemo(
+    () => (focusAccountId ? trackedAccounts.filter((a) => a.id === focusAccountId) : accounts).filter((a) => a.canEdit !== false),
+    [focusAccountId, trackedAccounts, accounts]
+  );
+  const editableAccountIds = useMemo(() => new Set(editableAccounts.map((a) => a.id)), [editableAccounts]);
+  const [washAccountId, setWashAccountId] = useState(editableAccounts[0]?.id || '');
   const [washDate, setWashDate] = useState(todayStr);
   const [washNote, setWashNote] = useState('');
   const [saving, setSaving] = useState(false);
@@ -46,10 +52,10 @@ export default function PanelCleaningTracker({
 
   useEffect(() => {
     setWashAccountId((cur) => {
-      if (focusAccountId && accounts.some((a) => a.id === focusAccountId)) return focusAccountId;
-      return accounts.some((a) => a.id === cur) ? cur : (accounts[0]?.id || '');
+      if (focusAccountId && editableAccountIds.has(focusAccountId)) return focusAccountId;
+      return editableAccountIds.has(cur) ? cur : (editableAccounts[0]?.id || '');
     });
-  }, [focusAccountId, accounts]);
+  }, [focusAccountId, editableAccounts, editableAccountIds]);
 
   useEffect(() => {
     if (!accountIds.length) return undefined;
@@ -148,9 +154,7 @@ export default function PanelCleaningTracker({
     const allMarkLines = [...washMarkLines, ...refBaseline];
     const expectedLabel =
       expectedCurvePlant && activeMode === 'kwh'
-        ? displayPlants.length === 1
-          ? 'Expected (~78% PR)'
-          : `Expected (${expectedCurvePlant})`
+        ? `Weather baseline (${expectedCurvePlant})`
         : null;
 
     const legendItems = expectedLabel ? [...displayPlants, expectedLabel] : displayPlants;
@@ -158,30 +162,57 @@ export default function PanelCleaningTracker({
       ? [...displayPlants.map((n) => colorMap[n] || '#38bdf8'), isLight ? '#334155' : '#f8fafc']
       : displayPlants.map((n) => colorMap[n] || '#38bdf8');
 
-    const lineSeries = displayPlants.map((name, idx) => ({
-      name,
-      type: 'line',
-      smooth: 0.25,
-      symbolSize: 5,
-      connectNulls: true,
-      lineStyle: { width: idx === 0 ? 2.6 : 2 },
-      data: visibleSeries.map((row) => {
-        const cell = row.plants?.[name];
-        if (!cell) return null;
-        if (activeMode === 'pr') return row.isPartialDay ? null : (cell.weatherPrPct ?? null);
-        if (activeMode === 'ratio') return cell.ratioVsRefPct ?? null;
-        return row.isPartialDay ? null : (cell.kwh ?? null);
-      }),
-      ...(idx === 0 && allMarkLines.length
-        ? {
-            markLine: {
-              silent: true,
-              symbol: 'none',
-              data: allMarkLines,
-            },
-          }
-        : {}),
-    }));
+    const lineSeries = displayPlants.map((name, idx) => {
+      const faultPts = visibleSeries
+        .map((row, rIdx) => {
+          const cell = row.plants?.[name];
+          if (!cell?.faults?.length || row.isPartialDay) return null;
+          const yVal = activeMode === 'pr' ? cell.weatherPrPct : activeMode === 'ratio' ? cell.ratioVsRefPct : cell.kwh;
+          if (yVal == null) return null;
+          return {
+            name: cell.anomalyNote || `Fault ${cell.faults[0]?.code || ''}`,
+            coord: [rIdx, yVal],
+            value: `!`,
+            itemStyle: { color: '#ef4444' },
+          };
+        })
+        .filter(Boolean);
+
+      return {
+        name,
+        type: 'line',
+        smooth: 0.25,
+        symbolSize: 5,
+        connectNulls: true,
+        lineStyle: { width: idx === 0 ? 2.6 : 2 },
+        data: visibleSeries.map((row) => {
+          const cell = row.plants?.[name];
+          if (!cell) return null;
+          if (activeMode === 'pr') return row.isPartialDay ? null : (cell.weatherPrPct ?? null);
+          if (activeMode === 'ratio') return cell.ratioVsRefPct ?? null;
+          return row.isPartialDay ? null : (cell.kwh ?? null);
+        }),
+        ...(faultPts.length
+          ? {
+              markPoint: {
+                symbol: 'pin',
+                symbolSize: 24,
+                label: { fontSize: 10, fontWeight: 700, color: '#fff' },
+                data: faultPts,
+              },
+            }
+          : {}),
+        ...(idx === 0 && allMarkLines.length
+          ? {
+              markLine: {
+                silent: true,
+                symbol: 'none',
+                data: allMarkLines,
+              },
+            }
+          : {}),
+      };
+    });
 
     if (expectedLabel && expectedCurvePlant) {
       lineSeries.push({
@@ -203,7 +234,24 @@ export default function PanelCleaningTracker({
       color: seriesColors,
       tooltip: {
         trigger: 'axis',
-        valueFormatter: (v) => (v == null ? '—' : `${v} ${unit}`),
+        formatter: (items) => {
+          if (!Array.isArray(items) || !items.length) return '';
+          const rIdx = items[0].dataIndex;
+          const row = visibleSeries[rIdx];
+          if (!row) return '';
+          const lines = [`<b>${row.date}</b>${row.cloudPct != null ? ` · Cloud ${row.cloudPct}%` : ''}`];
+          const anomalies = [];
+          for (const item of items) {
+            if (item.value == null) continue;
+            lines.push(`${item.marker} ${item.seriesName}: <b>${item.value} ${unit}</b>`);
+            const note = row.plants?.[item.seriesName]?.anomalyNote;
+            if (note) anomalies.push(`${item.seriesName}: ${note}`);
+          }
+          for (const a of anomalies) {
+            lines.push(`<span style="color:#f87171">! ${a}</span>`);
+          }
+          return lines.join('<br/>');
+        },
       },
       legend: { top: 0, left: 12, right: 12, type: 'plain', data: legendItems },
       grid: { left: 52, right: 16, top: legendItems.length > 2 ? 58 : 42, bottom: 26 },
@@ -248,6 +296,10 @@ export default function PanelCleaningTracker({
 
   const summaryPlants = focusName && plantNames.includes(focusName) ? [focusName] : plantNames;
   const visibleLogs = (data?.logs || []).filter((l) => !focusName || l.plantName === focusName);
+  const anomalyDays = (data?.series || []).flatMap((row) => summaryPlants.flatMap((plant) => {
+    const note = row.plants?.[plant]?.anomalyNote;
+    return note && !row.isPartialDay ? [{ day: row.date, plant, note }] : [];
+  })).reverse();
 
   return (
     <section className="sp-card sp-cleaning-section" aria-label="Panel cleaning history and soiling tracker">
@@ -292,20 +344,24 @@ export default function PanelCleaningTracker({
               )}
             </div>
           )}
-          <button
-            type="button"
-            className="solar-button solar-button-primary"
-            onClick={() => setShowForm((v) => !v)}
-          >
-            <Plus size={14} aria-hidden="true" />
-            {showForm ? 'Close' : 'Log panel wash'}
-          </button>
+          {editableAccounts.length > 0 ? (
+            <button
+              type="button"
+              className="solar-button solar-button-primary"
+              onClick={() => setShowForm((v) => !v)}
+            >
+              <Plus size={14} aria-hidden="true" />
+              {showForm ? 'Close' : 'Log panel wash'}
+            </button>
+          ) : (
+            <span className="sp-pill">Owner manages wash logs</span>
+          )}
         </div>
       </div>
 
-      {showForm && (
+      {showForm && editableAccounts.length > 0 && (
         <form onSubmit={handleAddWash} className="sp-wash-form">
-          {accounts.length > 1 && (
+          {editableAccounts.length > 1 && (
             <label className="sp-wash-field">
               <span>Plant</span>
               <select
@@ -313,7 +369,7 @@ export default function PanelCleaningTracker({
                 onChange={(e) => setWashAccountId(e.target.value)}
                 className="sp-site-input"
               >
-                {accounts.map((a) => (
+                {editableAccounts.map((a) => (
                   <option key={a.id} value={a.id}>{a.name}</option>
                 ))}
               </select>
@@ -373,6 +429,11 @@ export default function PanelCleaningTracker({
                   </div>
                 </div>
                 <p className="sp-muted-line">{ps.recommendationText}</p>
+                {ps.lastWashDate === todayStr && data?.multiPlant && (
+                  <p className="sp-muted-line">
+                    Today is still in progress — tap <strong>% vs {data.referencePlant}</strong> for live morning comparison; full Weather PR settles after sunset.
+                  </p>
+                )}
               </div>
             );
           })}
@@ -392,15 +453,29 @@ export default function PanelCleaningTracker({
           }
           subtitle={
             activeMode === 'pr'
-              ? `Actual kWh divided by Open-Meteo sky sunlight — flat across cloudy days, drops only when panels need cleaning (baseline ~${data?.expectedPrPct || 78}% PR)`
+              ? 'AC yield normalized by estimated sunlight and array rating. Inspect low days for weather, telemetry gaps, or faults.'
               : data?.weatherAvailable
-                ? 'Dashed curve shows Open-Meteo sky expected kWh (~78% PR); vertical markers show logged washes'
+                ? 'Dashed curve is the daily weather model. Inspect a low day for the intraday duration.'
                 : 'Vertical dashed lines mark logged washes (45-day daily report)'
           }
           icon={Droplets}
           option={chartOption}
           heightClass="sp-forensic-plot"
         />
+      )}
+
+      {onInspectDay && anomalyDays.length > 0 && (
+        <details className="solar-disclosure sp-wash-history">
+          <summary>Inspect low-output days</summary>
+          <ul className="sp-wash-list">
+            {anomalyDays.map(({ day, plant, note }) => (
+              <li key={`${day}-${plant}`}>
+                <span><strong>{plant} · {day}</strong><br />{note}</span>
+                <button type="button" className="solar-button" onClick={() => onInspectDay(day)}>Inspect day</button>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {visibleLogs.length > 0 && (
@@ -413,14 +488,16 @@ export default function PanelCleaningTracker({
                   <strong>{log.plantName}</strong> · {log.cleanedDate}
                   {log.note ? ` · ${log.note}` : ''}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => handleDeleteWash(log.id)}
-                  className="sp-link-btn"
-                  aria-label={`Remove ${log.plantName} wash on ${log.cleanedDate}`}
-                >
-                  <Trash2 size={13} aria-hidden="true" />
-                </button>
+                {editableAccountIds.has(log.accountId) && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteWash(log.id)}
+                    className="sp-link-btn"
+                    aria-label={`Remove ${log.plantName} wash on ${log.cleanedDate}`}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                  </button>
+                )}
               </li>
             ))}
           </ul>

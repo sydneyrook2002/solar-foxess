@@ -1,0 +1,99 @@
+// Soiling evidence. The satellite sunlight model is noisy day to day, so it can only ever say "possible".
+// The strong evidence is a neighbouring plant under the same sky: if it jumps after a wash, dust was costing energy.
+const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null; };
+const sd = (a) => { const m = mean(a); return a.length > 2 ? Math.sqrt(mean(a.map((x) => (x - m) ** 2))) : null; };
+
+export function modelEvidence(series, washDate) {
+  let days = series.filter((r) => !r.partial && r.weatherPrPct != null && r.weatherPrPct > 20);
+  if (washDate) {
+    // Dust can only build up after the last wash, so judge from that day on and never against pre-wash days.
+    const post = days.filter((r) => r.date >= washDate);
+    const pre = days.filter((r) => r.date < washDate).slice(-10).map((r) => r.weatherPrPct);
+    if (post.length < 7) {
+      const before = median(pre); const after = post.length ? median(post.map((r) => r.weatherPrPct)) : null;
+      return { verdict: 'washed', washDate, days: post.length, before, after, lift: before != null && after != null ? after - before : null, noise: sd(pre) };
+    }
+    days = post;
+  }
+  if (days.length < (washDate ? 7 : 10)) return { verdict: 'insufficient', days: days.length };
+  const prs = days.map((r) => r.weatherPrPct);
+  const recent = median(prs.slice(-5));
+  const best = median([...prs.slice(-30)].sort((a, b) => b - a).slice(0, 5));
+  const noise = sd(prs.slice(-14)) ?? 6;
+  const gap = best - recent;
+  const verdict = gap >= 8 && gap >= 2 * noise ? 'likely' : gap >= 5 && gap >= 1 * noise ? 'possible' : 'none';
+  return { verdict, recent, best, gap, noise, days: days.length };
+}
+
+// For every logged wash of ANOTHER plant, how much did that plant's output change relative to this one?
+export function peerWashEvidence({ ownName, plants, logs }) {
+  const out = [];
+  for (const log of logs || []) {
+    if (log.plantName === ownName) continue;
+    const washDate = (log.cleanedDate || '').slice(0, 10);
+    const rows = plants.filter((r) => r.own?.specificYield && r.peer?.[log.plantName]?.specificYield);
+    const ratio = (r) => r.peer[log.plantName].specificYield / r.own.specificYield;
+    const before = rows.filter((r) => r.date < washDate && !r.partial).slice(-10).map(ratio);
+    const after = rows.filter((r) => r.date >= washDate && !r.partial && (r.own.kwh ?? 0) >= 3).map(ratio);
+    if (before.length < 5 || !after.length) continue;
+    const jump = (mean(after) / mean(before) - 1) * 100;
+    const noise = ((sd(before) ?? 0) / mean(before)) * 100;
+    out.push({ plant: log.plantName, date: washDate, beforePct: mean(before) * 100, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: Math.abs(jump) >= Math.max(3, 2.5 * noise) });
+  }
+  return out.sort((a, b) => Math.abs(b.jumpPct) - Math.abs(a.jumpPct))[0] || null;
+}
+
+// Re-shape the tracker response into rows of {date, partial, own, peer:{name: stats}}.
+export function alignSeries(tracker, ownName) {
+  return (tracker?.series || []).map((r) => ({
+    date: r.date, partial: r.isPartialDay, own: r.plants?.[ownName],
+    peer: Object.fromEntries(Object.entries(r.plants || {}).filter(([n]) => n !== ownName)),
+  }));
+}
+
+// Same-sky check against neighbouring plants: is the latest complete day's ratio to each peer in line with its usual ratio?
+export function peerPace({ ownName, plants, logs, today }) {
+  const out = [];
+  const cutoff = new Date(Date.parse(`${today}T12:00:00Z`) - 14 * 86_400_000).toISOString().slice(0, 10);
+  if ((logs || []).some((l) => l.plantName === ownName && (l.cleanedDate || '').slice(0, 10) >= cutoff)) return out;
+  const names = new Set(plants.flatMap((r) => Object.keys(r.peer || {})));
+  for (const name of names) {
+    const washed = (logs || []).some((l) => l.plantName === name && (l.cleanedDate || '').slice(0, 10) >= new Date(Date.parse(`${today}T12:00:00Z`) - 14 * 86_400_000).toISOString().slice(0, 10));
+    if (washed) continue;
+    const rows = plants.filter((r) => !r.partial && r.own?.specificYield > 0.3 && r.peer[name]?.specificYield > 0.3);
+    if (rows.length < 8) continue;
+    const ratios = rows.map((r) => r.peer[name].specificYield / r.own.specificYield);
+    const recent = ratios.slice(-2); const base = ratios.slice(-12, -2);
+    if (base.length < 6) continue;
+    const bm = median(base); const noise = ((sd(base) ?? 0) / bm) * 100;
+    // own plant relative to the peer: > 0 means we are doing better than usual
+    const devPct = (bm / mean(recent) - 1) * 100;
+    if (noise > 10) continue;
+    out.push({ plant: name, devPct, noisePct: noise, usualPct: (1 / bm) * 100, days: base.length, date: rows.at(-1).date, clear: Math.abs(devPct) >= Math.max(4, 2.5 * noise) });
+  }
+  return out.sort((a, b) => (b.clear - a.clear) || (a.noisePct - b.noisePct));
+}
+
+// How much did this plant's own wash lift it against each neighbour? Uses the steadiest neighbour as the yardstick.
+export function ownWashEvidence({ ownName, plants, logs }) {
+  const out = [];
+  for (const log of (logs || []).filter((l) => l.plantName === ownName)) {
+    const washDate = (log.cleanedDate || '').slice(0, 10);
+    const names = new Set(plants.flatMap((r) => Object.keys(r.peer || {})));
+    for (const name of names) {
+      const rows = plants.filter((r) => r.own?.specificYield && r.peer?.[name]?.specificYield);
+      const ratio = (r) => r.own.specificYield / r.peer[name].specificYield;
+      const before = rows.filter((r) => r.date < washDate && !r.partial).slice(-10).map(ratio);
+      // Only complete days: NE and SW roofs make different shares of the morning and afternoon, so a part-day ratio is biased.
+      const after = rows.filter((r) => r.date >= washDate && !r.partial && (r.own.kwh ?? 0) >= 3).map(ratio);
+      if (before.length < 5) continue;
+      const noise = ((sd(before) ?? 0) / mean(before)) * 100;
+      if (noise > 10) continue;
+      if (!after.length) { out.push({ peer: name, date: washDate, pending: true, noisePct: noise, beforeDays: before.length, afterDays: 0, clear: false, jumpPct: 0 }); continue; }
+      const jump = (mean(after) / mean(before) - 1) * 100;
+      out.push({ peer: name, date: washDate, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: Math.abs(jump) >= Math.max(3, 2.5 * noise) });
+    }
+  }
+  return out.sort((a, b) => a.noisePct - b.noisePct)[0] || null;
+}

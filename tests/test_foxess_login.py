@@ -31,6 +31,53 @@ class _FakeResponse:
 
 
 class FoxessLoginIntegrationTest(unittest.TestCase):
+    def test_weather_baseline_requires_complete_prior_days(self):
+        from analytics import assess_plant_pr, estimate_plant_pr
+
+        dates = [f"2026-11-{i:02d}" for i in range(1, 8)]
+        hours = [
+            {"date": day, "hour": hour, "gtiWm2": 400}
+            for day in dates
+            for hour in range(5, 20)
+        ]
+        weather = {"tiltedPlane": True, "hours": hours}
+        generation = {day: 14.4 for day in dates}
+        generation[dates[-1]] = 6.3
+        self.assertEqual(estimate_plant_pr(weather, generation, 3), (0.8, 6))
+        self.assertIsNone(estimate_plant_pr({**weather, "hours": hours[45:]}, generation, 3))
+        horizontal = {**weather, "hours": [{**hour, "tilted": False} for hour in hours]}
+        fit, diagnostics = assess_plant_pr(horizontal, generation, 3)
+        self.assertIsNone(fit)
+        self.assertEqual(diagnostics["completeIrradianceDays"], 0)
+        self.assertEqual(diagnostics["generationDays"], 7)
+
+    def test_weather_comparison_uses_same_measured_intervals(self):
+        from analytics import SOLAR_TIMEZONE, summarize_single_plant_weather
+
+        def ts(hour, minute=0):
+            return int(datetime(2026, 11, 10, hour, minute, tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+
+        readings = [{"variable": "generationPower", "data": [
+            {"time": f"2026-11-10 10:{minute:02d}:00", "value": 1.2}
+            for minute in (0, 7, 10, 40, 45)
+        ]}]
+        hours = [{
+            "isoHour": f"2026-11-10 {hour:02d}:00", "date": "2026-11-10", "hour": hour,
+            "ghiWm2": 600, "gtiWm2": None if hour == 11 else 500,
+        } for hour in range(6, 19)]
+        result = summarize_single_plant_weather(
+            readings, {"tiltedPlane": True, "hours": hours}, 3, begin_ms=ts(10), end_ms=ts(11),
+        )
+        self.assertEqual(result["actualAcKwh"], 0.3)
+        self.assertIsNone(result["expectedAcKwh"])
+        self.assertIsNone(result["actualVsExpectedPct"])
+        hours[5]["gtiWm2"] = 500
+        result = summarize_single_plant_weather(
+            readings, {"tiltedPlane": True, "hours": hours}, 3, begin_ms=ts(10), end_ms=ts(11),
+        )
+        self.assertEqual(result["weatherMatchedIntervals"], 3)
+        self.assertEqual(result["expectedAcKwh"], 0.29)
+
     def test_retrieve_existing_active_key_without_creating(self):
         calls = []
 
@@ -77,8 +124,26 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
         self.assertEqual(res["action"], "created")
         self.assertEqual(res["keyId"], "created-1")
 
+    def test_missing_key_is_not_created_unless_allowed(self):
+        calls = []
+
+        def fake_request(session, method, url, json=None, timeout=None, allow_redirects=False):
+            endpoint = url.replace(api_key.BASE_URL, "")
+            calls.append((method, endpoint))
+            if endpoint == "/open-api-hub/auth/login/v2":
+                return _FakeResponse(200, {"errno": 0, "result": {"token": "jwt-789", "username": "none@site.test"}})
+            if endpoint == "/open-api-hub/api-keys" and method == "GET":
+                return _FakeResponse(200, {"errno": 0, "result": []})
+            raise AssertionError(f"Unexpected call: {method} {endpoint}")
+
+        with patch.object(api_key.requests.Session, "request", autospec=True, side_effect=fake_request):
+            with self.assertRaises(api_key.FoxESSAuthError) as ctx:
+                api_key.retrieve_or_create_foxess_api_key("none@site.test", "pass123")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertNotIn(("POST", "/open-api-hub/api-keys"), calls)
+
     def test_foxess_login_endpoint_and_add_account_never_store_password(self):
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"SOLAR_LOCAL_PREVIEW": "true"}, clear=True):
             db_path = Path(root) / "solar.db"
             with (
                 patch.object(storage, "SQLITE_PATH", db_path),
@@ -151,7 +216,6 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
     def test_hybrid_foxess_workspace_login_caches_in_db_and_checks_cleaning_api(self):
         env = {
             "SESSION_SECRET": "test-foxess-session-secret",
-            "SOLAR_WEB_PASSWORD": "owner-gate-password",
         }
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, env, clear=True):
             db_path = Path(root) / "solar.db"
@@ -309,7 +373,7 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
         import analytics
 
         def make_day(day_str: str, irrad_wm2_per_hr: float, cloud: float):
-            return [{"date": day_str, "hour": h, "isoHour": f"{day_str} {h:02d}:00", "ghiWm2": irrad_wm2_per_hr, "gtiWm2": irrad_wm2_per_hr, "cloudPct": cloud} for h in range(8, 16)]
+            return [{"date": day_str, "hour": h, "isoHour": f"{day_str} {h:02d}:00", "ghiWm2": irrad_wm2_per_hr if 8 <= h < 16 else 0.0, "gtiWm2": irrad_wm2_per_hr if 8 <= h < 16 else 0.0, "cloudPct": cloud} for h in range(5, 20)]
 
         hours = (
             make_day("2026-11-30", 300.0, 75.0)
@@ -348,8 +412,9 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
         # 20 days around ~77% PR with 3 outlier 88% PR days, ending at 74% PR (healthy, NOT dirty)
         for i in range(20):
             d_str = (start + timedelta(days=i)).isoformat()
-            for h in range(8, 16):
-                hours.append({"date": d_str, "hour": h, "isoHour": f"{d_str} {h:02d}:00", "ghiWm2": 500.0, "gtiWm2": 500.0, "cloudPct": 20.0})
+            for h in range(5, 20):
+                level = 500.0 if 8 <= h < 16 else 0.0
+                hours.append({"date": d_str, "hour": h, "isoHour": f"{d_str} {h:02d}:00", "ghiWm2": level, "gtiWm2": level, "cloudPct": 20.0})
             pr = 0.88 if i in (2, 7, 13) else (0.74 if i >= 17 else 0.77)
             daily["Healthy Roof"][d_str] = round(3.0 * 4.0 * pr, 2)
 
@@ -364,6 +429,186 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
         ps = res["plantSummaries"]["Healthy Roof"]
         self.assertFalse(ps["cleanRecommended"])
         self.assertGreater(ps["decayFromPeakPct"], -10.0)
+
+    def test_5min_time_of_day_alignment_and_cleaning_fault_metadata(self):
+        import analytics
+
+        # Verify 5-minute Open-Meteo interpolation produces Morning, Midday & Afternoon averages
+        wx = {
+            "tiltedPlane": True,
+            "hours": [],
+            "minutely15": [
+                {"isoTime": f"2026-12-03 {h:02d}:{m:02d}", "date": "2026-12-03", "hour": h, "ghiWm2": 500.0, "gtiWm2": 500.0}
+                for h in range(7, 17)
+                for m in (0, 15, 30, 45)
+            ],
+        }
+        pts = []
+        for h, m in [(8, 5), (8, 10), (12, 5), (12, 10), (15, 5), (15, 10)]:
+            ts = int(datetime(2026, 12, 3, h, m, tzinfo=analytics.SOLAR_TIMEZONE).timestamp() * 1000)
+            # 500 W/m2 * 4.0 kWp * 0.78 = 1.56 kW expected
+            pts.append((ts, 1.56))
+        tod = analytics._compute_time_of_day_alignment(wx, pts, dc_capacity_kwp=4.0, use_tilted=True)
+        self.assertEqual([r["key"] for r in tod["timeOfDay"]], ["morning", "midday", "afternoon"])
+        for row in tod["timeOfDay"]:
+            self.assertAlmostEqual(row["expectedAvgKw"], 1.56, places=2)
+            self.assertAlmostEqual(row["actualAvgKw"], 1.56, places=2)
+            self.assertAlmostEqual(row["vsExpectedPct"], 100.0, places=1)
+
+        # Verify _correlate_weather handles daytime_rows['ts'] cleanly
+        daytime_rows = [
+            {
+                "ts": ts,
+                "isoTime": datetime.fromtimestamp(ts / 1000.0, tz=analytics.SOLAR_TIMEZONE).strftime("%Y-%m-%d %H:%M"),
+                "shortTime": datetime.fromtimestamp(ts / 1000.0, tz=analytics.SOLAR_TIMEZONE).strftime("%m-%d %H:%M"),
+                "plants": {"Pugal": {"generationPower": kw, "totalPvPower": kw}},
+            }
+            for ts, kw in pts
+        ]
+        corr = analytics._correlate_weather(
+            daytime_rows=daytime_rows,
+            hourly_profile=[{"hour": h} for h in range(6, 19)],
+            plant_names=["Pugal"],
+            plant_stats={"Pugal": {"dcCapacityKwp": 4.0, "matchedAcKwh": 10.0}},
+            reference_plant="Pugal",
+            weather_data={
+                "location": {"name": "Salem", "admin1": "Tamil Nadu"},
+                "tiltedPlane": True,
+                "hours": [
+                    {"isoHour": f"2026-12-03 {h:02d}:00", "date": "2026-12-03", "hour": h, "ghiWm2": 500.0, "gtiWm2": 500.0, "cloudPct": 20.0, "tempC": 28.0}
+                    for h in range(6, 19)
+                ],
+                "minutely15": wx["minutely15"],
+            },
+        )
+        self.assertIsNotNone(corr)
+        self.assertEqual(len(corr["plants"]["Pugal"]["timeOfDay"]), 3)
+
+        # Verify fault day stays in series with anomaly metadata and does not trigger false soiling alarm
+        fault_hours = [{"date": f"2026-11-{d:02d}", "hour": h, "isoHour": f"2026-11-{d:02d} {h:02d}:00", "ghiWm2": 500.0 if 8 <= h < 16 else 0.0, "gtiWm2": 500.0 if 8 <= h < 16 else 0.0, "cloudPct": 20.0} for d in range(1, 21) for h in range(5, 20)]
+        fault_daily = {"Pugal": {f"2026-11-{d:02d}": (5.7 if d == 19 else 12.2) for d in range(1, 21)}}
+        faults_map = {"Pugal": {"2026-11-19": [{"code": "3009", "message": "No utility"}]}}
+        clean_res = analytics.compute_cleaning_analytics(
+            daily_by_plant=fault_daily,
+            plant_capacities={"Pugal": 3.9},
+            cleaning_logs=[],
+            today_date="2026-11-20",
+            plant_weather_map={"Pugal": {"tiltedPlane": True, "hours": fault_hours, "minutely15": []}},
+            now_ist=datetime(2026, 11, 20, 20, 0),
+            faults_by_plant_day=faults_map,
+        )
+        day19 = next(r for r in clean_res["series"] if r["date"] == "2026-11-19")["plants"]["Pugal"]
+        self.assertEqual(day19["kwh"], 5.7)
+        self.assertIn("3009", day19["anomalyNote"])
+        self.assertFalse(clean_res["plantSummaries"]["Pugal"]["cleanRecommended"])
+
+    def test_canonical_plant_sharing_rbac_and_viewer_sync(self):
+        env = {
+            "SESSION_SECRET": "test-rbac-session-secret",
+        }
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, env, clear=True):
+            db_path = Path(root) / "solar.db"
+
+            def fake_extract(username, password, base_url="https://www.foxesscloud.com", create_if_missing=True, **kwargs):
+                if username.lower().startswith("pugal") and password == "pugal-pass":
+                    return {"apiKey": "key-pugal-1111", "action": "revealed", "keyId": "kp", "maskedKey": "key-****1111", "foxessUsername": username, "foxessName": "Pugal Roof"}
+                if username.lower().startswith("thiru") and password == "thiru-pass":
+                    return {"apiKey": "key-thiru-2222", "action": "revealed", "keyId": "kt", "maskedKey": "key-****2222", "foxessUsername": username, "foxessName": "Thiru Roof"}
+                raise api_key.FoxESSAuthError("Invalid FoxESS credentials", status_code=401)
+
+            def fake_list_devices(client):
+                if client.api_key == "key-pugal-1111":
+                    return {"data": [{"deviceSN": "SN-PUGAL", "deviceType": "G3", "stationName": "Pugal Roof"}]}
+                if client.api_key == "key-thiru-2222":
+                    return {"data": [{"deviceSN": "SN-THIRU", "deviceType": "G3", "stationName": "Thiru Roof"}]}
+                return {"data": []}
+
+            with (
+                patch.object(storage, "SQLITE_PATH", db_path),
+                patch.object(storage, "DATA_DIR", Path(root)),
+                patch.object(storage, "_schema_ready", False),
+                patch.object(storage, "load_project_env"),
+                patch.object(server, "RUNNING_ON_RENDER", False),
+                patch.object(server, "_auth_attempts", server.OrderedDict()),
+                patch.object(server, "_cache", server.OrderedDict()),
+                patch.object(server, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
+                patch.object(server.FoxESSClient, "list_devices", autospec=True, side_effect=fake_list_devices),
+                patch.object(server.FoxESSClient, "get_plant_list", return_value={"data": []}),
+                patch.object(server.FoxESSClient, "get_access_count", return_value=None),
+                socket.socket() as listener,
+            ):
+                listener.bind(("127.0.0.1", 0))
+                host, port = listener.getsockname()
+                api = uvicorn.Server(uvicorn.Config(server.app, log_level="error"))
+                worker = threading.Thread(target=api.run, kwargs={"sockets": [listener]}, daemon=True)
+                worker.start()
+                try:
+                    for _ in range(200):
+                        if api.started:
+                            break
+                        time.sleep(0.025)
+                    self.assertTrue(api.started)
+                    base = f"http://{host}:{port}"
+
+                    pugal_client = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                    thiru_client = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+                    pugal_client.open(Request(f"{base}/api/auth/foxess", data=json.dumps({"username": "pugal@site.test", "password": "pugal-pass"}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=10)
+                    pugal_accs = json.load(pugal_client.open(f"{base}/api/accounts", timeout=10))["accounts"]
+                    self.assertEqual(len(pugal_accs), 1)
+                    self.assertTrue(pugal_accs[0]["canEdit"])
+                    pugal_id = pugal_accs[0]["id"]
+
+                    thiru_client.open(Request(f"{base}/api/auth/foxess", data=json.dumps({"username": "thiru@site.test", "password": "thiru-pass"}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=10)
+                    # Link Pugal for comparison (read-only) using only credentials + optional label
+                    link_res = json.load(thiru_client.open(
+                        Request(
+                            f"{base}/api/accounts",
+                            data=json.dumps({"name": "Pugal Roof", "foxessUsername": "pugal@site.test", "foxessPassword": "pugal-pass", "forComparison": True, "dcCapacityKwp": 9.9}).encode(),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        ),
+                        timeout=10,
+                    ))
+                    self.assertEqual(link_res["id"], pugal_id)
+                    self.assertFalse(link_res["canEdit"])
+                    self.assertEqual(link_res["accessRole"], "viewer")
+                    self.assertEqual(link_res["keyPreview"], "Shared (read-only)")
+
+                    # Default overview ordering puts Thiru's own plant first, Pugal second
+                    thiru_accs = json.load(thiru_client.open(f"{base}/api/accounts", timeout=10))["accounts"]
+                    self.assertEqual([a["name"] for a in thiru_accs], ["Thiru Roof", "Pugal Roof"])
+
+                    # Viewer cannot edit Pugal or log a wash on Pugal (403 Forbidden)
+                    with self.assertRaises(HTTPError) as e_put:
+                        thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"dcCapacityKwp": 9.9}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10)
+                    self.assertEqual(e_put.exception.code, 403)
+
+                    today_s = datetime.now(server.SOLAR_TIMEZONE).date().isoformat()
+                    with self.assertRaises(HTTPError) as e_clean:
+                        thiru_client.open(Request(f"{base}/api/cleaning", data=json.dumps({"accountId": pugal_id, "cleanedDate": today_s}).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=10)
+                    self.assertEqual(e_clean.exception.code, 403)
+
+                    # Owner (Pugal) updates DC capacity -> automatically reflects in Thiru's read-only view!
+                    pugal_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"dcCapacityKwp": 4.25}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10)
+                    thiru_accs_after = json.load(thiru_client.open(f"{base}/api/accounts", timeout=10))["accounts"]
+                    pugal_in_thiru = next(a for a in thiru_accs_after if a["id"] == pugal_id)
+                    self.assertEqual(pugal_in_thiru["dcCapacityKwp"], 4.25)
+
+                    # Viewer unlinks Pugal -> removes ONLY link, Pugal still owns plant
+                    unlink_res = json.load(thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", method="DELETE"), timeout=10))
+                    self.assertTrue(unlink_res["unlinked"])
+                    self.assertFalse(unlink_res["deleted"])
+                    pugal_still_here = json.load(pugal_client.open(f"{base}/api/accounts", timeout=10))["accounts"]
+                    self.assertEqual(len(pugal_still_here), 1)
+
+                    with self.assertRaises(HTTPError) as other_device:
+                        thiru_client.open(f"{base}/api/accounts/{pugal_id}/devices/other-inverter/faults?day={today_s}", timeout=10)
+                    self.assertEqual(other_device.exception.code, 404)
+                finally:
+                    api.should_exit = True
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
 
 
 if __name__ == "__main__":
