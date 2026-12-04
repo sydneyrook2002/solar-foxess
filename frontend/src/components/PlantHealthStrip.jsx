@@ -10,7 +10,6 @@ import {
   ShieldAlert,
   Thermometer,
   UtilityPole,
-  ZapOff,
 } from 'lucide-react';
 import { correlateOutagesWithFaults } from '../plantAnalysis';
 import { formatSolarClock, formatSolarTime } from '../solarTime';
@@ -29,6 +28,7 @@ export default function PlantHealthStrip({
   onInspect,
   recentFaultNotice,
   onViewRecentFaults,
+  historyError = null,
 }) {
   const [showAllFaults, setShowAllFaults] = useState(false);
 
@@ -43,10 +43,11 @@ export default function PlantHealthStrip({
     zeroOutages,
     outageMinutes,
     wholePlantNoGeneration,
+    activeAcSamples,
+    acPowerStats,
     gridZeroVoltCount,
     gridVoltActiveStats,
     gridFreqActiveStats,
-    pvVoltStats,
     invTempStats,
     ambientTempStats,
   } = diagnostics;
@@ -61,15 +62,25 @@ export default function PlantHealthStrip({
   const hiddenCount = combinedItems.length - visibleItems.length;
 
   // Card 1: Whole-plant generation / outage status
-  let genTone = 'is-ok';
-  let genTitle = 'Continuous output';
-  let genSub = '0 daylight generation drops';
+  const hasGenerationHistory = activeAcSamples >= 2;
+  let genTone = hasGenerationHistory ? 'is-ok' : '';
+  let genTitle = hasGenerationHistory ? 'No stops detected' : 'Insufficient generation data';
+  let genSub = hasGenerationHistory ? 'Based on reported AC readings' : 'More AC readings are needed';
+  if (historyError) {
+    genTone = 'is-bad';
+    genTitle = 'History request failed';
+    genSub = historyError;
+  } else if (!acPowerStats) {
+    genTitle = 'No AC readings';
+    genSub = 'No inverter output samples in this range';
+  } else if (!activeAcSamples) {
+    genTitle = 'No AC generation recorded';
+    genSub = 'Reported output stayed near 0 kW';
+  }
   if (wholePlantNoGeneration) {
     genTone = 'is-bad';
-    genTitle = 'Whole generation down';
-    genSub = pvVoltStats?.max
-      ? `Panels sunlit (${fmt(pvVoltStats.max, 0)} V DC), 0 kW AC`
-      : '0 kW output during solar window';
+    genTitle = 'DC input with zero AC output';
+    genSub = 'Multiple paired readings show PV power and 0 kW AC';
   } else if (outageItems.length > 0) {
     genTone = 'is-warn';
     genTitle = `${outageItems.length} zero-output ${outageItems.length === 1 ? 'stop' : 'stops'}`;
@@ -81,7 +92,7 @@ export default function PlantHealthStrip({
   }
 
   // Card 2: Panel DC vs Inverter AC conversion
-  let convTone = 'is-ok';
+  let convTone = weightedEfficiencyPct != null ? 'is-ok' : '';
   let convTitle = weightedEfficiencyPct != null ? `${fmt(weightedEfficiencyPct, 1)}% DC → AC` : 'Awaiting DC+AC';
   let convSub =
     conversionLossKwh != null && dcKwh != null
@@ -96,7 +107,7 @@ export default function PlantHealthStrip({
   }
 
   // Card 3: Grid quality & utility outages
-  let gridTone = 'is-ok';
+  let gridTone = gridVoltActiveStats ? 'is-ok' : '';
   let gridTitle = gridVoltActiveStats
     ? `${fmt(gridVoltActiveStats.min, 0)}–${fmt(gridVoltActiveStats.max, 0)} V`
     : 'No grid samples';
@@ -116,14 +127,14 @@ export default function PlantHealthStrip({
   const peakInv = invTempStats?.max ?? null;
   const avgAmb = ambientTempStats?.avg ?? null;
   const invDelta = peakInv != null && avgAmb != null ? peakInv - avgAmb : null;
-  let thermTone = 'is-ok';
+  let thermTone = peakInv != null ? 'is-ok' : '';
   let thermTitle = peakInv != null ? `${fmt(peakInv, 0)} °C inv peak` : 'No temp data';
   let thermSub =
     peakInv != null
       ? invDelta != null && invDelta >= 0
         ? `Avg ${fmt(invTempStats.avg, 0)} °C · +${fmt(invDelta, 0)} °C vs ambient`
         : `Average ${fmt(invTempStats.avg, 0)} °C`
-      : 'Sensor offline';
+      : 'No temperature samples in this range';
   if (peakInv != null && peakInv >= 68) {
     thermTone = 'is-bad';
     thermSub = `High thermal load · derating risk`;
@@ -139,7 +150,7 @@ export default function PlantHealthStrip({
         <div className={`sp-health-card ${genTone}`}>
           <div className="sp-health-top">
             <span className="sp-health-label">
-              {genTone === 'is-ok' ? <CheckCircle2 size={14} aria-hidden="true" /> : <ZapOff size={14} aria-hidden="true" />}
+              {genTone === 'is-ok' ? <CheckCircle2 size={14} aria-hidden="true" /> : <Activity size={14} aria-hidden="true" />}
               Generation status
             </span>
             {firstOutageTs != null && (

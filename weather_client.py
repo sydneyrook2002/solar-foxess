@@ -212,14 +212,14 @@ def fetch_hourly_solar_weather(
 
     b_str = begin_date.isoformat()
     e_str = clamped_end.isoformat()
-    cache_key = f"{geo['latitude']:.4f},{geo['longitude']:.4f}:{tilt_val}:{om_az}:{b_str}:{e_str}"
+    cache_key = f"v2:{geo['latitude']:.4f},{geo['longitude']:.4f}:{tilt_val}:{om_az}:{b_str}:{e_str}"
     now = time.monotonic()
     with _lock:
         hit = _wx_cache.get(cache_key)
         if hit and now - hit[0] < WEATHER_TTL_SECONDS:
             return hit[1]
 
-    # Use forecast API for recent ~60 days (includes near-real-time hourly radiation), archive for older dates
+    # Use forecast API for recent ~60 days (includes near-real-time hourly & 15-min radiation), archive for older dates
     use_archive = (today_ist - begin_date).days > 60
     endpoint = _ARCHIVE_URL if use_archive else _FORECAST_URL
     hourly_fields = "shortwave_radiation,direct_radiation,diffuse_radiation,cloud_cover,temperature_2m"
@@ -231,6 +231,8 @@ def fetch_hourly_solar_weather(
         "end_date": e_str,
         "timezone": "Asia/Kolkata",
     }
+    if not use_archive:
+        params["minutely_15"] = "shortwave_radiation,global_tilted_irradiance" if use_tilted else "shortwave_radiation"
     if use_tilted:
         params["hourly"] = f"{hourly_fields},global_tilted_irradiance"
         params["tilt"] = tilt_val
@@ -247,6 +249,8 @@ def fetch_hourly_solar_weather(
             "end_date": e_str,
             "timezone": "Asia/Kolkata",
         }
+        if not use_archive:
+            fallback_params["minutely_15"] = "shortwave_radiation"
         attempts.append((fallback_params, False))
     else:
         attempts.append((params, False))
@@ -283,6 +287,24 @@ def fetch_hourly_solar_weather(
                     "tempC": float(temps[idx]) if idx < len(temps) and temps[idx] is not None else None,
                 })
 
+            m15_raw = raw.get("minutely_15") or {}
+            m15_times = m15_raw.get("time") or []
+            m15_ghi = m15_raw.get("shortwave_radiation") or []
+            m15_gti = m15_raw.get("global_tilted_irradiance") or []
+            minutely15: list[dict[str, Any]] = []
+            for idx, t_str in enumerate(m15_times):
+                if not isinstance(t_str, str) or len(t_str) < 16:
+                    continue
+                ghi_v = float(m15_ghi[idx]) if idx < len(m15_ghi) and m15_ghi[idx] is not None else None
+                gti_v = float(m15_gti[idx]) if req_tilted and idx < len(m15_gti) and m15_gti[idx] is not None else None
+                minutely15.append({
+                    "isoTime": t_str.replace("T", " "),
+                    "date": t_str[:10],
+                    "hour": int(t_str[11:13]),
+                    "ghiWm2": ghi_v,
+                    "gtiWm2": gti_v if gti_v is not None else ghi_v,
+                })
+
             if hours:
                 _last_wx_error = None
                 payload = {
@@ -297,6 +319,7 @@ def fetch_hourly_solar_weather(
                     "startDate": b_str,
                     "endDate": e_str,
                     "hours": hours,
+                    "minutely15": minutely15,
                 }
                 break
         except urllib.error.HTTPError as exc:

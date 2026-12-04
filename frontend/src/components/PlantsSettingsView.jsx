@@ -22,6 +22,7 @@ import {
   deleteAccount,
   fetchConfigSnapshot,
   importConfigSnapshot,
+  loginWithFoxess,
   testAccountConnection,
   updateAccount,
   updateAppSettings,
@@ -37,8 +38,12 @@ const CURRENCY_PRESETS = [
   { code: 'AUD', symbol: 'A$', defaultTariff: 0.3, label: 'AUD (A$/kWh)' },
 ];
 
-export default function PlantsSettingsView({ accounts, settings, session, onSessionUpdated, onDataChanged }) {
+export default function PlantsSettingsView({ accounts, settings, session, onSessionUpdated, onDataChanged, onPlantAdded }) {
   const [name, setName] = useState('');
+  const [connectMode, setConnectMode] = useState('login');
+  const [foxessUsername, setFoxessUsername] = useState('');
+  const [foxessPassword, setFoxessPassword] = useState('');
+  const [createIfMissing, setCreateIfMissing] = useState(true);
   const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('https://www.foxesscloud.com');
   const [dcCapacityKwp, setDcCapacityKwp] = useState('');
@@ -54,6 +59,9 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
   const [editDc, setEditDc] = useState('');
   const [editSiteMeta, setEditSiteMeta] = useState(null);
   const [editKey, setEditKey] = useState('');
+  const [editFoxUser, setEditFoxUser] = useState('');
+  const [editFoxPass, setEditFoxPass] = useState('');
+  const [editCreateMissing, setEditCreateMissing] = useState(true);
 
   const [currencyCode, setCurrencyCode] = useState(settings?.currencyCode || 'INR');
   const [currencySymbol, setCurrencySymbol] = useState(settings?.currencySymbol || '₹');
@@ -72,28 +80,50 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
   const [savingAuth, setSavingAuth] = useState(false);
   const [authMsg, setAuthMsg] = useState('');
   const [authErr, setAuthErr] = useState('');
+  const isMember = session?.owner === false;
+  const onboarding = isMember && accounts.length === 0;
+  const minimumPasswordLength = isMember ? 12 : 4;
+
+  const applyConnectionPreview = (res) => {
+    setTestResult(res);
+    if (res.apiKey) setApiKey(res.apiKey);
+    if (!name.trim() && res.plant?.stationName) {
+      setName(res.plant.stationName);
+    }
+    if (!dcCapacityKwp && res.plant?.capacityKwp) {
+      setDcCapacityKwp(String(res.plant.capacityKwp));
+    }
+  };
 
   const handleTestKey = async () => {
-    if (!apiKey.trim()) {
-      setPlantError('Enter a FoxESS API key first.');
-      return;
-    }
     setTesting(true);
     setPlantError('');
     setTestResult(null);
     try {
-      const res = await testAccountConnection(apiKey.trim(), baseUrl.trim());
+      let res;
+      if (connectMode === 'login' && !apiKey.trim()) {
+        if (!foxessUsername.trim() || !foxessPassword) {
+          setPlantError('Enter your FoxESS username and password first.');
+          return;
+        }
+        res = await loginWithFoxess({
+          username: foxessUsername.trim(),
+          password: foxessPassword,
+          baseUrl: baseUrl.trim(),
+          createIfMissing,
+        });
+      } else {
+        if (!apiKey.trim()) {
+          setPlantError('Enter a FoxESS API key first.');
+          return;
+        }
+        res = await testAccountConnection(apiKey.trim(), baseUrl.trim());
+      }
       if (!res.deviceCount) {
-        setPlantError('FoxESS accepted the key, but this account has no visible inverters.');
+        setPlantError('FoxESS accepted the credentials, but this account has no visible inverters.');
         return;
       }
-      setTestResult(res);
-      if (!name.trim() && res.plant?.stationName) {
-        setName(res.plant.stationName);
-      }
-      if (!dcCapacityKwp && res.plant?.capacityKwp) {
-        setDcCapacityKwp(String(res.plant.capacityKwp));
-      }
+      applyConnectionPreview(res);
     } catch (err) {
       setPlantError(err.message);
     } finally {
@@ -103,23 +133,41 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
 
   const handleAddPlant = async (e) => {
     e.preventDefault();
-    if (!name.trim() || !apiKey.trim()) {
-      setPlantError('Plant name and FoxESS API key are required.');
+    const hasManualKey = Boolean(apiKey.trim());
+    const hasFoxLogin = Boolean(foxessUsername.trim() && foxessPassword);
+    if (!hasManualKey && !hasFoxLogin) {
+      setPlantError(
+        connectMode === 'login'
+          ? 'Enter your FoxESS username and password (or switch to Paste API key).'
+          : 'FoxESS API key is required.'
+      );
       return;
     }
     setSavingPlant(true);
     setPlantError('');
     setPlantSuccess('');
     try {
-      if (!testResult) {
-        const connection = await testAccountConnection(apiKey.trim(), baseUrl.trim());
-        if (!connection.deviceCount) throw new Error('This FoxESS key has no visible inverters.');
+      let resolvedKey = apiKey.trim();
+      let resolvedPreview = testResult;
+      if (!resolvedKey) {
+        resolvedPreview = await loginWithFoxess({
+          username: foxessUsername.trim(),
+          password: foxessPassword,
+          baseUrl: baseUrl.trim(),
+          createIfMissing,
+        });
+        resolvedKey = resolvedPreview.apiKey;
+      } else if (!resolvedPreview) {
+        resolvedPreview = await testAccountConnection(resolvedKey, baseUrl.trim());
       }
+      if (!resolvedPreview?.deviceCount) throw new Error('This FoxESS account has no visible inverters.');
+
+      const resolvedName = name.trim() || resolvedPreview.plant?.stationName || foxessUsername.trim() || 'FoxESS Plant';
       const dcVal = dcCapacityKwp.trim() ? Number(dcCapacityKwp) : null;
       const specSummary = buildArraySpecSummary(siteMeta);
-      await createAccount({
-        name: name.trim(),
-        apiKey: apiKey.trim(),
+      const created = await createAccount({
+        name: resolvedName,
+        apiKey: resolvedKey,
         baseUrl: baseUrl.trim() || 'https://www.foxesscloud.com',
         dcCapacityKwp: dcVal && dcVal > 0 ? dcVal : null,
         arraySpec: specSummary || null,
@@ -127,11 +175,20 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
       });
       setName('');
       setApiKey('');
+      setFoxessUsername('');
+      setFoxessPassword('');
       setDcCapacityKwp('');
       setSiteMeta(null);
       setTestResult(null);
-      setPlantSuccess('Plant added and telemetry refreshed.');
+      setPlantSuccess(
+        resolvedPreview.action === 'created'
+          ? 'New FoxESS API key created automatically and plant connected.'
+          : resolvedPreview.action === 'revealed'
+            ? 'Existing FoxESS API key extracted and plant connected.'
+            : 'Plant added and telemetry refreshed.'
+      );
       await onDataChanged(true);
+      onPlantAdded?.(created.id);
     } catch (err) {
       setPlantError(err.message);
     } finally {
@@ -145,6 +202,9 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
     setEditDc(acc.dcCapacityKwp ? String(acc.dcCapacityKwp) : '');
     setEditSiteMeta(acc.siteMeta || null);
     setEditKey('');
+    setEditFoxUser('');
+    setEditFoxPass('');
+    setEditCreateMissing(true);
   };
 
   const handleSaveEdit = async (accId) => {
@@ -156,6 +216,9 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
       await updateAccount(accId, {
         name: editName.trim() || undefined,
         apiKey: editKey.trim() || undefined,
+        foxessUsername: !editKey.trim() && editFoxUser.trim() ? editFoxUser.trim() : undefined,
+        foxessPassword: !editKey.trim() && editFoxPass ? editFoxPass : undefined,
+        createIfMissing: editCreateMissing,
         dcCapacityKwp: dcTrim ? Number(dcTrim) : null,
         clearDcCapacity: !dcTrim,
         arraySpec: specSummary || null,
@@ -164,6 +227,8 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
         clearSiteMeta: !editSiteMeta,
       });
       setEditingId(null);
+      setEditFoxUser('');
+      setEditFoxPass('');
       setPlantSuccess('Plant updated.');
       await onDataChanged(true);
     } catch (err) {
@@ -273,21 +338,143 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
   return (
     <div className="solar-view utility-view settings-dashboard">
       <header className="page-heading">
-        <div><h1>Plant settings</h1><p className="page-subtitle">Connect and manage your FoxESS plants.</p></div>
+        <div><h1>{onboarding ? 'Connect your first plant' : 'Plant settings'}</h1>
+          <p className="page-subtitle">{onboarding ? 'Link your inverter to open its dashboard.' : 'Connect and manage your FoxESS plants.'}</p>
+        </div>
         {accounts.length > 0 && <a className="solar-button solar-button-primary" href="#connect-plant"><Plus size={17} aria-hidden="true" /> Connect plant</a>}
       </header>
       {settings?.temporaryStorage && (
         <p className="analysis-note">On Render Free, dashboard changes reset when the service sleeps or restarts. Set plant keys in Render Environment for automatic restoration.</p>
       )}
-      <div className="settings-columns">
+      <div className={onboarding ? 'settings-columns settings-onboarding' : 'settings-columns'}>
         {/* Add FoxESS Plant Form */}
         <section className="solar-panel settings-connect" id="connect-plant">
-          <h2 className="solar-section-title">Connect a FoxESS plant</h2>
+          {onboarding ? <h2 className="solar-section-title">Connect with FoxESS</h2> : <h2 className="solar-section-title">Connect a FoxESS plant</h2>}
           <p className="settings-help">
-            Sign in to <a href="https://developer-eu.foxesscloud.com/login" target="_blank" rel="noreferrer">FoxCloud OpenPlatform</a> to get an Open API key. Paste the key here and test which inverters it can read.
+            Sign in with your FoxESS / FoxCloud account to fetch your existing Open API key automatically (or generate one if none exists) — credentials are used once and never stored.
           </p>
 
+          <div className="sp-pill-picker mb-3" role="tablist" aria-label="FoxESS connection method">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={connectMode === 'login'}
+              aria-pressed={connectMode === 'login'}
+              onClick={() => { setConnectMode('login'); setPlantError(''); setTestResult(null); setApiKey(''); }}
+            >
+              FoxESS login (auto key)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={connectMode === 'key'}
+              aria-pressed={connectMode === 'key'}
+              onClick={() => { setConnectMode('key'); setPlantError(''); setTestResult(null); }}
+            >
+              Paste API key manually
+            </button>
+          </div>
+
           <form onSubmit={handleAddPlant} className="space-y-4">
+            {connectMode === 'login' ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label htmlFor="add-fox-user" className="mb-1 block text-xs font-medium text-slate-300">
+                      FoxESS username / email
+                    </label>
+                    <input
+                      id="add-fox-user"
+                      name="foxessUsername"
+                      type="text"
+                      value={foxessUsername}
+                      disabled={testing || savingPlant}
+                      onChange={(e) => { setFoxessUsername(e.target.value); setApiKey(''); setTestResult(null); }}
+                      placeholder="FoxCloud email or username"
+                      autoComplete="off"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="add-fox-pass" className="mb-1 block text-xs font-medium text-slate-300">
+                      FoxESS password
+                    </label>
+                    <input
+                      id="add-fox-pass"
+                      name="foxessPassword"
+                      type="password"
+                      value={foxessPassword}
+                      disabled={testing || savingPlant}
+                      onChange={(e) => { setFoxessPassword(e.target.value); setApiKey(''); setTestResult(null); }}
+                      placeholder="Used once to get API key"
+                      autoComplete="new-password"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="add-plant-url" className="mb-1 block text-xs font-medium text-slate-300">
+                      API region
+                    </label>
+                    <select
+                      id="add-plant-url"
+                      name="baseUrl"
+                      value={baseUrl}
+                      disabled={testing || savingPlant}
+                      onChange={(e) => { setBaseUrl(e.target.value); setTestResult(null); }}
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                    >
+                      <option value="https://www.foxesscloud.com">Global / EU</option>
+                      <option value="https://portal.foxesscloud.us">United States (API key only)</option>
+                    </select>
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={createIfMissing}
+                    onChange={(e) => setCreateIfMissing(e.target.checked)}
+                    className="rounded border-slate-600"
+                  />
+                  <span>If no active Open API key exists yet, automatically create one</span>
+                </label>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label htmlFor="add-plant-key" className="mb-1 block text-xs font-medium text-slate-300">
+                    Open API key
+                  </label>
+                  <input
+                    id="add-plant-key"
+                    name="apiKey"
+                    type="password"
+                    value={apiKey}
+                    disabled={testing || savingPlant}
+                    onChange={(e) => { setApiKey(e.target.value); setTestResult(null); }}
+                    placeholder="Paste your API key"
+                    autoComplete="off"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="add-plant-url" className="mb-1 block text-xs font-medium text-slate-300">
+                    API region
+                  </label>
+                  <select
+                    id="add-plant-url"
+                    name="baseUrl"
+                    value={baseUrl}
+                    disabled={testing || savingPlant}
+                    onChange={(e) => { setBaseUrl(e.target.value); setTestResult(null); }}
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                  >
+                    <option value="https://www.foxesscloud.com">Global / EU</option>
+                    <option value="https://portal.foxesscloud.us">United States</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label htmlFor="add-plant-name" className="mb-1 block text-xs font-medium text-slate-300">
@@ -333,47 +520,26 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
               </div>
             </details>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="sm:col-span-2">
-                <label htmlFor="add-plant-key" className="mb-1 block text-xs font-medium text-slate-300">
-                  Open API key
-                </label>
-                <input
-                  id="add-plant-key"
-                  name="apiKey"
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => { setApiKey(e.target.value); setTestResult(null); }}
-                  placeholder="Paste your API key"
-                  autoComplete="off"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="add-plant-url" className="mb-1 block text-xs font-medium text-slate-300">
-                  API region
-                </label>
-                <select
-                  id="add-plant-url"
-                  name="baseUrl"
-                  value={baseUrl}
-                  onChange={(e) => { setBaseUrl(e.target.value); setTestResult(null); }}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
-                >
-                  <option value="https://www.foxesscloud.com">Global / EU</option>
-                  <option value="https://portal.foxesscloud.us">United States</option>
-                </select>
-              </div>
-            </div>
-
             {testResult && (
               <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">
-                <div className="flex items-center gap-2 font-semibold text-emerald-300">
+                <div className="flex flex-wrap items-center gap-2 font-semibold text-emerald-300">
                   <CheckCircle2 className="h-4 w-4" />
                   Connected · {testResult.deviceCount} inverter{testResult.deviceCount === 1 ? '' : 's'}
+                  {testResult.action === 'created' && ` · New key created (${testResult.maskedKey})`}
+                  {testResult.action === 'revealed' && ` · Existing key found (${testResult.maskedKey})`}
                   {testResult.plant?.capacityKwp ? ` · ${testResult.plant.capacityKwp} kWp DC` : ''}
                   {testResult.plant?.city ? ` · ${testResult.plant.city}` : ''}
                 </div>
+                {testResult.devices?.length > 0 && (
+                  <ul className="mt-2 space-y-1">
+                    {testResult.devices.slice(0, 5).map((device, index) => (
+                      <li key={device.deviceSN || index}>
+                        {[device.stationName, device.deviceType, device.deviceSN].filter(Boolean).join(' · ') || 'FoxESS inverter'}
+                      </li>
+                    ))}
+                    {testResult.devices.length > 5 && <li>And {testResult.devices.length - 5} more</li>}
+                  </ul>
+                )}
               </div>
             )}
 
@@ -392,15 +558,26 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
               <button
                 type="button"
                 onClick={handleTestKey}
-                disabled={testing || savingPlant || !apiKey.trim()}
+                disabled={
+                  testing ||
+                  savingPlant ||
+                  (connectMode === 'login' && !apiKey.trim() ? !foxessUsername.trim() || !foxessPassword : !apiKey.trim())
+                }
                 className="solar-button"
               >
                 <Zap className="h-3.5 w-3.5 text-amber-400" />
-                {testing ? 'Testing...' : 'Test Connection'}
+                {testing
+                  ? (connectMode === 'login' && !apiKey.trim() ? 'Signing in…' : 'Testing…')
+                  : (connectMode === 'login' && !apiKey.trim() ? 'Fetch key & test' : 'Test connection')}
               </button>
               <button
                 type="submit"
-                disabled={savingPlant || testing || !apiKey.trim() || !name.trim()}
+                disabled={
+                  savingPlant ||
+                  testing ||
+                  (!apiKey.trim() && (!foxessUsername.trim() || !foxessPassword)) ||
+                  (connectMode === 'key' && !name.trim())
+                }
                 className="solar-button solar-button-primary"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -411,7 +588,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
         </section>
 
         {/* Tariff & Persistence Settings */}
-        <div className="solar-view">
+        {!onboarding && <div className="solar-view">
           <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5">
             <div className="mb-3 flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-emerald-400" />
@@ -505,7 +682,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
               </span>
             </div>
             <p className="text-slate-400 leading-relaxed">
-              {storageMode === 'postgres'
+              {isMember ? 'Export a backup of your workspace configuration.' : storageMode === 'postgres'
                 ? 'Plant settings and login credentials are stored permanently in PostgreSQL.'
                 : settings?.temporaryStorage
                   ? 'Render Free uses temporary local SQLite. Add a permanent $0/mo Neon Postgres DATABASE_URL — or paste FOXESS_CONFIG_JSON below into Render Environment so everything auto-restores on wake.'
@@ -513,14 +690,14 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
             </p>
             <p className="mt-2 text-slate-400">Configuration backups contain FoxESS API keys. Keep exported files private.</p>
             <div className="mt-3 flex flex-wrap gap-2">
-              <button
+              {!isMember && <button
                 type="button"
                 onClick={handleCopyEnvJson}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-amber-500/50"
               >
                 <Copy className="h-3.5 w-3.5" />
                 Copy Render Env (FOXESS_CONFIG_JSON)
-              </button>
+              </button>}
               <a
                 href={EXPORT_CONFIG_URL}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-medium text-slate-200 hover:border-amber-500/50"
@@ -560,19 +737,20 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
               </span>
             </div>
             <p className="mb-3 text-slate-400 leading-relaxed">
-              Set your own username and password for the sign-in page (saved hashed in {storageMode === 'postgres' ? 'PostgreSQL' : 'SQLite'}, or set <code className="font-mono">SOLAR_WEB_USERNAME</code> / <code className="font-mono">SOLAR_WEB_PASSWORD</code> in Render).
+              {isMember ? 'Change the password for your verified email address.' : 'Change the dashboard owner login.'}
             </p>
             <form onSubmit={handleSaveAuth} className="space-y-2.5">
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <div>
                   <label htmlFor="auth-username" className="mb-1 block text-xs text-slate-400">
-                    Dashboard username
+                    {isMember ? 'Verified email' : 'Dashboard username'}
                   </label>
                   <input
                     id="auth-username"
                     name="loginUsername"
                     type="text"
                     value={loginUser}
+                    readOnly={isMember}
                     onChange={(e) => setLoginUser(e.target.value)}
                     placeholder="e.g. pugal or solar"
                     className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
@@ -606,7 +784,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
                   type="password"
                   value={newPw}
                   onChange={(e) => setNewPw(e.target.value)}
-                  placeholder="Minimum 4 characters"
+                  placeholder={`Minimum ${minimumPasswordLength} characters`}
                   autoComplete="new-password"
                   className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
                 />
@@ -615,7 +793,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
               {authMsg && <p className="text-emerald-400">{authMsg}</p>}
               <button
                 type="submit"
-                disabled={savingAuth || !loginUser.trim() || newPw.length < 4}
+                disabled={savingAuth || !loginUser.trim() || newPw.length < minimumPasswordLength}
                 className="solar-button"
               >
                 <Save className="h-3.5 w-3.5" />
@@ -623,7 +801,7 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
               </button>
             </form>
           </div>
-        </div>
+        </div>}
       </div>
 
       {/* Configured Plants List */}
@@ -742,6 +920,46 @@ export default function PlantsSettingsView({ accounts, settings, session, onSess
                         />
                       </div>
                     </div>
+
+                    <details className="solar-disclosure sp-connect-site-box">
+                      <summary>Re-authenticate API key via FoxESS login (optional)</summary>
+                      <div className="mt-2.5 space-y-2">
+                        <div className="sp-edit-plant-top">
+                          <div>
+                            <label className="sp-site-sub" htmlFor={`edit-fox-user-${acc.id}`}>FoxESS username / email</label>
+                            <input
+                              id={`edit-fox-user-${acc.id}`}
+                              type="text"
+                              value={editFoxUser}
+                              onChange={(e) => setEditFoxUser(e.target.value)}
+                              placeholder="FoxCloud account"
+                              autoComplete="off"
+                              className="sp-site-input"
+                            />
+                          </div>
+                          <div>
+                            <label className="sp-site-sub" htmlFor={`edit-fox-pass-${acc.id}`}>FoxESS password</label>
+                            <input
+                              id={`edit-fox-pass-${acc.id}`}
+                              type="password"
+                              value={editFoxPass}
+                              onChange={(e) => setEditFoxPass(e.target.value)}
+                              placeholder="Used once to reveal or create key"
+                              autoComplete="new-password"
+                              className="sp-site-input"
+                            />
+                          </div>
+                        </div>
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editCreateMissing}
+                            onChange={(e) => setEditCreateMissing(e.target.checked)}
+                          />
+                          <span>Create an Open API key if none exists</span>
+                        </label>
+                      </div>
+                    </details>
 
                     <SiteSetupEditor
                       siteMeta={editSiteMeta}

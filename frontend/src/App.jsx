@@ -20,11 +20,21 @@ import PlantsSettingsView from './components/PlantsSettingsView';
 
 const REFRESH_INTERVAL = 5 * 60_000;
 
+function readAccountLink() {
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  for (const purpose of ['register', 'recover']) {
+    const token = params.get(purpose);
+    if (token) return { purpose, token };
+  }
+  return null;
+}
+
 export default function App() {
   const [view, setView] = useState('account');
   const [comparisonOpened, setComparisonOpened] = useState(false);
   const [theme, setTheme] = useState(() => localStorage.getItem('solar-theme-v2') === 'light' ? 'light' : 'dark');
   const [session, setSession] = useState(null);
+  const [accountLink, setAccountLink] = useState(readAccountLink);
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -36,24 +46,28 @@ export default function App() {
     focusDate: toSolarDatetimeInput(new Date()).slice(0, 10),
     customRange: null,
   }));
-  const pending = useRef(false);
+  const pending = useRef(null);
+  const sessionGeneration = useRef(0);
   const lastRequest = useRef(0);
   const vaultRestoreTried = useRef(false);
 
   const loadData = useCallback(
     async (force = false, background = false) => {
       if (pending.current) return;
-      pending.current = true;
+      const requestId = Symbol();
+      const generation = sessionGeneration.current;
+      pending.current = requestId;
       lastRequest.current = Date.now();
       if (force) setRefreshing(true);
       else if (!background) setLoading(true);
       if (!background) setError('');
       try {
         let data = await getOverview(force);
+        if (generation !== sessionGeneration.current) return;
         let accounts = data.accounts || [];
 
         // Dynamic cron-failure fallback: once on boot if server woke up with 0 plants, auto-restore from encrypted device vault
-        if (accounts.length === 0 && !vaultRestoreTried.current) {
+        if (data.legacyVault && accounts.length === 0 && !vaultRestoreTried.current) {
           vaultRestoreTried.current = true;
           const savedVault = localStorage.getItem('solar-vault-v1');
           if (savedVault) {
@@ -67,18 +81,19 @@ export default function App() {
               // ignore unverified/expired vault cleanly
             }
           }
-        } else if (accounts.length > 0) {
+        } else if (data.legacyVault && accounts.length > 0) {
           vaultRestoreTried.current = true;
           // Keep encrypted recovery vault fresh whenever accounts are configured
           getEncryptedVault()
             .then((res) => {
-              if (res?.vault) localStorage.setItem('solar-vault-v1', res.vault);
+              if (generation === sessionGeneration.current && res?.vault) localStorage.setItem('solar-vault-v1', res.vault);
             })
             .catch(() => {});
-        } else {
+        } else if (data.legacyVault) {
           localStorage.removeItem('solar-vault-v1');
         }
 
+        if (generation !== sessionGeneration.current) return;
         setOverview(data);
         setError('');
         setBackgroundError('');
@@ -87,6 +102,7 @@ export default function App() {
         );
         setView((current) => accounts.length === 0 && current === 'account' ? 'settings' : current);
       } catch (err) {
+        if (generation !== sessionGeneration.current) return;
         if (err.status === 401) {
           setSession((prev) => ({ ...(prev || {}), authRequired: true, authenticated: false }));
           return;
@@ -94,9 +110,11 @@ export default function App() {
         if (background) setBackgroundError('Refresh failed. Showing the last available readings.');
         else setError(err.message || 'Failed to load FoxESS overview.');
       } finally {
-        pending.current = false;
-        setLoading(false);
-        setRefreshing(false);
+        if (pending.current === requestId) {
+          pending.current = null;
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     []
@@ -126,9 +144,18 @@ export default function App() {
         });
       }
     };
+    const onUnauthorized = () => {
+      sessionGeneration.current += 1;
+      pending.current = null;
+      setLoading(false);
+      setRefreshing(false);
+      setSession((prev) => ({ ...(prev || {}), authRequired: true, authenticated: false }));
+    };
+    window.addEventListener('solar:unauthorized', onUnauthorized);
     const interval = window.setInterval(refreshVisible, REFRESH_INTERVAL);
     document.addEventListener('visibilitychange', refreshVisible);
     return () => {
+      window.removeEventListener('solar:unauthorized', onUnauthorized);
       window.clearInterval(interval);
       document.removeEventListener('visibilitychange', refreshVisible);
     };
@@ -182,17 +209,37 @@ export default function App() {
 
   const handleLogout = async () => {
     await logoutDashboard().catch(() => {});
+    sessionGeneration.current += 1;
+    pending.current = null;
+    vaultRestoreTried.current = false;
+    setRefreshing(false);
     setOverview(null);
+    setSelectedAccountId('');
+    setComparisonOpened(false);
+    setView('account');
     const s = await getAuthSession().catch(() => ({ authRequired: true, authenticated: false }));
     setSession({ ...s, authenticated: false });
   };
 
-  if (session?.authRequired && !session?.authenticated) {
+  const dismissAccountLink = () => {
+    setAccountLink(null);
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  };
+
+  if (accountLink || (session?.authRequired && !session?.authenticated)) {
     return (
       <ThemeContext.Provider value={{ theme, isLight, toggle: toggleTheme }}>
         <LoginView
           session={session}
+          link={accountLink}
+          onDismissLink={dismissAccountLink}
           onSuccess={async () => {
+            if (accountLink) dismissAccountLink();
+            sessionGeneration.current += 1;
+            pending.current = null;
+            setOverview(null);
+            setComparisonOpened(false);
+            setView('account');
             await refreshSessionAndLoad();
           }}
         />
@@ -202,7 +249,7 @@ export default function App() {
 
   const navItems = [
     { id: 'account', label: 'Single Plant', shortLabel: 'Overview', icon: LayoutDashboard },
-    { id: 'compare', label: 'Compare', icon: GitCompare },
+    ...(accounts.length >= 2 ? [{ id: 'compare', label: 'Compare', icon: GitCompare }] : []),
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
   const brand = (
@@ -307,6 +354,9 @@ export default function App() {
                   session={session}
                   onSessionUpdated={refreshSessionAndLoad}
                   onDataChanged={loadData}
+                  onPlantAdded={(plantId) => {
+                    if (!accounts.length) handleSelectAccount(plantId);
+                  }}
                 />
               )}
             </>

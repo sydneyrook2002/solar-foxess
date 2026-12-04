@@ -13,3 +13,7 @@ services:
         value: https://www.foxesscloud.com
       - key: SOLAR_WEB_PASSWORD
         generateValue: true
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false

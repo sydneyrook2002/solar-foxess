@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import time
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -21,6 +20,10 @@ _FOXESS_HOSTS = {
 class FoxESSError(RuntimeError):
     """Raised when the FoxESS Cloud API returns an error response."""
 
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class FoxESSClient:
     """Client for FoxESS Cloud Open API v0/v1 endpoints."""
@@ -36,7 +39,7 @@ class FoxESSClient:
             raise ValueError("api_key must not be empty.")
         self.api_key = api_key.strip()
         self.base_url = base_url.rstrip("/")
-        if os.getenv("RENDER", "").lower() == "true" and self.base_url not in _FOXESS_HOSTS:
+        if self.base_url not in _FOXESS_HOSTS:
             raise FoxESSError("Select one of the supported FoxESS API regions.")
         self._rate_limit_key = (self.base_url, hashlib.sha256(self.api_key.encode()).hexdigest())
         self.lang = lang
@@ -88,6 +91,11 @@ class FoxESSClient:
                     _RATE_LIMITS.pop(key, None)
             _RATE_LIMITS[self._rate_limit_key] = now + max(1, seconds)
             raise FoxESSError("FoxESS rate limit reached. Automatic retries are paused.")
+        if response.status_code in (401, 403):
+            raise FoxESSError(
+                f"FoxESS rejected this API key (HTTP {response.status_code}). Re-authenticate or update the key in Settings.",
+                status_code=401,
+            )
         if 300 <= response.status_code < 400:
             raise FoxESSError("FoxESS redirected this API request. Check the configured region.")
         response.raise_for_status()
@@ -99,6 +107,11 @@ class FoxESSClient:
             raise FoxESSError("FoxESS rate limit reached. Automatic retries are paused.")
         if errno not in (0, None):
             msg = payload.get("msg") or "Unknown FoxESS API error"
+            if str(errno) in ("401", "40256", "40257", "41807", "41808"):
+                raise FoxESSError(
+                    f"FoxESS rejected this API key (error {errno}: {msg}). Re-authenticate in Settings.",
+                    status_code=401,
+                )
             raise FoxESSError(f"FoxESS API error {errno}: {msg}")
 
         return payload.get("result", payload)

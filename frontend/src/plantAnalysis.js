@@ -342,9 +342,8 @@ export function analyzePlantWindow(rows, begin, end, guide = 245, batteryFree = 
   const effStats = summarizeSeries(conversionSamples, (item) => item.value);
 
   const wholePlantNoGeneration =
-    inWindow.length >= 6 &&
     activeDaylightRows.length === 0 &&
-    ((pvVoltStats?.max ?? 0) >= 100 || (gridVoltActiveStats?.count ?? 0) > 0);
+    daylight.filter((row) => dcPower(row) > 0.02 && acPower(row) === 0).length >= 6;
 
   return {
     production,
@@ -361,6 +360,7 @@ export function analyzePlantWindow(rows, begin, end, guide = 245, batteryFree = 
       zeroOutages,
       outageMinutes,
       wholePlantNoGeneration,
+      activeAcSamples: activeDaylightRows.length,
       gridZeroVoltCount,
       pvPowerStats,
       pvVoltStats,

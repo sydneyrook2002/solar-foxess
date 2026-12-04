@@ -815,6 +815,10 @@ button:disabled { cursor: default; opacity: .55; }
 .settings-dashboard .settings-plant-list { order: 1; }
 .settings-dashboard .sp-quota-panel { order: 2; }
 .settings-dashboard .settings-columns { order: 3; align-items: start; }
+.settings-dashboard .settings-onboarding {
+  grid-template-columns: minmax(0, 1fr);
+  width: min(100%, 710px);
+}
 .settings-connect { scroll-margin-top: 75px; }
 
 @media (max-width: 739px) {
@@ -2230,6 +2234,15 @@ button:disabled { cursor: default; opacity: .55; }
   display: grid;
   gap: 7px;
 }
+.sp-login-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.sp-login-tabs button {
+  width: 100%;
+  justify-content: center;
+}
 .sp-login-head h1 {
   font-size: 1.38rem;
   font-weight: 780;
@@ -2305,6 +2318,13 @@ button:disabled { cursor: default; opacity: .55; }
   justify-content: center;
   min-height: 42px;
   font-size: .9rem;
+}
+
+.sp-login-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
 }
 
 .sp-login-foot {
@@ -3042,4 +3062,86 @@ button:disabled { cursor: default; opacity: .55; }
   font-style: normal;
   font-size: .71rem;
   color: var(--solar-muted);
+}
+
+/* ============================================================
+   Panel Cleaning & Soiling Tracker (.sp-cleaning-*, .sp-wash-*)
+   ============================================================ */
+.sp-cleaning-section {
+  display: grid;
+  gap: 12px;
+}
+.sp-wash-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--solar-line);
+  background: color-mix(in srgb, var(--solar-bg) 55%, var(--solar-paper));
+}
+.sp-wash-field {
+  display: grid;
+  gap: 4px;
+  min-width: 145px;
+}
+.sp-wash-field > span {
+  font-size: .72rem;
+  font-weight: 650;
+  color: var(--solar-muted);
+}
+.sp-wash-note {
+  flex: 1 1 200px;
+}
+.sp-wash-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 10px;
+}
+.sp-wash-card {
+  display: grid;
+  gap: 6px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--solar-line);
+  background: color-mix(in srgb, var(--solar-bg) 48%, var(--solar-paper));
+}
+.sp-wash-card.is-due {
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--solar-line));
+  background: color-mix(in srgb, #f59e0b 7%, var(--solar-paper));
+}
+.sp-wash-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.sp-wash-history {
+  margin-top: 2px;
+}
+.sp-wash-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.sp-wash-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--solar-line);
+  font-size: .82rem;
+  color: var(--solar-ink);
+}
+@media (max-width: 640px) {
+  .sp-wash-form {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
 }

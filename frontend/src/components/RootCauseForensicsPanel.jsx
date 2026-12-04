@@ -15,6 +15,7 @@ import { getCompareMonthly } from '../api';
 import { buildPlantColorMap } from '../plantColors';
 import { useTheme } from '../theme';
 import { ChartCard } from './EChart';
+import PanelCleaningTracker from './PanelCleaningTracker';
 
 const fmt = (value, digits = 1) =>
   value == null ? '—' : Number(value.toFixed(digits)).toLocaleString('en-IN');
@@ -346,6 +347,12 @@ export default function RootCauseForensicsPanel({ diag, accounts = [] }) {
           </div>
         </section>
       )}
+
+      <PanelCleaningTracker
+        accounts={accounts}
+        referenceName={diag.referencePlant}
+        title="Fleet panel cleaning &amp; soiling tracker"
+      />
 
       {/* Long-Term Archive (not scoped to short Compare window) */}
       <details className="solar-disclosure sp-hypotheses-box">

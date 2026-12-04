@@ -7,12 +7,16 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import time
 import uuid
+from contextvars import ContextVar
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from dotenv import load_dotenv
@@ -24,8 +28,19 @@ except ImportError:  # pragma: no cover
     psycopg = None
     dict_row = None
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
+PROJECT_ROOT = Path(__file__).resolve().parent
+DATA_DIR = PROJECT_ROOT / "data"
 SQLITE_PATH = DATA_DIR / "solar.db"
+OWNER_WORKSPACE = "owner"
+workspace_id: ContextVar[str] = ContextVar("workspace_id", default=OWNER_WORKSPACE)
+_schema_lock = Lock()
+_schema_ready = False
+
+
+def load_project_env() -> None:
+    """Keep process values first, then local overrides, then project defaults."""
+    load_dotenv(PROJECT_ROOT / ".env.local", override=False)
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "currency_symbol": "₹",
@@ -217,24 +232,28 @@ def _normalized_db_url() -> str:
 
 
 def get_storage_mode() -> str:
-    if _normalized_db_url() and psycopg is not None:
+    if _normalized_db_url():
+        if psycopg is None:
+            raise RuntimeError("DATABASE_URL requires psycopg. Install requirements.txt.")
         return "postgres"
     return "sqlite"
 
 
 def _connect():
-    db_url = _normalized_db_url()
-    if db_url and psycopg is not None:
-        last_exc: Exception | None = None
+    if get_storage_mode() == "postgres":
         for attempt in range(2):
             try:
-                return psycopg.connect(db_url, autocommit=True, row_factory=dict_row, connect_timeout=10)
-            except Exception as exc:
-                last_exc = exc
-                if attempt == 0:
-                    time.sleep(0.4)
-        if last_exc:
-            raise last_exc
+                return psycopg.connect(
+                    _normalized_db_url(),
+                    autocommit=True,
+                    row_factory=dict_row,
+                    connect_timeout=10,
+                    prepare_threshold=None,
+                )
+            except psycopg.OperationalError:
+                if attempt == 1:
+                    raise
+                time.sleep(0.4)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(SQLITE_PATH))
     conn.row_factory = sqlite3.Row
@@ -263,8 +282,18 @@ def _verify_password(password: str, encoded: str) -> bool:
 
 
 def init_storage() -> None:
+    global _schema_ready
+    if _schema_ready:
+        return
+    with _schema_lock:
+        if not _schema_ready:
+            _initialize_storage()
+            _schema_ready = True
+
+
+def _initialize_storage() -> None:
     """Create tables if missing and seed from .env/config env when empty."""
-    load_dotenv(override=False)
+    load_project_env()
     mode = get_storage_mode()
     conn = _connect()
     try:
@@ -280,23 +309,25 @@ def init_storage() -> None:
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 array_spec TEXT,
-                site_meta TEXT
+                site_meta TEXT,
+                workspace_id TEXT NOT NULL DEFAULT 'owner'
             )
             """
         )
-        try:
-            if mode == "postgres":
-                cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS array_spec TEXT")
-                cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS site_meta TEXT")
-            else:
-                cur.execute("PRAGMA table_info(accounts)")
-                cols = {r["name"] for r in cur.fetchall()}
-                if "array_spec" not in cols:
-                    cur.execute("ALTER TABLE accounts ADD COLUMN array_spec TEXT")
-                if "site_meta" not in cols:
-                    cur.execute("ALTER TABLE accounts ADD COLUMN site_meta TEXT")
-        except Exception:
-            pass
+        if mode == "postgres":
+            cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS array_spec TEXT")
+            cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS site_meta TEXT")
+            cur.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS workspace_id TEXT NOT NULL DEFAULT 'owner'")
+        else:
+            cur.execute("PRAGMA table_info(accounts)")
+            cols = {r["name"] for r in cur.fetchall()}
+            if "array_spec" not in cols:
+                cur.execute("ALTER TABLE accounts ADD COLUMN array_spec TEXT")
+            if "site_meta" not in cols:
+                cur.execute("ALTER TABLE accounts ADD COLUMN site_meta TEXT")
+            if "workspace_id" not in cols:
+                cur.execute("ALTER TABLE accounts ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'owner'")
+        cur.execute("CREATE INDEX IF NOT EXISTS accounts_workspace_idx ON accounts (workspace_id)")
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -314,10 +345,32 @@ def init_storage() -> None:
             )
             """
         )
+        cur.execute("""CREATE TABLE IF NOT EXISTS workspace_settings (
+            workspace_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, key)
+        )""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS workspace_users (
+            id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL
+        )""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS workspace_email_tokens (
+            digest TEXT PRIMARY KEY, purpose TEXT NOT NULL, email TEXT NOT NULL,
+            expires_at BIGINT NOT NULL
+        )""")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS cleaning_logs (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL DEFAULT 'owner',
+                account_id TEXT NOT NULL,
+                cleaned_date TEXT NOT NULL,
+                note TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS cleaning_logs_ws_idx ON cleaning_logs (workspace_id, account_id, cleaned_date)")
         if mode == "sqlite":
             conn.commit()
 
-        cur.execute("SELECT COUNT(*) AS cnt FROM accounts")
+        cur.execute("SELECT COUNT(*) AS cnt FROM accounts WHERE workspace_id = 'owner'")
         row = cur.fetchone()
         count = row["cnt"] if isinstance(row, dict) else row[0]
         if count == 0:
@@ -403,7 +456,7 @@ def _seed_known_site_defaults(cur: Any, mode: str) -> None:
         },
     }
     try:
-        cur.execute("SELECT id, name, dc_capacity_kwp, array_spec, site_meta FROM accounts")
+        cur.execute("SELECT id, name, dc_capacity_kwp, array_spec, site_meta FROM accounts WHERE workspace_id = 'owner'")
         for row in cur.fetchall():
             if row["site_meta"] or row["array_spec"]:
                 continue
@@ -425,7 +478,6 @@ def _seed_known_site_defaults(cur: Any, mode: str) -> None:
 
 
 def _seed_from_env(cur: Any, mode: str) -> None:
-    load_dotenv(override=False)
     base_url = os.getenv("FOXESS_BASE_URL", "https://www.foxesscloud.com").strip() or "https://www.foxesscloud.com"
     now_iso = datetime.now(timezone.utc).isoformat()
     ph = _placeholder(mode)
@@ -524,11 +576,13 @@ def _seed_from_env(cur: Any, mode: str) -> None:
 
 def list_stored_accounts() -> list[StoredAccount]:
     init_storage()
+    ph = _placeholder(get_storage_mode())
     conn = _connect()
     try:
         cur = conn.cursor()
         cur.execute(
-            "SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec, site_meta FROM accounts ORDER BY sort_order ASC, created_at ASC"
+            f"SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec, site_meta FROM accounts WHERE workspace_id = {ph} ORDER BY sort_order ASC, created_at ASC",
+            (workspace_id.get(),),
         )
         rows = cur.fetchall()
         return [
@@ -562,7 +616,7 @@ def create_stored_account(
     conn = _connect()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM accounts")
+        cur.execute(f"SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM accounts WHERE workspace_id = {ph}", (workspace_id.get(),))
         row = cur.fetchone()
         next_order = int((row["max_ord"] if isinstance(row, dict) else row[0]) or 0) + 1
         acc_id = f"plant-{uuid.uuid4().hex[:8]}"
@@ -576,10 +630,10 @@ def create_stored_account(
             eff_dc = round((clean_meta["panelCount"] * clean_meta["panelWatts"]) / 1000.0, 2)
         cur.execute(
             f"""
-            INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at, array_spec, site_meta)
-            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            INSERT INTO accounts (id, name, api_key, base_url, dc_capacity_kwp, sort_order, created_at, array_spec, site_meta, workspace_id)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
             """,
-            (acc_id, name.strip(), api_key.strip(), clean_url, eff_dc, next_order, now_iso, clean_spec, site_json),
+            (acc_id, name.strip(), api_key.strip(), clean_url, eff_dc, next_order, now_iso, clean_spec, site_json, workspace_id.get()),
         )
         if mode == "sqlite":
             conn.commit()
@@ -617,8 +671,8 @@ def update_stored_account(
     try:
         cur = conn.cursor()
         cur.execute(
-            f"SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec, site_meta FROM accounts WHERE id = {ph}",
-            (account_id,),
+            f"SELECT id, name, api_key, base_url, dc_capacity_kwp, sort_order, array_spec, site_meta FROM accounts WHERE id = {ph} AND workspace_id = {ph}",
+            (account_id, workspace_id.get()),
         )
         existing = cur.fetchone()
         if not existing:
@@ -654,10 +708,12 @@ def update_stored_account(
             f"""
             UPDATE accounts
             SET name = {ph}, api_key = {ph}, base_url = {ph}, dc_capacity_kwp = {ph}, array_spec = {ph}, site_meta = {ph}
-            WHERE id = {ph}
+            WHERE id = {ph} AND workspace_id = {ph}
             """,
-            (new_name, new_key, new_url, new_dc, new_spec, site_json, account_id),
+            (new_name, new_key, new_url, new_dc, new_spec, site_json, account_id, workspace_id.get()),
         )
+        if not cur.rowcount:
+            return None
         if mode == "sqlite":
             conn.commit()
         return StoredAccount(
@@ -681,8 +737,10 @@ def delete_stored_account(account_id: str) -> bool:
     conn = _connect()
     try:
         cur = conn.cursor()
-        cur.execute(f"DELETE FROM accounts WHERE id = {ph}", (account_id,))
+        cur.execute(f"DELETE FROM accounts WHERE id = {ph} AND workspace_id = {ph}", (account_id, workspace_id.get()))
         deleted = cur.rowcount > 0
+        if deleted:
+            cur.execute(f"DELETE FROM cleaning_logs WHERE account_id = {ph} AND workspace_id = {ph}", (account_id, workspace_id.get()))
         if mode == "sqlite":
             conn.commit()
         return deleted
@@ -690,12 +748,102 @@ def delete_stored_account(account_id: str) -> bool:
         conn.close()
 
 
+def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    scope = workspace_id.get()
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        if account_id:
+            cur.execute(
+                f"""
+                SELECT id, account_id, cleaned_date, note, created_at
+                FROM cleaning_logs
+                WHERE workspace_id = {ph} AND account_id = {ph}
+                ORDER BY cleaned_date DESC, created_at DESC
+                """,
+                (scope, account_id),
+            )
+        else:
+            cur.execute(
+                f"""
+                SELECT id, account_id, cleaned_date, note, created_at
+                FROM cleaning_logs
+                WHERE workspace_id = {ph}
+                ORDER BY cleaned_date DESC, created_at DESC
+                """,
+                (scope,),
+            )
+        return [
+            {
+                "id": r["id"],
+                "accountId": r["account_id"],
+                "cleanedDate": r["cleaned_date"],
+                "note": r["note"],
+                "createdAt": r["created_at"],
+            }
+            for r in cur.fetchall()
+        ]
+
+
+def create_cleaning_log(account_id: str, cleaned_date: str, note: str | None = None) -> dict[str, Any]:
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    scope = workspace_id.get()
+    clean_date = cleaned_date.strip()[:10]
+    datetime.strptime(clean_date, "%Y-%m-%d")
+    clean_note = note.strip()[:160] if note and note.strip() else None
+    log_id = f"clean-{uuid.uuid4().hex[:10]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        cur.execute(f"SELECT 1 FROM accounts WHERE id = {ph} AND workspace_id = {ph}", (account_id, scope))
+        if not cur.fetchone():
+            raise ValueError("Plant not found in this workspace.")
+        cur.execute(
+            f"""
+            INSERT INTO cleaning_logs (id, workspace_id, account_id, cleaned_date, note, created_at)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+            """,
+            (log_id, scope, account_id, clean_date, clean_note, now_iso),
+        )
+        if mode == "sqlite":
+            conn.commit()
+    return {
+        "id": log_id,
+        "accountId": account_id,
+        "cleanedDate": clean_date,
+        "note": clean_note,
+        "createdAt": now_iso,
+    }
+
+
+def delete_cleaning_log(log_id: str) -> bool:
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        cur.execute(f"DELETE FROM cleaning_logs WHERE id = {ph} AND workspace_id = {ph}", (log_id, workspace_id.get()))
+        deleted = cur.rowcount > 0
+        if mode == "sqlite":
+            conn.commit()
+        return deleted
+
+
 def get_settings() -> dict[str, Any]:
     init_storage()
     conn = _connect()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT key, value FROM settings")
+        scope = workspace_id.get()
+        if scope == OWNER_WORKSPACE:
+            cur.execute("SELECT key, value FROM settings")
+        else:
+            ph = _placeholder(get_storage_mode())
+            cur.execute(f"SELECT key, value FROM workspace_settings WHERE workspace_id = {ph}", (scope,))
         raw = {r["key"]: r["value"] for r in cur.fetchall()}
         return {
             "currencySymbol": raw.get("currency_symbol", "₹"),
@@ -733,7 +881,13 @@ def update_settings(
         try:
             cur = conn.cursor()
             for k, v in updates.items():
-                if mode == "postgres":
+                if workspace_id.get() != OWNER_WORKSPACE:
+                    cur.execute(
+                        f"""INSERT INTO workspace_settings (workspace_id, key, value) VALUES ({ph}, {ph}, {ph})
+                        ON CONFLICT (workspace_id, key) DO UPDATE SET value = EXCLUDED.value""",
+                        (workspace_id.get(), k, v),
+                    )
+                elif mode == "postgres":
                     cur.execute(
                         f"""
                         INSERT INTO settings (key, value) VALUES ({ph}, {ph})
@@ -793,7 +947,7 @@ def import_config_snapshot(payload: dict[str, Any], replace: bool = False) -> di
         conn = _connect()
         try:
             cur = conn.cursor()
-            cur.execute("DELETE FROM accounts")
+            cur.execute(f"DELETE FROM accounts WHERE workspace_id = {ph}", (workspace_id.get(),))
             if mode == "sqlite":
                 conn.commit()
         finally:
@@ -833,7 +987,7 @@ def get_auth_user_count() -> int:
 
 
 def verify_user_credentials(username: str, password: str) -> str | None:
-    """Validate dashboard login against stored DB users or env fallback, returning canonical username."""
+    """Validate the existing owner dashboard login."""
     clean_user = (username or "").strip().lower()
     if not clean_user or not password:
         return None
@@ -849,15 +1003,164 @@ def verify_user_credentials(username: str, password: str) -> str | None:
     finally:
         conn.close()
 
-    env_pass = os.getenv("SOLAR_WEB_PASSWORD", "").strip()
-    env_user = (os.getenv("SOLAR_WEB_USERNAME", "solar").strip() or "solar").lower()
-    if env_pass and hmac.compare_digest(clean_user, env_user) and hmac.compare_digest(password, env_pass):
-        return env_user
     return None
 
 
-def upsert_user_credentials(username: str, password: str, replace_existing: bool = True) -> str:
-    """Create or replace dashboard sign-in user credentials in persistent storage."""
+def get_login_record(username: str, scope: str | None = None):
+    """Resolve a login and its workspace, optionally pinned to a signed session scope."""
+    init_storage()
+    ph = _placeholder(get_storage_mode())
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        if scope in (None, OWNER_WORKSPACE):
+            cur.execute(
+                f"SELECT username AS email, 'owner' AS id, password_hash FROM users WHERE LOWER(username) = {ph}",
+                (username,),
+            )
+            owner = cur.fetchone()
+            if owner or scope == OWNER_WORKSPACE:
+                return owner
+        cur.execute(f"SELECT id, email, password_hash FROM workspace_users WHERE email = {ph}", (username,))
+        member = cur.fetchone()
+        return member if member and scope in (None, member["id"]) else None
+
+
+def workspace_account_count(scope: str) -> int:
+    init_storage()
+    ph = _placeholder(get_storage_mode())
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        cur.execute(f"SELECT COUNT(*) AS cnt FROM accounts WHERE workspace_id = {ph}", (scope,))
+        row = cur.fetchone()
+        return int(row["cnt"] if isinstance(row, dict) else row[0])
+
+
+def upsert_foxess_workspace_login(
+    username: str,
+    password: str,
+    *,
+    foxess_api_key: str,
+    plant_name: str | None = None,
+    base_url: str = "https://www.foxesscloud.com",
+    dc_capacity_kwp: float | None = None,
+) -> dict[str, Any]:
+    """Create or update a FoxESS-backed workspace login and store its plant key if not yet saved."""
+    clean_user = (username or "").strip().lower()
+    if len(clean_user) < 2 or not password:
+        raise ValueError("FoxESS username and password are required.")
+
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    pw_hash = _hash_password(password)
+
+    with closing(_connect()) as conn, (conn.transaction() if mode == "postgres" else conn):
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT username AS email, 'owner' AS id, password_hash FROM users WHERE LOWER(username) = {ph}",
+            (clean_user,),
+        )
+        owner = cur.fetchone()
+        if owner:
+            if not _verify_password(password, owner["password_hash"]):
+                raise ValueError("This username is reserved for the owner login. Use Owner / Classic login.")
+            record = dict(owner)
+        else:
+            cur.execute(f"SELECT id, email, password_hash FROM workspace_users WHERE email = {ph}", (clean_user,))
+            existing = cur.fetchone()
+            if existing:
+                cur.execute(
+                    f"UPDATE workspace_users SET password_hash = {ph} WHERE id = {ph}",
+                    (pw_hash, existing["id"]),
+                )
+                record = {"id": existing["id"], "email": existing["email"], "password_hash": pw_hash}
+            else:
+                ws_id = uuid.uuid4().hex
+                cur.execute(
+                    f"INSERT INTO workspace_users (id, email, password_hash) VALUES ({ph}, {ph}, {ph})",
+                    (ws_id, clean_user, pw_hash),
+                )
+                record = {"id": ws_id, "email": clean_user, "password_hash": pw_hash}
+
+    scope_token = workspace_id.set(record["id"])
+    try:
+        existing_accounts = list_stored_accounts()
+        if foxess_api_key and not any(a.api_key == foxess_api_key.strip() for a in existing_accounts):
+            label = (plant_name or "").strip() or clean_user.split("@")[0] or "My FoxESS Plant"
+            create_stored_account(
+                name=label[:80],
+                api_key=foxess_api_key.strip(),
+                base_url=base_url,
+                dc_capacity_kwp=dc_capacity_kwp,
+            )
+    finally:
+        workspace_id.reset(scope_token)
+
+    return record
+
+
+def set_workspace_password(scope: str, password: str) -> None:
+    ph = _placeholder(get_storage_mode())
+    with closing(_connect()) as conn:
+        conn.cursor().execute(f"UPDATE workspace_users SET password_hash = {ph} WHERE id = {ph}",
+                              (_hash_password(password), scope))
+        if get_storage_mode() == "sqlite":
+            conn.commit()
+
+
+def create_email_token(purpose: str, email: str) -> str:
+    init_storage()
+    ph = _placeholder(get_storage_mode())
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        cur.execute(f"DELETE FROM workspace_email_tokens WHERE expires_at < {ph}", (now,))
+        cur.execute(
+            f"""INSERT INTO workspace_email_tokens (digest, purpose, email, expires_at)
+                VALUES ({ph}, {ph}, {ph}, {ph})""",
+            (hashlib.sha256(token.encode()).hexdigest(), purpose, email, now + 1800),
+        )
+        if get_storage_mode() == "sqlite":
+            conn.commit()
+    return token
+
+
+def redeem_email_token(purpose: str, token: str, password: str):
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    with closing(_connect()) as conn, (conn.transaction() if mode == "postgres" else conn):
+        cur = conn.cursor()
+        cur.execute(
+            f"""DELETE FROM workspace_email_tokens WHERE digest = {ph} AND purpose = {ph} AND expires_at >= {ph}
+                RETURNING email""",
+            (hashlib.sha256(token.encode()).hexdigest(), purpose, int(time.time())),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        email = row["email"]
+        if purpose == "register":
+            cur.execute(f"SELECT 1 FROM users WHERE LOWER(username) = {ph}", (email,))
+            if cur.fetchone():
+                return None
+            cur.execute(
+                f"""INSERT INTO workspace_users (id, email, password_hash) VALUES ({ph}, {ph}, {ph})
+                    ON CONFLICT (email) DO NOTHING RETURNING id, email, password_hash""",
+                (uuid.uuid4().hex, email, _hash_password(password)),
+            )
+        else:
+            cur.execute(f"""UPDATE workspace_users SET password_hash = {ph} WHERE email = {ph}
+                RETURNING id, email, password_hash""", (_hash_password(password), email))
+        result = cur.fetchone()
+        if result:
+            cur.execute(f"DELETE FROM workspace_email_tokens WHERE purpose = {ph} AND email = {ph}", (purpose, email))
+        return result
+
+
+def upsert_user_credentials(username: str, password: str, *, first_owner: bool = False) -> str:
+    """Set the owner login atomically, optionally requiring an uninitialized owner."""
     clean_user = (username or "").strip().lower()
     if len(clean_user) < 2:
         raise ValueError("Username must be at least 2 characters.")
@@ -869,30 +1172,25 @@ def upsert_user_credentials(username: str, password: str, replace_existing: bool
     ph = _placeholder(mode)
     now_iso = datetime.now(timezone.utc).isoformat()
     pw_hash = _hash_password(password)
-    conn = _connect()
-    try:
+    with closing(_connect()) as conn, (conn.transaction() if mode == "postgres" else conn):
         cur = conn.cursor()
-        if replace_existing:
-            cur.execute("DELETE FROM users")
         if mode == "postgres":
-            cur.execute(
-                f"""
-                INSERT INTO users (username, password_hash, updated_at)
-                VALUES ({ph}, {ph}, {ph})
-                ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = EXCLUDED.updated_at
-                """,
-                (clean_user, pw_hash, now_iso),
-            )
+            cur.execute("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
         else:
-            cur.execute(
-                f"INSERT OR REPLACE INTO users (username, password_hash, updated_at) VALUES ({ph}, {ph}, {ph})",
-                (clean_user, pw_hash, now_iso),
-            )
-        if mode == "sqlite":
-            conn.commit()
-        return clean_user
-    finally:
-        conn.close()
+            cur.execute("BEGIN IMMEDIATE")
+        if first_owner:
+            cur.execute("SELECT 1 FROM users LIMIT 1")
+            if cur.fetchone():
+                raise ValueError("The owner login is already configured.")
+        cur.execute(f"SELECT 1 FROM workspace_users WHERE email = {ph}", (clean_user,))
+        if cur.fetchone():
+            raise ValueError("That username is in use.")
+        cur.execute("DELETE FROM users")
+        cur.execute(
+            f"INSERT INTO users (username, password_hash, updated_at) VALUES ({ph}, {ph}, {ph})",
+            (clean_user, pw_hash, now_iso),
+        )
+    return clean_user
 
 
 def export_vault_snapshot() -> dict[str, Any]:

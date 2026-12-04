@@ -69,7 +69,8 @@ export async function resolveWeatherWithFallback(serverWeather) {
   if (!raw) {
     const todayIso = new Date(Date.now() + 19_800_000).toISOString().slice(0, 10);
     const daysAgo = (Date.parse(todayIso) - Date.parse(startDate)) / 86_400_000;
-    const base = daysAgo > 60 ? 'https://archive-api.open-meteo.com/v1/archive' : 'https://api.open-meteo.com/v1/forecast';
+    const isRecent = daysAgo <= 60;
+    const base = isRecent ? 'https://api.open-meteo.com/v1/forecast' : 'https://archive-api.open-meteo.com/v1/archive';
     const fields = 'shortwave_radiation,direct_radiation,diffuse_radiation,cloud_cover,temperature_2m';
 
     const attempts = useTilted
@@ -80,6 +81,7 @@ export async function resolveWeatherWithFallback(serverWeather) {
               latitude: String(lat),
               longitude: String(lon),
               hourly: `${fields},global_tilted_irradiance`,
+              ...(isRecent ? { minutely_15: 'shortwave_radiation,global_tilted_irradiance' } : {}),
               tilt: String(tiltDeg),
               azimuth: String(toOpenMeteoAzimuth(facingDeg)),
               start_date: startDate,
@@ -93,6 +95,7 @@ export async function resolveWeatherWithFallback(serverWeather) {
               latitude: String(lat),
               longitude: String(lon),
               hourly: fields,
+              ...(isRecent ? { minutely_15: 'shortwave_radiation' } : {}),
               start_date: startDate,
               end_date: endDate,
               timezone: 'Asia/Kolkata',
@@ -106,6 +109,7 @@ export async function resolveWeatherWithFallback(serverWeather) {
               latitude: String(lat),
               longitude: String(lon),
               hourly: fields,
+              ...(isRecent ? { minutely_15: 'shortwave_radiation' } : {}),
               start_date: startDate,
               end_date: endDate,
               timezone: 'Asia/Kolkata',
@@ -190,6 +194,36 @@ export async function resolveWeatherWithFallback(serverWeather) {
   const clouds = active.map((x) => x.cloudPct).filter((v) => v != null);
   const temps = active.map((x) => x.tempC).filter((v) => v != null);
 
+  const m15 = raw.minutely_15 || {};
+  const expectedSeries = [];
+  if (Array.isArray(m15.time) && m15.time.length) {
+    for (let i = 0; i < m15.time.length; i += 1) {
+      const tStr = m15.time[i];
+      if (!tStr || tStr.length < 16) continue;
+      const hr = Number(tStr.slice(11, 13));
+      if (hr < 5 || hr > 19) continue;
+      const ghi = m15.shortwave_radiation?.[i] ?? null;
+      const gti = actuallyTilted ? (m15.global_tilted_irradiance?.[i] ?? null) : null;
+      const irrad = Math.max(0, Number(gti ?? ghi ?? 0));
+      expectedSeries.push({
+        isoTime: tStr.replace('T', ' '),
+        irradianceWm2: Math.round(irrad),
+        expectedKw: effCap ? Math.round(effCap * (irrad / 1000) * EXPECTED_PR_FACTOR * 1000) / 1000 : null,
+        resolution: '15m',
+      });
+    }
+  }
+  if (!expectedSeries.length) {
+    for (const item of wxHours) {
+      expectedSeries.push({
+        isoTime: item.isoHour,
+        irradianceWm2: item.irradianceWm2,
+        expectedKw: item.expectedKw,
+        resolution: '1h',
+      });
+    }
+  }
+
   return {
     available: true,
     source: 'Open-Meteo (browser)',
@@ -214,5 +248,6 @@ export async function resolveWeatherWithFallback(serverWeather) {
     performanceRatioPct: prPct,
     solarCorrelationR: pearsonR(xs, ys),
     hourly: wxHours,
+    expectedSeries,
   };
 }

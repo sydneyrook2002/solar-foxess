@@ -8,6 +8,9 @@ async function fetchJson(url, options = {}) {
     } catch {
       // ignore non-JSON error body
     }
+    if (res.status === 401 && !String(url).startsWith('/api/auth/') && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('solar:unauthorized', { detail: { url, message } }));
+    }
     const err = new Error(message);
     err.status = res.status;
     throw err;
@@ -31,8 +34,20 @@ export function loginDashboard(username, password, remember = true) {
   return jsonRequest('/api/auth/login', 'POST', { username, password, remember });
 }
 
+export function loginDashboardWithFoxess(username, password, remember = true) {
+  return jsonRequest('/api/auth/foxess', 'POST', { username, password, remember });
+}
+
 export function setupDashboardAccount(username, password, remember = true) {
   return jsonRequest('/api/auth/setup', 'POST', { username, password, remember });
+}
+
+export function requestAccountLink(purpose, email) {
+  return jsonRequest(`/api/auth/${purpose}`, 'POST', { email });
+}
+
+export function completeAccountLink(purpose, token, password) {
+  return jsonRequest(`/api/auth/${purpose}/complete`, 'POST', { token, password });
 }
 
 export function logoutDashboard() {
@@ -45,6 +60,15 @@ export function updateDashboardCredentials(payload) {
 
 export function testAccountConnection(apiKey, baseUrl = 'https://www.foxesscloud.com') {
   return jsonRequest('/api/accounts/test', 'POST', { apiKey, baseUrl });
+}
+
+export function loginWithFoxess({ username, password, baseUrl = 'https://www.foxesscloud.com', createIfMissing = true }) {
+  return jsonRequest('/api/accounts/foxess-login', 'POST', {
+    username,
+    password,
+    baseUrl,
+    createIfMissing,
+  });
 }
 
 export function createAccount(payload) {
@@ -103,6 +127,26 @@ export function getCompareMonthly({ accountIds = [], year = null, refresh = fals
   if (year) params.set('year', String(year));
   if (refresh) params.set('refresh', 'true');
   return fetchJson(`/api/compare/monthly?${params.toString()}`);
+}
+
+export function getCleaningTracker({ accountIds = [], referenceId = '', days = 45, refresh = false } = {}) {
+  const params = new URLSearchParams({ days: String(days) });
+  for (const id of accountIds) params.append('account_ids', id);
+  if (referenceId) params.set('reference_id', referenceId);
+  if (refresh) params.set('refresh', 'true');
+  return fetchJson(`/api/cleaning?${params.toString()}`);
+}
+
+export function addCleaningLog({ accountId, cleanedDate, note = '' }) {
+  return jsonRequest('/api/cleaning', 'POST', {
+    accountId,
+    cleanedDate,
+    note: note.trim() || null,
+  });
+}
+
+export function deleteCleaningLog(logId) {
+  return fetchJson(`/api/cleaning/${encodeURIComponent(logId)}`, { method: 'DELETE' });
 }
 
 export function getVariableCatalog(refresh = false) {

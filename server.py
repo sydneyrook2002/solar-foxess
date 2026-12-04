@@ -6,24 +6,28 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from analytics import (
     SOLAR_TIMEZONE,
+    compute_cleaning_analytics,
     compute_diagnostics,
     diagnostic_variables,
     export_timeline_csv,
@@ -31,28 +35,43 @@ from analytics import (
     resolve_site_profile,
     summarize_single_plant_weather,
 )
+from account_email import email_configured, send_account_link
+from api_key import FoxESSAuthError, retrieve_or_create_foxess_api_key
 from foxess_client import FoxESSClient, FoxESSError
 from weather_client import fetch_hourly_solar_weather, get_last_weather_error, resolve_location_query
 from storage import (
+    OWNER_WORKSPACE,
     StoredAccount,
+    _verify_password,
+    create_cleaning_log,
+    create_email_token,
     create_stored_account,
+    delete_cleaning_log,
     delete_stored_account,
     export_config_snapshot,
     export_vault_snapshot,
     get_auth_user_count,
+    get_login_record,
     get_settings,
     get_storage_mode,
     import_config_snapshot,
     init_storage,
+    list_cleaning_logs,
     list_stored_accounts,
+    load_project_env,
+    redeem_email_token,
     restore_vault_snapshot,
+    set_workspace_password,
     update_settings,
     update_stored_account,
+    upsert_foxess_workspace_login,
     upsert_user_credentials,
     verify_user_credentials,
+    workspace_account_count,
+    workspace_id,
 )
 
-load_dotenv()
+load_project_env()
 
 CACHE_TTL_SECONDS = 120
 LIVE_CACHE_SECONDS = 270
@@ -89,14 +108,21 @@ def _session_secret() -> bytes:
     return hashlib.sha256(seed.encode("utf-8")).digest()
 
 
-def _make_session_token(username: str, ttl_seconds: int = SESSION_MAX_AGE_SECONDS) -> str:
-    payload = json.dumps({"u": username, "exp": int(time.time()) + ttl_seconds}, separators=(",", ":")).encode("utf-8")
+def _credential_version(record) -> str:
+    return hashlib.sha256(record["password_hash"].encode()).hexdigest()
+
+
+def _make_session_token(record, ttl_seconds: int = SESSION_MAX_AGE_SECONDS) -> str:
+    payload = json.dumps({
+        "u": record["email"], "w": record["id"], "v": _credential_version(record),
+        "exp": int(time.time()) + ttl_seconds,
+    }, separators=(",", ":")).encode("utf-8")
     b64 = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
     sig = hmac.new(_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{b64}.{sig}"
 
 
-def _verify_session_token(token: str | None) -> str | None:
+def _verify_session_token(token: str | None):
     if not token or "." not in token:
         return None
     try:
@@ -109,16 +135,20 @@ def _verify_session_token(token: str | None) -> str | None:
         if int(data.get("exp", 0)) < int(time.time()):
             return None
         user = str(data.get("u") or "").strip()
-        return user or None
+        scope = data.get("w")
+        if not user or not isinstance(scope, str):
+            return None
+        record = get_login_record(user, scope)
+        return record if record and data.get("v") == _credential_version(record) else None
     except Exception:
         return None
 
 
 def _auth_required() -> bool:
-    return RUNNING_ON_RENDER or bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip()) or get_auth_user_count() > 0
+    return RUNNING_ON_RENDER or email_configured() or bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip()) or get_auth_user_count() > 0
 
 
-def _current_session_user(request: Request) -> str | None:
+def _current_session_user(request: Request):
     cookie_user = _verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
     if cookie_user:
         return cookie_user
@@ -129,7 +159,8 @@ def _current_session_user(request: Request) -> str | None:
             decoded = base64.b64decode(token, validate=True).decode("utf-8")
             if ":" in decoded:
                 u, p = decoded.split(":", 1)
-                return verify_user_credentials(u, p)
+                owner = verify_user_credentials(u, p)
+                return get_login_record(owner, OWNER_WORKSPACE) if owner else None
         except Exception:
             pass
     return None
@@ -139,23 +170,32 @@ def _current_session_user(request: Request) -> str | None:
 async def require_dashboard_auth(request: Request, call_next):
     path = request.url.path
     # Serve SPA shell, static PWA files, health check, and auth routes openly so the React Login UI handles sign-in
-    if not path.startswith("/api/") or path == "/api/health" or path.startswith("/api/auth/"):
+    if path.startswith("/api/auth/"):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    if not path.startswith("/api/") or path == "/api/health":
         return await call_next(request)
 
-    if not _auth_required():
+    if not await run_in_threadpool(_auth_required):
         return await call_next(request)
 
-    user = _current_session_user(request)
+    user = await run_in_threadpool(_current_session_user, request)
     if not user:
         return JSONResponse(
             {"detail": "Sign in required."},
             status_code=401,
             headers={"Cache-Control": "no-store"},
         )
-    request.state.user = user
-    response = await call_next(request)
-    response.headers["Cache-Control"] = "no-store"
-    return response
+    scope = workspace_id.set(user["id"])
+    try:
+        if user["id"] != OWNER_WORKSPACE and path in {"/api/config/vault", "/api/config/restore-vault"}:
+            return JSONResponse({"detail": "This backup feature is available to the deployment owner only."}, status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    finally:
+        workspace_id.reset(scope)
 
 
 _cors_origins = [
@@ -179,34 +219,42 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+_cache: OrderedDict[tuple[str, str], tuple[float, Any]] = OrderedDict()
 _cache_lock = Lock()
-_overview_lock = Lock()
+_overview_locks = tuple(Lock() for _ in range(16))
+
+
+def _overview_lock():
+    return _overview_locks[hash(workspace_id.get()) % len(_overview_locks)]
 
 
 def _get_cached(key: str, force_refresh: bool = False, ttl: int = CACHE_TTL_SECONDS) -> Any | None:
     if force_refresh:
         return None
+    scoped_key = (workspace_id.get(), key)
     with _cache_lock:
-        entry = _cache.get(key)
+        entry = _cache.get(scoped_key)
         if entry is None or time.monotonic() - entry[0] >= ttl:
             return None
-        _cache.move_to_end(key)
+        _cache.move_to_end(scoped_key)
         return entry[1]
 
 
 def _set_cached(key: str, data: Any) -> Any:
+    scoped_key = (workspace_id.get(), key)
     with _cache_lock:
-        _cache[key] = (time.monotonic(), data)
-        _cache.move_to_end(key)
+        _cache[scoped_key] = (time.monotonic(), data)
+        _cache.move_to_end(scoped_key)
         while len(_cache) > 128:
             _cache.popitem(last=False)
     return data
 
 
 def _clear_cache() -> None:
-    with _overview_lock, _cache_lock:
-        _cache.clear()
+    with _overview_lock(), _cache_lock:
+        for key in list(_cache):
+            if key[0] == workspace_id.get():
+                del _cache[key]
 
 
 def _cached_foxess_read(key: str, ttl: int, fetch):
@@ -506,7 +554,10 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
 
 class AccountPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
-    apiKey: str = Field(..., min_length=6)
+    apiKey: str | None = Field(None, min_length=6)
+    foxessUsername: str | None = Field(None, min_length=2, max_length=120)
+    foxessPassword: str | None = Field(None, min_length=1, max_length=200)
+    createIfMissing: bool = True
     baseUrl: str = Field("https://www.foxesscloud.com")
     dcCapacityKwp: float | None = Field(None, gt=0)
     arraySpec: str | None = Field(None, max_length=200)
@@ -516,6 +567,9 @@ class AccountPayload(BaseModel):
 class AccountUpdatePayload(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=80)
     apiKey: str | None = Field(None, min_length=6)
+    foxessUsername: str | None = Field(None, min_length=2, max_length=120)
+    foxessPassword: str | None = Field(None, min_length=1, max_length=200)
+    createIfMissing: bool = True
     baseUrl: str | None = None
     dcCapacityKwp: float | None = Field(None, gt=0)
     clearDcCapacity: bool = False
@@ -523,6 +577,13 @@ class AccountUpdatePayload(BaseModel):
     clearArraySpec: bool = False
     siteMeta: dict[str, Any] | None = None
     clearSiteMeta: bool = False
+
+
+class FoxESSLoginPayload(BaseModel):
+    username: str = Field(..., min_length=2, max_length=120)
+    password: str = Field(..., min_length=1, max_length=200)
+    baseUrl: str = Field("https://www.foxesscloud.com")
+    createIfMissing: bool = True
 
 
 class LocationResolvePayload(BaseModel):
@@ -605,6 +666,19 @@ class LoginPayload(BaseModel):
     remember: bool = True
 
 
+class FoxessWorkspaceAuthPayload(BaseModel):
+    username: str = Field(..., min_length=2, max_length=120)
+    password: str = Field(..., min_length=1, max_length=200)
+    remember: bool = True
+    createIfMissing: bool = True
+
+
+class CleaningLogPayload(BaseModel):
+    accountId: str = Field(..., min_length=1, max_length=80)
+    cleanedDate: str = Field(..., min_length=10, max_length=10)
+    note: str | None = Field(None, max_length=160)
+
+
 class SetupAuthPayload(BaseModel):
     username: str = Field(..., min_length=2, max_length=120)
     password: str = Field(..., min_length=4, max_length=200)
@@ -617,11 +691,49 @@ class UpdateCredentialsPayload(BaseModel):
     newPassword: str = Field(..., min_length=4, max_length=200)
 
 
-def _set_session_cookie(response: JSONResponse, request: Request, username: str, remember: bool) -> None:
+class AccountEmailPayload(BaseModel):
+    email: str = Field(..., min_length=3, max_length=120)
+
+
+class AccountEmailCompletion(BaseModel):
+    token: str = Field(..., min_length=40, max_length=100)
+    password: str = Field(..., min_length=12, max_length=200)
+
+
+_auth_attempts: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
+_auth_attempts_lock = Lock()
+
+
+def _limit_auth(request: Request, action: str, limit: int) -> None:
+    client = request.client.host if request.client else "unknown"
+    key = (client, action)
+    now = time.monotonic()
+    with _auth_attempts_lock:
+        since, count = _auth_attempts.get(key, (now, 0))
+        if now - since >= 300:
+            since, count = now, 0
+        if count >= limit:
+            raise HTTPException(status_code=429, detail="Too many attempts. Try again in a few minutes.")
+        _auth_attempts[key] = (since, count + 1)
+        _auth_attempts.move_to_end(key)
+        if len(_auth_attempts) > 1024:
+            _auth_attempts.popitem(last=False)
+
+
+def _registration_enabled() -> bool:
+    return (
+        os.getenv("SOLAR_REGISTRATION", "").lower() == "true"
+        and email_configured()
+        and bool(os.getenv("SESSION_SECRET", "").strip())
+        and get_auth_user_count() > 0
+    )
+
+
+def _set_session_cookie(response: JSONResponse, request: Request, record, remember: bool) -> None:
     is_https = RUNNING_ON_RENDER or request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
-        value=_make_session_token(username),
+        value=_make_session_token(record),
         max_age=SESSION_MAX_AGE_SECONDS if remember else None,
         httponly=True,
         samesite="lax",
@@ -635,13 +747,17 @@ def get_auth_session(request: Request) -> dict[str, Any]:
     required = _auth_required()
     user_count = get_auth_user_count()
     env_pw = bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip())
-    needs_setup = required and user_count == 0 and not env_pw
-    user = _current_session_user(request) if required else "local"
+    needs_setup = required and not RUNNING_ON_RENDER and user_count == 0 and not env_pw
+    user = _current_session_user(request) if required else None
     return {
         "authRequired": required,
         "authenticated": bool(not required or user),
         "needsSetup": needs_setup,
-        "username": user,
+        "username": user["email"] if user else None if required else "local",
+        "owner": user["id"] == OWNER_WORKSPACE if user else not required,
+        "registrationEnabled": _registration_enabled(),
+        "recoveryEnabled": email_configured(),
+        "foxessLoginEnabled": True,
         "storageMode": get_storage_mode(),
         "persistent": get_storage_mode() == "postgres",
     }
@@ -649,24 +765,135 @@ def get_auth_session(request: Request) -> dict[str, Any]:
 
 @app.post("/api/auth/login")
 def login_dashboard(payload: LoginPayload, request: Request) -> JSONResponse:
-    user = verify_user_credentials(payload.username, payload.password)
-    if not user:
+    _limit_auth(request, "login", 20)
+    user = get_login_record(payload.username.strip().lower())
+    if not user or not _verify_password(payload.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid username or password.")
-    resp = JSONResponse({"authenticated": True, "username": user, "remember": payload.remember})
+    resp = JSONResponse({"authenticated": True, "username": user["email"], "remember": payload.remember})
     _set_session_cookie(resp, request, user, payload.remember)
     return resp
 
 
+@app.post("/api/auth/foxess")
+def login_dashboard_with_foxess(payload: FoxessWorkspaceAuthPayload, request: Request) -> JSONResponse:
+    """Authenticate with FoxESS once (auto-extracting/creating API key), then fast-verify via DB hash next time."""
+    _limit_auth(request, "foxess-auth", 15)
+    clean_user = payload.username.strip().lower()
+    existing = get_login_record(clean_user)
+    if existing and _verify_password(payload.password, existing["password_hash"]):
+        if workspace_account_count(existing["id"]) > 0:
+            resp = JSONResponse({
+                "authenticated": True,
+                "username": existing["email"],
+                "mode": "db",
+                "remember": payload.remember,
+            })
+            _set_session_cookie(resp, request, existing, payload.remember)
+            return resp
+
+    key_info = _extract_foxess_key_from_login(
+        payload.username.strip(),
+        payload.password,
+        "https://www.foxesscloud.com",
+        payload.createIfMissing,
+    )
+    try:
+        inspection = _inspect_foxess_connection(key_info["apiKey"], "https://www.foxesscloud.com")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="FoxESS login succeeded, but inverter details could not be verified. Try again.",
+        ) from exc
+
+    plant_info = inspection.get("plant") or {}
+    cap_raw = plant_info.get("capacityKwp")
+    cap_val = float(cap_raw) if isinstance(cap_raw, (int, float)) and cap_raw > 0 else None
+    try:
+        record = upsert_foxess_workspace_login(
+            clean_user,
+            payload.password,
+            foxess_api_key=key_info["apiKey"],
+            plant_name=plant_info.get("stationName") or key_info.get("foxessName"),
+            base_url="https://www.foxesscloud.com",
+            dc_capacity_kwp=cap_val,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    resp = JSONResponse({
+        "authenticated": True,
+        "username": record["email"],
+        "mode": "foxess",
+        "action": key_info["action"],
+        "deviceCount": inspection.get("deviceCount", 0),
+        "remember": payload.remember,
+    })
+    _set_session_cookie(resp, request, record, payload.remember)
+    return resp
+
+
+def _request_account_email(payload: AccountEmailPayload, request: Request, purpose: str):
+    _limit_auth(request, "email", 6)
+    enabled = _registration_enabled() if purpose == "register" else email_configured()
+    if not enabled:
+        raise HTTPException(status_code=404, detail="This account feature is unavailable.")
+    email = payload.email.strip().lower()
+    if not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+", email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    user = get_login_record(email)
+    eligible = not user if purpose == "register" else user and user["id"] != OWNER_WORKSPACE
+    if eligible:
+        token = create_email_token(purpose, email)
+        try:
+            send_account_link(email, purpose, token)
+        except Exception:
+            logging.getLogger(__name__).warning("Solar Monitor account email could not be delivered.")
+    return {"ok": True}
+
+
+@app.post("/api/auth/register")
+def register_dashboard(payload: AccountEmailPayload, request: Request):
+    return _request_account_email(payload, request, "register")
+
+
+@app.post("/api/auth/recover")
+def recover_dashboard(payload: AccountEmailPayload, request: Request):
+    return _request_account_email(payload, request, "recover")
+
+
+def _complete_account_email(payload: AccountEmailCompletion, request: Request, purpose: str):
+    _limit_auth(request, "email-completion", 20)
+    enabled = _registration_enabled() if purpose == "register" else email_configured()
+    if not enabled:
+        raise HTTPException(status_code=404, detail="This account feature is unavailable.")
+    user = redeem_email_token(purpose, payload.token, payload.password)
+    if not user:
+        raise HTTPException(status_code=400, detail="This link is invalid or has expired. Request a new link.")
+    response = JSONResponse({"authenticated": True, "username": user["email"]})
+    _set_session_cookie(response, request, user, False)
+    return response
+
+
+@app.post("/api/auth/register/complete")
+def complete_registration(payload: AccountEmailCompletion, request: Request):
+    return _complete_account_email(payload, request, "register")
+
+
+@app.post("/api/auth/recover/complete")
+def complete_recovery(payload: AccountEmailCompletion, request: Request):
+    return _complete_account_email(payload, request, "recover")
+
+
 @app.post("/api/auth/setup")
 def setup_dashboard_user(payload: SetupAuthPayload, request: Request) -> JSONResponse:
-    if get_auth_user_count() > 0 or bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip()):
+    if RUNNING_ON_RENDER or get_auth_user_count() > 0 or bool(os.getenv("SOLAR_WEB_PASSWORD", "").strip()):
         raise HTTPException(status_code=409, detail="Dashboard sign-in is already configured. Sign in instead.")
     try:
-        user = upsert_user_credentials(payload.username, payload.password)
+        user = upsert_user_credentials(payload.username, payload.password, first_owner=True)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     resp = JSONResponse({"authenticated": True, "username": user})
-    _set_session_cookie(resp, request, user, payload.remember)
+    _set_session_cookie(resp, request, get_login_record(user, OWNER_WORKSPACE), payload.remember)
     return resp
 
 
@@ -680,18 +907,31 @@ def logout_dashboard() -> JSONResponse:
 @app.put("/api/auth/credentials")
 def update_dashboard_credentials(payload: UpdateCredentialsPayload, request: Request) -> JSONResponse:
     required = _auth_required()
-    current_user = _current_session_user(request) if required else "local"
+    current_user = _current_session_user(request) if required else None
     if required and not current_user:
         raise HTTPException(status_code=401, detail="Sign in required.")
-    if required and (get_auth_user_count() > 0 or os.getenv("SOLAR_WEB_PASSWORD", "").strip()):
-        if not payload.currentPassword or not verify_user_credentials(current_user or "", payload.currentPassword):
-            raise HTTPException(status_code=403, detail="Current password is incorrect.")
+    _limit_auth(request, "credentials", 15)
+    if current_user and not _verify_password(payload.currentPassword or "", current_user["password_hash"]):
+        raise HTTPException(status_code=403, detail="Current password is incorrect.")
+    new_username = payload.newUsername.strip().lower()
+    if current_user and current_user["id"] != OWNER_WORKSPACE:
+        if new_username != current_user["email"] or len(payload.newPassword) < 12:
+            raise HTTPException(status_code=422, detail="Keep your verified email and choose a password of at least 12 characters.")
+        scope = current_user["id"]
+        set_workspace_password(scope, payload.newPassword)
+        record = get_login_record(new_username, scope)
+        resp = JSONResponse({"authenticated": True, "username": new_username})
+        _set_session_cookie(resp, request, record, True)
+        return resp
+    existing = get_login_record(new_username)
+    if existing and existing["id"] != OWNER_WORKSPACE:
+        raise HTTPException(status_code=409, detail="That username is in use.")
     try:
         updated_user = upsert_user_credentials(payload.newUsername, payload.newPassword)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     resp = JSONResponse({"authenticated": True, "username": updated_user})
-    _set_session_cookie(resp, request, updated_user, True)
+    _set_session_cookie(resp, request, get_login_record(updated_user, OWNER_WORKSPACE), True)
     return resp
 
 
@@ -702,7 +942,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "timestamp": int(time.time() * 1000),
         "storageMode": get_storage_mode(),
-        "accountCount": len(list_stored_accounts()),
+        **({} if _auth_required() else {"accountCount": len(list_stored_accounts())}),
     }
 
 
@@ -731,14 +971,9 @@ def resolve_location(payload: LocationResolvePayload) -> dict[str, Any]:
     return {"ok": True, **res}
 
 
-@app.post("/api/accounts/test")
-def test_account_connection(payload: AccountTestPayload) -> dict[str, Any]:
-    try:
-        client = FoxESSClient(api_key=payload.apiKey, base_url=payload.baseUrl)
-        devs = client.list_devices()
-        dev_list = devs.get("data", []) if isinstance(devs, dict) else []
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"FoxESS connection failed: {exc}") from exc
+def _inspect_foxess_connection(api_key: str, base_url: str) -> dict[str, Any]:
+    client = FoxESSClient(api_key=api_key, base_url=base_url)
+    dev_list = _verified_foxess_devices(client)
 
     plant_info: dict[str, Any] = {}
     try:
@@ -775,11 +1010,95 @@ def test_account_connection(payload: AccountTestPayload) -> dict[str, Any]:
     }
 
 
+def _extract_foxess_key_from_login(username: str, password: str, base_url: str, create_if_missing: bool) -> dict[str, Any]:
+    clean_url = (base_url or "https://www.foxesscloud.com").strip().rstrip("/")
+    if clean_url == "https://portal.foxesscloud.us":
+        raise HTTPException(
+            status_code=422,
+            detail="Automatic FoxESS portal login currently supports Global / EU accounts. Switch to Manual API key for United States.",
+        )
+    try:
+        return retrieve_or_create_foxess_api_key(
+            username=username,
+            password=password,
+            create_if_missing=create_if_missing,
+            quiet=True,
+        )
+    except FoxESSAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.post("/api/accounts/test")
+def test_account_connection(payload: AccountTestPayload) -> dict[str, Any]:
+    try:
+        return _inspect_foxess_connection(payload.apiKey, payload.baseUrl)
+    except FoxESSError as exc:
+        detail = str(exc) if exc.status_code == 401 else "Could not read from FoxESS. Check the key and region, then try again."
+        raise HTTPException(status_code=400, detail=detail) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Could not read from FoxESS. Check the key and region, then try again.") from exc
+
+
+@app.post("/api/accounts/foxess-login")
+def foxess_login_extract_key(payload: FoxESSLoginPayload, request: Request) -> dict[str, Any]:
+    _limit_auth(request, "foxess-login", 15)
+    key_info = _extract_foxess_key_from_login(
+        payload.username,
+        payload.password,
+        payload.baseUrl,
+        payload.createIfMissing,
+    )
+    try:
+        inspection = _inspect_foxess_connection(key_info["apiKey"], payload.baseUrl)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Extracted your FoxESS API key, but verifying inverters against FoxESS Open API failed. Try testing again.",
+        ) from exc
+    return {
+        **inspection,
+        "apiKey": key_info["apiKey"],
+        "action": key_info["action"],
+        "maskedKey": key_info["maskedKey"],
+        "foxessUsername": key_info["foxessUsername"],
+    }
+
+
+def _verified_foxess_devices(client: FoxESSClient) -> list[dict[str, Any]]:
+    key = hashlib.sha256(client.api_key.encode()).hexdigest()
+    response = _cached_foxess_read(f"key-check:{client.base_url}:{key}", 120, client.list_devices)
+    return response.get("data", []) if isinstance(response, dict) else []
+
+
+def _require_valid_foxess_key(api_key: str, base_url: str) -> None:
+    try:
+        devices = _verified_foxess_devices(FoxESSClient(api_key=api_key, base_url=base_url))
+    except FoxESSError as exc:
+        detail = str(exc) if exc.status_code == 401 else "Could not read from FoxESS. Check the key and region, then try again."
+        raise HTTPException(status_code=400, detail=detail) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Could not read from FoxESS. Check the key and region, then try again.") from exc
+    if not devices:
+        raise HTTPException(status_code=422, detail="FoxESS accepted this key, but returned no inverters.")
+
+
 @app.post("/api/accounts")
-def add_account(payload: AccountPayload) -> dict[str, Any]:
+def add_account(payload: AccountPayload, request: Request) -> dict[str, Any]:
+    api_key = (payload.apiKey or "").strip()
+    if not api_key and payload.foxessUsername and payload.foxessPassword:
+        _limit_auth(request, "foxess-login", 15)
+        api_key = _extract_foxess_key_from_login(
+            payload.foxessUsername,
+            payload.foxessPassword,
+            payload.baseUrl,
+            payload.createIfMissing,
+        )["apiKey"]
+    if len(api_key) < 6:
+        raise HTTPException(status_code=422, detail="Provide either FoxESS login credentials or an Open API key.")
+    _require_valid_foxess_key(api_key, payload.baseUrl)
     created = create_stored_account(
         name=payload.name,
-        api_key=payload.apiKey,
+        api_key=api_key,
         base_url=payload.baseUrl,
         dc_capacity_kwp=payload.dcCapacityKwp,
         array_spec=payload.arraySpec,
@@ -790,11 +1109,24 @@ def add_account(payload: AccountPayload) -> dict[str, Any]:
 
 
 @app.put("/api/accounts/{account_id}")
-def edit_account(account_id: str, payload: AccountUpdatePayload) -> dict[str, Any]:
+def edit_account(account_id: str, payload: AccountUpdatePayload, request: Request) -> dict[str, Any]:
+    previous = get_account_or_404(account_id)
+    api_key = (payload.apiKey or "").strip() or None
+    base_url = payload.baseUrl or previous.base_url
+    if not api_key and payload.foxessUsername and payload.foxessPassword:
+        _limit_auth(request, "foxess-login", 15)
+        api_key = _extract_foxess_key_from_login(
+            payload.foxessUsername,
+            payload.foxessPassword,
+            base_url,
+            payload.createIfMissing,
+        )["apiKey"]
+    if api_key or payload.baseUrl:
+        _require_valid_foxess_key(api_key or previous.api_key, base_url)
     updated = update_stored_account(
         account_id,
         name=payload.name,
-        api_key=payload.apiKey,
+        api_key=api_key,
         base_url=payload.baseUrl,
         dc_capacity_kwp=payload.dcCapacityKwp,
         clear_dc_capacity=payload.clearDcCapacity,
@@ -866,14 +1198,15 @@ def post_restore_vault(payload: VaultRestorePayload) -> dict[str, Any]:
 
 @app.get("/api/overview")
 def get_overview(refresh: bool = Query(False)) -> dict[str, Any]:
-    with _overview_lock:
+    with _overview_lock():
         cached = _get_cached("overview", ttl=30 if refresh else LIVE_CACHE_SECONDS)
         if cached is not None:
             return {**cached, "cached": True}
 
         accounts = load_accounts()
         with ThreadPoolExecutor(max_workers=4) as executor:
-            snapshots = list(executor.map(lambda a: _fetch_account_snapshot(a, force_refresh=refresh), accounts))
+            jobs = [executor.submit(copy_context().run, _fetch_account_snapshot, a, refresh) for a in accounts]
+            snapshots = [job.result() for job in jobs]
         result = {
             "fetchedAt": datetime.now(SOLAR_TIMEZONE).isoformat(timespec="seconds"),
             "cacheTtlSeconds": LIVE_CACHE_SECONDS,
@@ -884,6 +1217,7 @@ def get_overview(refresh: bool = Query(False)) -> dict[str, Any]:
             },
             "accounts": snapshots,
             "cached": False,
+            "legacyVault": workspace_id.get() == OWNER_WORKSPACE and get_storage_mode() == "sqlite",
         }
         return _set_cached("overview", result)
 
@@ -1342,6 +1676,105 @@ def compare_monthly_drift(
             "plants": plants_out,
         },
     )
+
+
+def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: int, refresh: bool = False) -> dict[str, float]:
+    cache_key = f"daily-report:{acc_cfg.id}:{sn}:{year}:{month:02d}"
+    cached = _get_cached(cache_key, force_refresh=refresh, ttl=1800)
+    if cached is not None:
+        return cached
+    client = FoxESSClient(api_key=acc_cfg.api_key, base_url=acc_cfg.base_url)
+    daily_map: dict[str, float] = {}
+    try:
+        res = client.get_report(sn=sn, dimension="month", year=year, month=month, variables=["generation"])
+        if isinstance(res, list) and res:
+            for idx, val in enumerate(res[0].get("values", []), start=1):
+                if isinstance(val, (int, float)) and val > 0:
+                    daily_map[f"{year:04d}-{month:02d}-{idx:02d}"] = round(float(val), 3)
+    except Exception:
+        return {}
+    return _set_cached(cache_key, daily_map)
+
+
+@app.get("/api/cleaning")
+def get_cleaning_tracker(
+    account_ids: list[str] | None = Query(None),
+    reference_id: str | None = Query(None),
+    days: int = Query(45, ge=7, le=90),
+    refresh: bool = Query(False),
+) -> dict[str, Any]:
+    overview = get_overview(refresh=False)
+    acc_list = overview.get("accounts", [])
+    if account_ids:
+        wanted = set(account_ids)
+        acc_list = [a for a in acc_list if a["id"] in wanted]
+
+    now = datetime.now(SOLAR_TIMEZONE)
+    today_date = now.date()
+    months_needed = sorted({
+        (today_date.year, today_date.month),
+        ((today_date.replace(day=1) - timedelta(days=1)).year, (today_date.replace(day=1) - timedelta(days=1)).month),
+    })
+
+    name_by_id: dict[str, str] = {}
+    daily_by_plant: dict[str, dict[str, float]] = {}
+    plant_capacities: dict[str, float | None] = {}
+    for acc_snap in acc_list:
+        acc_id = acc_snap["id"]
+        label = acc_snap["name"]
+        while label in name_by_id.values():
+            label += f" ({acc_id})"
+        name_by_id[acc_id] = label
+        plant_capacities[label] = acc_snap.get("dcCapacityKwp") or acc_snap.get("totals", {}).get("dcCapacityKwp")
+        daily_by_plant[label] = {}
+        devs = acc_snap.get("devices") or []
+        sn = devs[0].get("deviceSN") if devs else None
+        if not sn:
+            continue
+        acc_cfg = get_account_or_404(acc_id)
+        for y, m in months_needed:
+            daily_by_plant[label].update(_fetch_monthly_daily_kwh(acc_cfg, sn, y, m, refresh=refresh))
+
+    ref_name = name_by_id.get(reference_id or "") or next(iter(name_by_id.values()), None)
+    raw_logs = list_cleaning_logs()
+    filtered_logs = [
+        {**log, "plantName": name_by_id[log["accountId"]]}
+        for log in raw_logs
+        if log["accountId"] in name_by_id
+    ]
+    return compute_cleaning_analytics(
+        daily_by_plant=daily_by_plant,
+        plant_capacities=plant_capacities,
+        cleaning_logs=filtered_logs,
+        reference_plant=ref_name,
+        today_date=today_date.isoformat(),
+        max_days=days,
+    )
+
+
+@app.post("/api/cleaning")
+def add_cleaning_entry(payload: CleaningLogPayload) -> dict[str, Any]:
+    today_str = datetime.now(SOLAR_TIMEZONE).date().isoformat()
+    try:
+        parsed_date = datetime.strptime(payload.cleanedDate.strip()[:10], "%Y-%m-%d").date().isoformat()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Enter a valid cleaning date (YYYY-MM-DD).") from exc
+    if parsed_date > today_str:
+        raise HTTPException(status_code=422, detail="Cleaning date cannot be in the future.")
+    try:
+        created = create_cleaning_log(payload.accountId, parsed_date, payload.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _clear_cache()
+    return created
+
+
+@app.delete("/api/cleaning/{log_id}")
+def remove_cleaning_entry(log_id: str) -> dict[str, Any]:
+    if not delete_cleaning_log(log_id):
+        raise HTTPException(status_code=404, detail="Cleaning log entry not found.")
+    _clear_cache()
+    return {"deleted": True, "id": log_id}
 
 
 def _parse_dt_param(val: str, is_end: bool) -> datetime:

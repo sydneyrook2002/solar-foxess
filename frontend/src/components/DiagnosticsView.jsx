@@ -103,8 +103,8 @@ export default function DiagnosticsView({
       .then((diag) => {
         if (!cancelled) setResult({ key: queryKey, diag });
       })
-      .catch(() => {
-        if (!cancelled) setResult({ key: queryKey, error: true });
+      .catch((err) => {
+        if (!cancelled) setResult({ key: queryKey, error: err?.message || 'Comparison request failed.' });
       });
     return () => {
       cancelled = true;
@@ -256,7 +256,9 @@ export default function DiagnosticsView({
         <p className="solar-panel solar-message" role="status">Matching {accounts.length}-plant telemetry…</p>
       ) : current.error ? (
         <p className="solar-panel solar-message" role="status">
-          Comparison data is temporarily unavailable. Check the date range (max 7 days) or try again after refresh.
+          {typeof current.error === 'string'
+            ? current.error
+            : 'Comparison data is temporarily unavailable. Check the date range (max 7 days) or try again after refresh.'}
         </p>
       ) : (
         current.diag?.comparison && (

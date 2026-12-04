@@ -28,6 +28,7 @@ import { useTheme } from '../theme';
 import { ChartCard } from './EChart';
 import EvidenceTimeline from './EvidenceTimeline';
 import LatestReadings from './LatestReadings';
+import PanelCleaningTracker from './PanelCleaningTracker';
 import { analyzePlantPeriods } from '../plantAnalysis';
 import SelfComparePanel from './SelfComparePanel';
 import SolarFlowDiagram from './SolarFlowDiagram';
@@ -56,8 +57,8 @@ function EnergyHistory({ account, device, dataVersion, settings, focusDate, defa
       .then((response) => {
         if (!cancelled) setResult({ key, response });
       })
-      .catch(() => {
-        if (!cancelled) setResult({ key, error: true });
+      .catch((err) => {
+        if (!cancelled) setResult({ key, error: err?.message || 'FoxESS history request failed.' });
       });
     return () => {
       cancelled = true;
@@ -175,7 +176,7 @@ function EnergyHistory({ account, device, dataVersion, settings, focusDate, defa
   );
 }
 
-function PlantHistory({ account, device, dataVersion, settings, statusBadge, statusSubtext, live, globalTime, onChangeGlobalTime, onOpenSettings }) {
+function PlantHistory({ account, accounts, device, dataVersion, settings, statusBadge, statusSubtext, live, globalTime, onChangeGlobalTime, onOpenSettings }) {
   const todayStr = toSolarDatetimeInput(new Date()).slice(0, 10);
   const yesterdayStr = shiftSolarDate(todayStr, -1);
   const installDate = account?.plant?.createDate?.slice(0, 10) || '2024-01-01';
@@ -231,8 +232,8 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
       .then((response) => {
         if (!cancelled) setResult({ key, response, rows: historyRows(response.data) });
       })
-      .catch(() => {
-        if (!cancelled) setResult({ key, error: true });
+      .catch((err) => {
+        if (!cancelled) setResult({ key, error: err?.message || 'FoxESS history request failed.' });
       });
     return () => {
       cancelled = true;
@@ -256,8 +257,8 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
       .then((response) => {
         if (!cancelled) setCustomResult({ key: customKey, response, rows: historyRows(response.data) });
       })
-      .catch(() => {
-        if (!cancelled) setCustomResult({ key: customKey, error: true });
+      .catch((err) => {
+        if (!cancelled) setCustomResult({ key: customKey, error: err?.message || 'FoxESS history request failed.' });
       });
     return () => {
       cancelled = true;
@@ -286,7 +287,10 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
   const customMatching = customKey && customResult?.key === customKey ? customResult : null;
   const activeSourceRows = needsCalendarFetch ? customMatching?.rows || EMPTY : rows;
   const activeLoadReady = needsCalendarFetch ? Boolean(customMatching) : Boolean(matching);
-  const activeLoadError = needsCalendarFetch ? Boolean(customMatching?.error) : Boolean(matching?.error);
+  const activeLoadErrorMsg = needsCalendarFetch
+    ? (typeof customMatching?.error === 'string' ? customMatching.error : customMatching?.error ? 'FoxESS history couldn’t be loaded.' : null)
+    : (typeof matching?.error === 'string' ? matching.error : matching?.error ? 'FoxESS history couldn’t be loaded.' : null);
+  const activeLoadError = Boolean(activeLoadErrorMsg);
 
   const now = Date.now();
   const { begin, end } =
@@ -332,7 +336,7 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
   const noData = !activeLoadReady
     ? 'Loading device readings…'
     : activeLoadError
-      ? 'FoxESS history couldn’t be loaded.'
+      ? activeLoadErrorMsg
       : hasPower
         ? 'No generation above 20 W recorded in this window.'
         : `FoxESS hasn’t returned power readings ${period === 'today' ? 'for today yet' : 'for this date'}.`;
@@ -634,7 +638,8 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
         periodLabel={label}
         recentFaultNotice={recentFaultNotice}
         onViewRecentFaults={() => setPeriod('48h')}
-        weatherHourly={weatherSummary?.hourly}
+        weatherHourly={weatherSummary?.expectedSeries || weatherSummary?.hourly}
+        historyError={activeLoadErrorMsg}
         supporting={
           <div className="sp-report-grid">
             <EnergyHistory
@@ -678,6 +683,12 @@ function PlantHistory({ account, device, dataVersion, settings, statusBadge, sta
             )}
           </div>
         }
+      />
+
+      <PanelCleaningTracker
+        accounts={accounts || [account]}
+        focusAccountId={account.id}
+        title="Panel wash &amp; soiling tracker"
       />
     </>
   );
@@ -817,6 +828,7 @@ export default function AccountDetailView({
         <PlantHistory
           key={`history-${device.deviceSN}`}
           account={account}
+          accounts={accounts}
           device={device}
           dataVersion={dataVersion}
           live={live}
@@ -828,9 +840,15 @@ export default function AccountDetailView({
           onOpenSettings={onOpenSettings}
         />
       ) : (
-        <p className="solar-panel solar-message">
-          <CircleAlert size={17} aria-hidden="true" /> FoxESS returned no inverter for this plant.
-        </p>
+        <div className="solar-panel solar-message">
+          <CircleAlert size={17} aria-hidden="true" />
+          <span>{account.error || 'FoxESS returned no inverter for this plant.'}</span>
+          {onOpenSettings && (
+            <button type="button" className="solar-button" onClick={onOpenSettings}>
+              Update key in Settings
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

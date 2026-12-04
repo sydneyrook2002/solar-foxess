@@ -80,9 +80,10 @@ function makeOption(lines, unit, begin, end, guide, color, faults = EMPTY, optio
       axisLabel: { formatter: options.clock ? formatSolarClock : formatSolarTime, showMinLabel: true, showMaxLabel: true },
       splitLine: { show: false } },
     yAxis: { type: 'value', scale: unit !== 'kW', min: unit === 'kW' ? 0 : undefined, max: options.powerMax, axisLabel: { formatter: `{value} ${unit}` } },
-    series: lines.map(({ name, data, derived, dashed, lineColor }, index) => ({
+    series: lines.map(({ name, data, derived, dashed, lineColor, smooth }, index) => ({
       name, data, type: 'line', showSymbol: data.filter(([timestamp, value]) => timestamp >= begin && timestamp <= end && value != null).length === 1,
       connectNulls: false,
+      ...(smooth ? { smooth } : {}),
       ...(lineColor ? { itemStyle: { color: lineColor } } : {}),
       lineStyle: { width: index ? 1.8 : 2.6, type: dashed ? 'dashed' : 'solid', ...(lineColor ? { color: lineColor } : {}) },
       ...(index === 0 && unit === 'kW' ? { areaStyle: { opacity: .12 } } : {}),
@@ -165,7 +166,7 @@ function faultReadingContext(plants, event) {
 export default function EvidenceTimeline({
   plants, begin, end, selectedAt, onSelect, guide = 245, tools, comparison, periodLabel,
   emptyMessage, pairedEvidence, supporting, recentFaultNotice, onViewRecentFaults,
-  colorMap, autoCheckFaults = false, weatherHourly = null,
+  colorMap, autoCheckFaults = false, weatherHourly = null, historyError = null,
 }) {
   const [view, setView] = useState('pv');
   const [trace, setTrace] = useState('ac');
@@ -214,20 +215,47 @@ export default function EvidenceTimeline({
   const [expectedAcLine, expectedDcLine] = useMemo(() => {
     if (comparison || !Array.isArray(weatherHourly) || !weatherHourly.length) return [null, null];
     const expColor = isLight ? '#475569' : '#e2e8f0';
-    const acPts = [];
-    const dcPts = [];
+    const rawPts = [];
     for (const item of weatherHourly) {
-      if (!item?.isoHour || item.expectedKw == null) continue;
-      // Open-Meteo hourly solar represents the preceding hour average; plot at midpoint (-30 min)
-      const ts = Date.parse(`${item.isoHour.replace(' ', 'T')}:00+05:30`) - 1_800_000;
-      if (!Number.isFinite(ts) || ts < begin || ts > end) continue;
-      acPts.push([ts, item.expectedKw]);
-      dcPts.push([ts, Math.round((item.expectedKw / 0.95) * 1000) / 1000]);
+      const timeStr = item?.isoTime || item?.isoHour;
+      if (!timeStr || item.expectedKw == null) continue;
+      // 15-min series represents trailing 15m interval (shift -7.5m midpoint); hourly shifts -30m
+      const shiftMs = item.resolution === '15m' ? 450_000 : 1_800_000;
+      const ts = Date.parse(`${timeStr.replace(' ', 'T')}:00+05:30`) - shiftMs;
+      if (!Number.isFinite(ts)) continue;
+      rawPts.push([ts, item.expectedKw]);
     }
-    if (!acPts.length) return [null, null];
+    rawPts.sort((a, b) => a[0] - b[0]);
+    if (!rawPts.length) return [null, null];
+
+    const interpAt = (targetTs) => {
+      for (let i = 0; i < rawPts.length - 1; i += 1) {
+        const [t0, v0] = rawPts[i];
+        const [t1, v1] = rawPts[i + 1];
+        if (t0 <= targetTs && targetTs <= t1 && t1 > t0) {
+          const frac = (targetTs - t0) / (t1 - t0);
+          return Math.round((v0 + frac * (v1 - v0)) * 1000) / 1000;
+        }
+      }
+      return null;
+    };
+
+    const clipped = rawPts.filter(([ts]) => ts >= begin && ts <= end);
+    const startVal = interpAt(begin);
+    if (startVal != null && (!clipped.length || clipped[0][0] > begin)) clipped.unshift([begin, startVal]);
+    const endVal = interpAt(end);
+    if (endVal != null && (!clipped.length || clipped[clipped.length - 1][0] < end)) clipped.push([end, endVal]);
+    if (clipped.length < 2) return [null, null];
+
     return [
-      { name: 'Expected (~78% PR)', data: acPts, dashed: true, lineColor: expColor },
-      { name: 'Expected (~82% DC)', data: dcPts, dashed: true, lineColor: expColor },
+      { name: 'Expected (~78% PR)', data: clipped, dashed: true, smooth: 0.3, lineColor: expColor },
+      {
+        name: 'Expected (~82% DC)',
+        data: clipped.map(([ts, v]) => [ts, Math.round((v / 0.95) * 1000) / 1000]),
+        dashed: true,
+        smooth: 0.3,
+        lineColor: expColor,
+      },
     ];
   }, [comparison, weatherHourly, begin, end, isLight]);
 
@@ -497,6 +525,7 @@ export default function EvidenceTimeline({
           onInspect={inspect}
           recentFaultNotice={recentFaultNotice}
           onViewRecentFaults={onViewRecentFaults}
+          historyError={historyError}
         />
       )}
       <section ref={workspace} className={comparison ? 'diagnostic-workspace comparison-dip-workspace' : 'diagnostic-workspace plant-investigation'} aria-label={comparison ? 'Shared power and dip inspector' : 'Power and electrical history'}>
