@@ -1116,9 +1116,13 @@ def delete_cleaning_log(log_id: str) -> bool:
             f"""
             DELETE FROM cleaning_logs
             WHERE id = {ph}
-              AND account_id IN (SELECT id FROM accounts WHERE workspace_id = {ph})
+              AND (
+                account_id IN (SELECT id FROM accounts WHERE workspace_id = {ph})
+                OR account_id IN (SELECT account_id FROM user_plant_links WHERE workspace_id = {ph} AND role = 'owner')
+                OR workspace_id = {ph}
+              )
             """,
-            (log_id, scope),
+            (log_id, scope, scope, scope),
         )
         deleted = cur.rowcount > 0
         if mode == "sqlite":

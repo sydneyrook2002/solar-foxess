@@ -271,6 +271,7 @@ export default function App() {
           <div className="mobile-brand">{brand}</div>
           <span className="dashboard-fleet-label">{subtitleText}</span>
           <div className="solar-header-actions">
+            {session && !session.authRequired && <span className="solar-updated" title="Sign-in is switched off on this machine (SOLAR_LOCAL_PREVIEW). Start the server without it to see the login page.">Preview mode · no sign-in</span>}
             {overview?.fetchedAt && <span className="solar-updated" title={overview.fetchedAt}>Cloud sync {overview.fetchedAt.slice(11, 16)} IST</span>}
             <button className="solar-icon" onClick={toggleTheme} aria-label={isLight ? 'Use dark theme' : 'Use light theme'}>
               {isLight ? <Moon size={18} /> : <Sun size={18} />}
@@ -326,6 +327,8 @@ export default function App() {
                 <PlantsSettingsView
                   accounts={accounts}
                   onDataChanged={loadData}
+                  session={session}
+                  onLogout={handleLogout}
                 />
               )}
             </Suspense>

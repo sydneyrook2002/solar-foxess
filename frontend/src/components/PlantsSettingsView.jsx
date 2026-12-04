@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { Activity, CheckCircle2, KeyRound, LogIn, MapPin, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2, TriangleAlert, Users, Zap } from 'lucide-react';
+import { Activity, CheckCircle2, KeyRound, LogIn, LogOut, MapPin, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2, TriangleAlert, Users, Zap } from 'lucide-react';
 import { Card } from './PlantDashboard';
 import './dashboard.css';
 import { createAccount, deleteAccount, testAccountConnection, updateAccount } from '../api';
 import SiteSetupEditor, { buildArraySpecSummary } from './SiteSetupEditor';
 
-export default function PlantsSettingsView({ accounts, onDataChanged }) {
+export default function PlantsSettingsView({ accounts, onDataChanged, session, onLogout }) {
   const [name, setName] = useState('');
   const [method, setMethod] = useState('login');
   const [foxUser, setFoxUser] = useState('');
@@ -220,6 +220,12 @@ export default function PlantsSettingsView({ accounts, onDataChanged }) {
       {plantSuccess && <p className="pd-alert" data-tone="ok" role="status"><CheckCircle2 size={15} aria-hidden="true" /> {plantSuccess}</p>}
 
       <div className="pd-grid">
+        <Card title="Account" icon={LogOut} span="2" subtitle={session?.authRequired ? `Signed in as ${session.username || 'your FoxCloud account'}` : 'Local preview, no sign-in needed'}>
+          {session?.authRequired
+            ? <button type="button" className="pd-btn danger" onClick={onLogout}><LogOut size={14} aria-hidden="true" /> Sign out</button>
+            : <p className="pd-foot">Sign-in is switched off while running locally in preview mode.</p>}
+        </Card>
+
         <Card title="My plants" icon={MapPin} span="2" subtitle={`${ownedPlants.length} from your FoxCloud account`}
           help="These come from the FoxCloud account you signed in with. Add the location, panel count and roof direction so insights can judge shade, dirt and orientation instead of guessing.">
           {ownedPlants.length === 0 ? <p className="pd-empty">No plants from your FoxCloud account are available yet.</p> : <ul className="pd-plants">{ownedPlants.map((a) => <PlantRow key={a.id} acc={a} />)}</ul>}

@@ -29,6 +29,7 @@ function dips(rows, begin, gWarn) {
 export function diagnoseElectrical({ rows, begin, device, account, weather, faults = [], profile }) {
   const gWarn = profile?.gridWarn ?? 245; const gMax = profile?.gridMax ?? 253; const gNom = profile?.gridNominal ?? 230;
   const day = rows.filter((r) => r.timestamp >= begin && r.timestamp < begin + DAY);
+  const when = Date.now() >= begin && Date.now() < begin + DAY ? 'today' : `on ${new Date(begin + 19_800_000).toISOString().slice(0, 10)}`;
   const prod = day.filter((r) => nonnegative(r.pvPower) > 0.3 && nonnegative(r.generationPower) != null);
   if (prod.length < 6) return null;
   const out = [];
@@ -44,7 +45,7 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
   const volts = strings.length ? prod.map((r) => nonnegative(r.pv1Volt)).filter((v) => v > 0) : [];
   let panels;
   if (missing.length) {
-    panels = { tone: 'issue', title: `String PV${missing[0]} reported nothing today`, detail: `PV${missing[0]} is assigned to panels but never produced a reading while PV${strings[0] ?? 1} did. Check that string's fuse, connectors and isolator.` };
+    panels = { tone: 'issue', title: `String PV${missing[0]} reported nothing ${when}`, detail: `PV${missing[0]} is assigned to panels but never produced a reading while PV${strings[0] ?? 1} did. Check that string's fuse, connectors and isolator.` };
   } else if (strings.length > 1) {
     const cur = strings.map((n) => mean(prod.map((r) => nonnegative(r[`pv${n}Current`])).filter((v) => v > 0.5)));
     const hi = Math.max(...cur); const lo = Math.min(...cur);
@@ -97,7 +98,7 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     grid = {
       tone: gridDips.length >= 6 || lostKwh >= 0.5 ? 'issue' : 'watch',
       title: `High grid voltage is cutting your output (${gridDips.length} times)`,
-      detail: `${gridDips.length} sudden drops today came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). The inverter trims power to push voltage back down, so this is the grid, not your panels, and neighbours on the same feeder see it at the same minutes. Roughly ${r1(lostKwh, 1)} kWh lost today. If it keeps happening, report it to the electricity board.`,
+      detail: `${gridDips.length} sudden drops ${when} came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). The inverter trims power to push voltage back down, so this is the grid, not your panels, and neighbours on the same feeder see it at the same minutes. Roughly ${r1(lostKwh, 1)} kWh lost ${when}. If it keeps happening, report it to the electricity board.`,
     };
   } else if (high.length && eff.length) {
     const effHigh = mean(eff.filter((x) => x.v >= gWarn).map((x) => x.e));
@@ -125,7 +126,7 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     const top = [...repeats].sort((a, b) => b.days - a.days || b.size - a.size)[0];
     shade = { tone: 'watch', title: `Repeating dip around ${hhmm(top.ts)}`, detail: `Output fell by ${r1(top.size, 1)} kW at about ${hhmm(top.ts)} on ${top.days} of the last ${haveHistory + 1} days. The grid voltage was normal at those moments, so grid trimming is ruled out. Clouds do not keep time, so look at the roof around then for a fixed shadow (tree, wall, tank, neighbour).` };
   } else if (haveHistory >= 1) {
-    shade = { tone: 'good', title: 'No repeating shadow pattern', detail: `Sudden dips${todayDips.length ? ` (${todayDips.length} today)` : ''} that were not caused by the grid did not recur at the same time on previous days, which is what passing clouds look like. A fixed shadow would repeat daily.` };
+    shade = { tone: 'good', title: 'No repeating shadow pattern', detail: `Sudden dips${todayDips.length ? ` (${todayDips.length} ${when})` : ''} that were not caused by the grid did not recur at the same time on previous days, which is what passing clouds look like. A fixed shadow would repeat daily.` };
   } else {
     shade = { tone: 'info', title: 'Need another day to check shading', detail: 'Shade shows up as the same dip at the same clock time every day. Previous days are not loaded for this date yet.' };
   }

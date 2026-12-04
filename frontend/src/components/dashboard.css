@@ -533,3 +533,13 @@
 .pd-quotas li > div span, .pd-quotas small { color: var(--solar-muted); font-size: .76rem; }
 .pd-quotas .pd-track { display: block; }
 @media (max-width: 640px) { .pd-plant-actions { width: 100%; } .pd-plant-actions .pd-btn { flex: 1; } }
+@media (min-width: 900px) { .pd-insights ul > li:last-child:nth-child(odd) { grid-column: 1 / -1; } }
+
+/* flow clarity */
+.pd-fbar i[data-tone="green"] { background: #34d399; }
+.pd-fbar i[data-tone="warn"] { background: #f59e0b; }
+.pd-stage p b { color: var(--solar-ink); font-weight: 650; }
+.pd-cap { display: block; margin-top: 6px; font-size: .68rem; line-height: 1.3; color: var(--solar-muted); opacity: .85; }
+.pd-sunhead { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 0 0 8px; font-size: .8rem; }
+.pd-sunhead span { color: var(--solar-muted); }
+.pd-sunnow { color: var(--solar-accent); font-weight: 600; }

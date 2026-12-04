@@ -5,7 +5,7 @@ const kwh = (v) => `${v.toFixed(1)} kWh`;
 
 const MODEL_NOTE = 'The "expected" value is not a guess: it is computed from satellite-measured sunlight at your exact location, on a panel tilted and facing the way you configured, scaled by your plant\'s own calibrated efficiency (its performance ratio).';
 
-export function buildInsights({ account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis }) {
+export function buildInsights({ isToday = true, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis }) {
   const noise = Math.max(5, Math.round(soil?.model?.noise ?? 8));
   const out = [];
   const t = account.totals || {};
@@ -45,7 +45,7 @@ export function buildInsights({ account, flow, weather, previousWeather, match, 
     out.push({
       key: 'sky', tone, rank: tone === 'issue' ? 0 : 5,
       title: inside ? 'In line with the sunlight model' : dev > 0 ? `${pct(dev)} above the sunlight model` : `${pct(-dev)} below the sunlight model`,
-      body: `${kwh(weather.actualAcKwh)} so far against ${kwh(weather.expectedAcKwh)} the model expects. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.`,
+      body: `${kwh(weather.actualAcKwh)} ${isToday ? 'so far ' : ''}against ${kwh(weather.expectedAcKwh)} the model expects. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.`,
       learn: {
         what: `The model turns satellite-measured sunlight at your location into expected energy, using your configured panel size, direction and tilt. Today it says ${kwh(weather.expectedAcKwh)}; the plant made ${kwh(weather.actualAcKwh)}. ${MODEL_NOTE}`,
         why: inside ? `The difference is smaller than this plant's normal day-to-day swing (about ±${noise}%), so it carries no signal either way.`
@@ -187,8 +187,8 @@ export function buildInsights({ account, flow, weather, previousWeather, match, 
     const yr = profile.annualOrientationPct;
     out.push({
       key: 'site', tone: 'info', rank: 7,
-      title: `${profile.panels ? `${profile.panels} panels` : `${profile.kwp} kWp`} on a ${profile.acKw} kW inverter${o ? `, ${pct(o.relativePct)} of an ideal angle today` : ''}`,
-      body: `The array is ${pct(profile.dcAcRatio * 100)} of the inverter's size${profile.dcAcRatio < 0.9 ? `, so it will almost never clip and has room for about ${(profile.acKw * 1.1 - profile.kwp).toFixed(1)} kWp more` : profile.dcAcRatio > 1.3 ? ', so it will clip on bright days' : ''}.${o && profile.facingLabel ? ` Facing ${profile.facingLabel} at ${Math.round(profile.tiltDeg)}° tilt collects ${pct(o.relativePct)} of what a south-facing panel at your latitude would today${yr ? ` and about ${pct(yr)} over a year` : ''}.` : ''}`,
+      title: `${profile.panels ? `${profile.panels} panels` : `${profile.kwp} kWp`} on a ${profile.acKw} kW inverter${o ? `, ${pct(o.relativePct)} of an ideal angle ${isToday ? 'today' : 'on this day'}` : ''}`,
+      body: `The array is ${pct(profile.dcAcRatio * 100)} of the inverter's size${profile.dcAcRatio < 0.9 ? `, so it will almost never clip and has room for about ${(profile.acKw * 1.1 - profile.kwp).toFixed(1)} kWp more` : profile.dcAcRatio > 1.3 ? ', so it will clip on bright days' : ''}.${o && profile.facingLabel ? ` Facing ${profile.facingLabel} at ${Math.round(profile.tiltDeg)}° tilt collects ${pct(o.relativePct)} of what a south-facing panel at your latitude would ${isToday ? 'today' : 'on this day'}${yr ? ` and about ${pct(yr)} over a year` : ''}.` : ''}`,
       learn: {
         what: 'These come from your plant settings and the sun\'s path over your location, not from readings.',
         why: `${profile.tiltDeg != null && profile.tiltDeg < 15 ? 'With a flat tilt, direction matters little, so a north-east roof costs less than you might expect. ' : ''}A fixed panel collects most when it faces the equator at a tilt close to your latitude. How far yours is from that explains part of any gap to the model.`,

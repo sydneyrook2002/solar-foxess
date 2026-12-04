@@ -287,8 +287,8 @@ export default function PanelCleaningTracker({
     try {
       await deleteCleaningLog(logId);
       setReloadTick((n) => n + 1);
-    } catch {
-      // ignore transient delete errors
+    } catch (err) {
+      setFormErr(err.message || 'Could not remove that wash.');
     }
   };
 
@@ -481,6 +481,7 @@ export default function PanelCleaningTracker({
       {visibleLogs.length > 0 && (
         <details className="solar-disclosure sp-wash-history">
           <summary>Logged washes ({visibleLogs.length})</summary>
+          {formErr && <p className="sp-map-error" role="alert">{formErr}</p>}
           <ul className="sp-wash-list">
             {visibleLogs.map((log) => (
               <li key={log.id}>

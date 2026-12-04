@@ -97,3 +97,20 @@ export function ownWashEvidence({ ownName, plants, logs }) {
   }
   return out.sort((a, b) => a.noisePct - b.noisePct)[0] || null;
 }
+
+// Slow slide of the performance ratio since the last wash (robust Theil-Sen slope, so one cloudy day cannot fake a trend).
+export function soilingTrend(series, washDate) {
+  const days = series.filter((r) => !r.partial && r.weatherPrPct != null && r.weatherPrPct > 20 && (!washDate || r.date >= washDate));
+  if (days.length < 10) return null;
+  const t0 = Date.parse(`${days[0].date}T12:00:00Z`);
+  const pts = days.map((r) => [(Date.parse(`${r.date}T12:00:00Z`) - t0) / 86_400_000, r.weatherPrPct]);
+  const slopes = [];
+  for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) if (pts[j][0] - pts[i][0] >= 2) slopes.push((pts[j][1] - pts[i][1]) / (pts[j][0] - pts[i][0]));
+  if (slopes.length < 10) return null;
+  const perDay = median(slopes);
+  const icpt = median(pts.map(([x, y]) => y - perDay * x));
+  const resid = sd(pts.map(([x, y]) => y - (icpt + perDay * x))) ?? 6;
+  const span = pts.at(-1)[0];
+  const significant = perDay <= -0.15 && -perDay * span >= 2 * resid;
+  return { perDay, span, days: days.length, totalPct: perDay * span, residPct: resid, significant, daysTo5: significant ? Math.ceil(5 / -perDay) : null };
+}
