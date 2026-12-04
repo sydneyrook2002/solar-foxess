@@ -2287,6 +2287,7 @@ def compute_cleaning_analytics(
         )
         day_plants: dict[str, dict[str, Any]] = {}
         day_clouds: list[float] = []
+        is_partial_today = d == today_str and now_local.hour < 17
         for p in plant_names:
             kwh = daily_by_plant[p].get(d)
             cap = plant_capacities.get(p)
@@ -2304,12 +2305,19 @@ def compute_cleaning_analytics(
             cloud_pct = wx_day.get("cloudPct") if wx_day else None
             if cloud_pct is not None:
                 day_clouds.append(float(cloud_pct))
-            if wx_day and cap and cap > 0 and wx_day["irradKwhM2"] >= (0.35 if d == today_str else 0.7):
+            # Avoid noisy morning partial PR spikes (< 17:00 IST or low irradiance day)
+            if (
+                not is_partial_today
+                and wx_day
+                and cap
+                and cap > 0
+                and wx_day["irradKwhM2"] >= 0.9
+            ):
                 irrad = wx_day["irradKwhM2"]
                 expected_kwh = round(cap * irrad * EXPECTED_PR_FACTOR, 2)
                 if kwh is not None and kwh > 0.05 and (cap * irrad) > 0:
                     raw_pr = (kwh / (cap * irrad)) * 100.0
-                    weather_pr_pct = round(min(130.0, raw_pr), 1)
+                    weather_pr_pct = round(min(115.0, raw_pr), 1)
 
             day_plants[p] = {
                 "kwh": round(kwh, 2) if kwh is not None else None,
@@ -2321,6 +2329,7 @@ def compute_cleaning_analytics(
             }
         series.append({
             "date": d,
+            "isPartialDay": is_partial_today,
             "cloudPct": round(sum(day_clouds) / len(day_clouds)) if day_clouds else None,
             "plants": day_plants,
         })

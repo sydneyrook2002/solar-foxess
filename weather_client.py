@@ -17,6 +17,7 @@ SOLAR_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 _GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 _FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 _ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+_SATELLITE_URL = "https://satellite-api.open-meteo.com/v1/archive"
 
 _geo_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _wx_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
@@ -212,7 +213,7 @@ def fetch_hourly_solar_weather(
 
     b_str = begin_date.isoformat()
     e_str = clamped_end.isoformat()
-    cache_key = f"v2:{geo['latitude']:.4f},{geo['longitude']:.4f}:{tilt_val}:{om_az}:{b_str}:{e_str}"
+    cache_key = f"v3:{geo['latitude']:.4f},{geo['longitude']:.4f}:{tilt_val}:{om_az}:{b_str}:{e_str}"
     now = time.monotonic()
     with _lock:
         hit = _wx_cache.get(cache_key)
@@ -307,8 +308,58 @@ def fetch_hourly_solar_weather(
 
             if hours:
                 _last_wx_error = None
+                source_name = "Open-Meteo"
+                sat_end = min(clamped_end, today_ist - timedelta(days=1))
+                if sat_end >= begin_date:
+                    try:
+                        sat_params: dict[str, Any] = {
+                            "latitude": geo["latitude"],
+                            "longitude": geo["longitude"],
+                            "hourly": "global_tilted_irradiance,shortwave_radiation" if req_tilted else "shortwave_radiation",
+                            "start_date": b_str,
+                            "end_date": sat_end.isoformat(),
+                            "timezone": "Asia/Kolkata",
+                            "models": "satellite_radiation_seamless",
+                        }
+                        if req_tilted:
+                            sat_params["tilt"] = tilt_val
+                            sat_params["azimuth"] = om_az
+                        sat_raw = _http_get_json(_SATELLITE_URL, sat_params, timeout=9.0)
+                        sat_h = sat_raw.get("hourly") or {}
+                        sat_times = sat_h.get("time") or []
+                        sat_ghi = sat_h.get("shortwave_radiation") or []
+                        sat_gti = sat_h.get("global_tilted_irradiance") or []
+                        sat_by_iso: dict[str, tuple[float | None, float | None]] = {}
+                        for idx, t_str in enumerate(sat_times):
+                            if not isinstance(t_str, str) or len(t_str) < 16:
+                                continue
+                            s_ghi = float(sat_ghi[idx]) if idx < len(sat_ghi) and sat_ghi[idx] is not None else None
+                            s_gti = float(sat_gti[idx]) if req_tilted and idx < len(sat_gti) and sat_gti[idx] is not None else None
+                            if s_ghi is not None or s_gti is not None:
+                                sat_by_iso[t_str.replace("T", " ")] = (s_ghi, s_gti)
+                        merged_count = 0
+                        for h_row in hours:
+                            hit_sat = sat_by_iso.get(h_row["isoHour"])
+                            if not hit_sat:
+                                continue
+                            s_ghi, s_gti = hit_sat
+                            if s_ghi is not None:
+                                h_row["ghiWm2"] = s_ghi
+                            eff_gti = s_gti if (req_tilted and s_gti is not None) else s_ghi
+                            if eff_gti is not None:
+                                h_row["gtiWm2"] = eff_gti
+                                merged_count += 1
+                        if merged_count > 0:
+                            source_name = (
+                                "Open-Meteo Satellite"
+                                if clamped_end <= sat_end
+                                else "Open-Meteo Satellite + Forecast"
+                            )
+                    except Exception:
+                        pass
+
                 payload = {
-                    "source": "Open-Meteo",
+                    "source": source_name,
                     "location": geo,
                     "tiltedPlane": req_tilted,
                     "tiltDeg": tilt_val if req_tilted else None,

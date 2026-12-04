@@ -83,7 +83,7 @@ export default function PanelCleaningTracker({
     if (chartMode === 'pr' && data?.weatherAvailable) return 'pr';
     if (chartMode === 'ratio' && data?.multiPlant) return 'ratio';
     if (chartMode === 'kwh') return 'kwh';
-    if (data?.weatherAvailable) return 'pr';
+    if (data?.weatherAvailable) return 'kwh';
     if (data?.multiPlant && (!focusName || focusName !== data?.referencePlant)) return 'ratio';
     return 'kwh';
   }, [chartMode, data, focusName]);
@@ -96,10 +96,9 @@ export default function PanelCleaningTracker({
   }, [data, focusName, plantNames]);
 
   const chartOption = useMemo(() => {
-    const seriesList = data?.series || [];
-    if (!seriesList.length || !plantNames.length) return null;
+    const rawSeries = data?.series || [];
+    if (!rawSeries.length || !plantNames.length) return null;
 
-    const dates = seriesList.map((row) => row.date.slice(5));
     const displayPlants =
       activeMode === 'ratio'
         ? plantNames.filter((n) => n !== data.referencePlant)
@@ -111,9 +110,14 @@ export default function PanelCleaningTracker({
     const unit = activeMode === 'kwh' ? 'kWh' : activeMode === 'pr' ? '% PR' : '%';
     const logs = (data?.logs || []).filter((log) => displayPlants.includes(log.plantName));
     const washDates = [...new Set(logs.map((l) => l.cleanedDate))];
+    const visibleSeries =
+      activeMode === 'ratio'
+        ? rawSeries
+        : rawSeries.filter((row) => !row.isPartialDay || washDates.includes(row.date));
+    const dates = visibleSeries.map((row) => row.date.slice(5));
     const washMarkLines = washDates
       .map((d) => {
-        const idx = seriesList.findIndex((row) => row.date === d);
+        const idx = visibleSeries.findIndex((row) => row.date === d);
         if (idx < 0) return null;
         const logNames = logs.filter((l) => l.cleanedDate === d).map((l) => l.plantName).join(', ');
         return {
@@ -125,35 +129,21 @@ export default function PanelCleaningTracker({
       .filter(Boolean);
 
     const refBaseline =
-      activeMode === 'pr'
+      activeMode === 'ratio'
         ? [
             {
-              yAxis: data?.expectedPrPct || 78,
-              lineStyle: { color: isLight ? '#475569' : '#e2e8f0', type: 'dashed', width: 1.5 },
+              yAxis: 100,
+              lineStyle: { color: isLight ? '#475569' : '#94a3b8', type: 'dotted', width: 1.2 },
               label: {
                 show: true,
-                formatter: `Expected (${data?.expectedPrPct || 78}% PR)`,
+                formatter: `${data?.referencePlant || 'Ref'} (100%)`,
                 position: 'insideEndTop',
-                color: isLight ? '#334155' : '#e2e8f0',
+                color: isLight ? '#334155' : '#cbd5e1',
                 fontSize: 10,
               },
             },
           ]
-        : activeMode === 'ratio'
-          ? [
-              {
-                yAxis: 100,
-                lineStyle: { color: isLight ? '#475569' : '#94a3b8', type: 'dotted', width: 1.2 },
-                label: {
-                  show: true,
-                  formatter: `${data?.referencePlant || 'Ref'} (100%)`,
-                  position: 'insideEndTop',
-                  color: isLight ? '#334155' : '#cbd5e1',
-                  fontSize: 10,
-                },
-              },
-            ]
-          : [];
+        : [];
 
     const allMarkLines = [...washMarkLines, ...refBaseline];
     const expectedLabel =
@@ -175,12 +165,12 @@ export default function PanelCleaningTracker({
       symbolSize: 5,
       connectNulls: true,
       lineStyle: { width: idx === 0 ? 2.6 : 2 },
-      data: seriesList.map((row) => {
+      data: visibleSeries.map((row) => {
         const cell = row.plants?.[name];
         if (!cell) return null;
-        if (activeMode === 'pr') return cell.weatherPrPct ?? null;
+        if (activeMode === 'pr') return row.isPartialDay ? null : (cell.weatherPrPct ?? null);
         if (activeMode === 'ratio') return cell.ratioVsRefPct ?? null;
-        return cell.kwh ?? null;
+        return row.isPartialDay ? null : (cell.kwh ?? null);
       }),
       ...(idx === 0 && allMarkLines.length
         ? {
@@ -205,7 +195,7 @@ export default function PanelCleaningTracker({
           type: 'dashed',
           color: isLight ? '#334155' : '#f8fafc',
         },
-        data: seriesList.map((row) => row.plants?.[expectedCurvePlant]?.expectedKwh ?? null),
+        data: visibleSeries.map((row) => (row.isPartialDay ? null : (row.plants?.[expectedCurvePlant]?.expectedKwh ?? null))),
       });
     }
 
