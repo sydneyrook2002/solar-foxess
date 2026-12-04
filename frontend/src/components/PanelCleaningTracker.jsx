@@ -79,75 +79,154 @@ export default function PanelCleaningTracker({
 
   const colorMap = useMemo(() => buildPlantColorMap(plantNames, isLight), [plantNames, isLight]);
 
-  const useRatioMode = useMemo(() => {
-    if (chartMode === 'kwh') return false;
-    if (chartMode === 'ratio') return Boolean(data?.multiPlant);
-    return Boolean(data?.multiPlant && (!focusName || focusName !== data?.referencePlant));
+  const activeMode = useMemo(() => {
+    if (chartMode === 'pr' && data?.weatherAvailable) return 'pr';
+    if (chartMode === 'ratio' && data?.multiPlant) return 'ratio';
+    if (chartMode === 'kwh') return 'kwh';
+    if (data?.weatherAvailable) return 'pr';
+    if (data?.multiPlant && (!focusName || focusName !== data?.referencePlant)) return 'ratio';
+    return 'kwh';
   }, [chartMode, data, focusName]);
+
+  const expectedCurvePlant = useMemo(() => {
+    if (!data?.weatherAvailable || !plantNames.length) return null;
+    if (focusName && plantNames.includes(focusName)) return focusName;
+    if (data?.referencePlant && plantNames.includes(data.referencePlant)) return data.referencePlant;
+    return plantNames[0];
+  }, [data, focusName, plantNames]);
 
   const chartOption = useMemo(() => {
     const seriesList = data?.series || [];
     if (!seriesList.length || !plantNames.length) return null;
 
     const dates = seriesList.map((row) => row.date.slice(5));
-    const displayPlants = useRatioMode
-      ? plantNames.filter((n) => n !== data.referencePlant)
-      : plantNames;
+    const displayPlants =
+      activeMode === 'ratio'
+        ? plantNames.filter((n) => n !== data.referencePlant)
+        : focusName && activeMode === 'kwh'
+          ? [focusName]
+          : plantNames;
     if (!displayPlants.length) return null;
 
-    const unit = useRatioMode ? '%' : 'kWh';
+    const unit = activeMode === 'kwh' ? 'kWh' : activeMode === 'pr' ? '% PR' : '%';
     const logs = (data?.logs || []).filter((log) => displayPlants.includes(log.plantName));
     const washDates = [...new Set(logs.map((l) => l.cleanedDate))];
-    const markLines = washDates
+    const washMarkLines = washDates
       .map((d) => {
         const idx = seriesList.findIndex((row) => row.date === d);
         if (idx < 0) return null;
         const logNames = logs.filter((l) => l.cleanedDate === d).map((l) => l.plantName).join(', ');
         return {
           xAxis: idx,
+          lineStyle: { color: '#38bdf8', type: 'dashed', width: 1.5 },
           label: { show: true, formatter: `Washed (${logNames})`, position: 'insideStartTop', color: '#38bdf8', fontSize: 10 },
         };
       })
       .filter(Boolean);
 
+    const refBaseline =
+      activeMode === 'pr'
+        ? [
+            {
+              yAxis: data?.expectedPrPct || 78,
+              lineStyle: { color: isLight ? '#475569' : '#e2e8f0', type: 'dashed', width: 1.5 },
+              label: {
+                show: true,
+                formatter: `Expected (${data?.expectedPrPct || 78}% PR)`,
+                position: 'insideEndTop',
+                color: isLight ? '#334155' : '#e2e8f0',
+                fontSize: 10,
+              },
+            },
+          ]
+        : activeMode === 'ratio'
+          ? [
+              {
+                yAxis: 100,
+                lineStyle: { color: isLight ? '#475569' : '#94a3b8', type: 'dotted', width: 1.2 },
+                label: {
+                  show: true,
+                  formatter: `${data?.referencePlant || 'Ref'} (100%)`,
+                  position: 'insideEndTop',
+                  color: isLight ? '#334155' : '#cbd5e1',
+                  fontSize: 10,
+                },
+              },
+            ]
+          : [];
+
+    const allMarkLines = [...washMarkLines, ...refBaseline];
+    const expectedLabel =
+      expectedCurvePlant && activeMode === 'kwh'
+        ? displayPlants.length === 1
+          ? 'Expected (~78% PR)'
+          : `Expected (${expectedCurvePlant})`
+        : null;
+
+    const legendItems = expectedLabel ? [...displayPlants, expectedLabel] : displayPlants;
+    const seriesColors = expectedLabel
+      ? [...displayPlants.map((n) => colorMap[n] || '#38bdf8'), isLight ? '#334155' : '#f8fafc']
+      : displayPlants.map((n) => colorMap[n] || '#38bdf8');
+
+    const lineSeries = displayPlants.map((name, idx) => ({
+      name,
+      type: 'line',
+      smooth: 0.25,
+      symbolSize: 5,
+      connectNulls: true,
+      lineStyle: { width: idx === 0 ? 2.6 : 2 },
+      data: seriesList.map((row) => {
+        const cell = row.plants?.[name];
+        if (!cell) return null;
+        if (activeMode === 'pr') return cell.weatherPrPct ?? null;
+        if (activeMode === 'ratio') return cell.ratioVsRefPct ?? null;
+        return cell.kwh ?? null;
+      }),
+      ...(idx === 0 && allMarkLines.length
+        ? {
+            markLine: {
+              silent: true,
+              symbol: 'none',
+              data: allMarkLines,
+            },
+          }
+        : {}),
+    }));
+
+    if (expectedLabel && expectedCurvePlant) {
+      lineSeries.push({
+        name: expectedLabel,
+        type: 'line',
+        smooth: 0.25,
+        symbol: 'none',
+        connectNulls: true,
+        lineStyle: {
+          width: 1.8,
+          type: 'dashed',
+          color: isLight ? '#334155' : '#f8fafc',
+        },
+        data: seriesList.map((row) => row.plants?.[expectedCurvePlant]?.expectedKwh ?? null),
+      });
+    }
+
     return {
-      color: displayPlants.map((n) => colorMap[n] || '#38bdf8'),
+      color: seriesColors,
       tooltip: {
         trigger: 'axis',
         valueFormatter: (v) => (v == null ? '—' : `${v} ${unit}`),
       },
-      legend: { top: 0, left: 12, right: 12, type: 'plain', data: displayPlants },
-      grid: { left: 48, right: 16, top: displayPlants.length > 2 ? 58 : 42, bottom: 26 },
+      legend: { top: 0, left: 12, right: 12, type: 'plain', data: legendItems },
+      grid: { left: 52, right: 16, top: legendItems.length > 2 ? 58 : 42, bottom: 26 },
       xAxis: { type: 'category', data: dates },
       yAxis: {
         type: 'value',
-        scale: useRatioMode,
-        min: useRatioMode ? undefined : 0,
+        scale: activeMode !== 'kwh',
+        min: activeMode === 'kwh' ? 0 : undefined,
         axisLabel: { formatter: `{value} ${unit}` },
       },
-      series: displayPlants.map((name, idx) => ({
-        name,
-        type: 'line',
-        smooth: 0.25,
-        symbolSize: 5,
-        connectNulls: true,
-        lineStyle: { width: idx === 0 ? 2.6 : 2 },
-        data: seriesList.map((row) =>
-          useRatioMode ? row.plants?.[name]?.ratioVsRefPct ?? null : row.plants?.[name]?.kwh ?? null
-        ),
-        ...(idx === 0 && markLines.length
-          ? {
-              markLine: {
-                silent: true,
-                symbol: 'none',
-                lineStyle: { color: '#38bdf8', type: 'dashed', width: 1.5 },
-                data: markLines,
-              },
-            }
-          : {}),
-      })),
+      series: lineSeries,
     };
-  }, [data, plantNames, useRatioMode, colorMap]);
+  }, [data, plantNames, focusName, activeMode, expectedCurvePlant, colorMap, isLight]);
 
   const handleAddWash = async (e) => {
     e.preventDefault();
@@ -188,26 +267,39 @@ export default function PanelCleaningTracker({
             <Droplets size={16} aria-hidden="true" /> {title}
           </h3>
           <p className="sp-muted-line">
-            Track wash dates against daily yield &amp; fleet baseline so you can see wash recovery and when dust builds up again.
+            {data?.weatherAvailable
+              ? 'Normalized against Open-Meteo sky irradiance so cloudy days stay separated from panel dust & wash recovery.'
+              : 'Track wash dates against daily yield & fleet baseline so you can see wash recovery and when dust builds up again.'}
           </p>
         </div>
         <div className="sp-flow-badges">
-          {data?.multiPlant && (
+          {(data?.weatherAvailable || data?.multiPlant) && (
             <div className="plant-trace-tabs" aria-label="Cleaning chart mode">
+              {data?.weatherAvailable && (
+                <button
+                  type="button"
+                  aria-pressed={activeMode === 'pr'}
+                  onClick={() => setChartMode('pr')}
+                >
+                  Weather PR %
+                </button>
+              )}
               <button
                 type="button"
-                aria-pressed={useRatioMode}
-                onClick={() => setChartMode('ratio')}
-              >
-                % vs {data.referencePlant}
-              </button>
-              <button
-                type="button"
-                aria-pressed={!useRatioMode}
+                aria-pressed={activeMode === 'kwh'}
                 onClick={() => setChartMode('kwh')}
               >
-                Daily kWh
+                {data?.weatherAvailable ? 'kWh + Expected' : 'Daily kWh'}
               </button>
+              {data?.multiPlant && (
+                <button
+                  type="button"
+                  aria-pressed={activeMode === 'ratio'}
+                  onClick={() => setChartMode('ratio')}
+                >
+                  % vs {data.referencePlant}
+                </button>
+              )}
             </div>
           )}
           <button
@@ -299,8 +391,22 @@ export default function PanelCleaningTracker({
 
       {chartOption && (
         <ChartCard
-          title={useRatioMode ? `Soiling & wash recovery (% vs ${data.referencePlant})` : 'Daily yield & wash history (kWh)'}
-          subtitle="Vertical dashed lines mark logged washes (45-day daily report)"
+          title={
+            activeMode === 'pr'
+              ? 'Weather-normalized efficiency (Open-Meteo PR %)'
+              : activeMode === 'ratio'
+                ? `Soiling & wash recovery (% vs ${data.referencePlant})`
+                : data?.weatherAvailable
+                  ? 'Daily yield vs Open-Meteo sky expected (kWh)'
+                  : 'Daily yield & wash history (kWh)'
+          }
+          subtitle={
+            activeMode === 'pr'
+              ? `Actual kWh divided by Open-Meteo sky sunlight — flat across cloudy days, drops only when panels need cleaning (baseline ~${data?.expectedPrPct || 78}% PR)`
+              : data?.weatherAvailable
+                ? 'Dashed curve shows Open-Meteo sky expected kWh (~78% PR); vertical markers show logged washes'
+                : 'Vertical dashed lines mark logged washes (45-day daily report)'
+          }
           icon={Droplets}
           option={chartOption}
           heightClass="sp-forensic-plot"

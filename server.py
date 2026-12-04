@@ -1710,6 +1710,7 @@ def get_cleaning_tracker(
         acc_list = [a for a in acc_list if a["id"] in wanted]
 
     now = datetime.now(SOLAR_TIMEZONE)
+    now_local = now.replace(tzinfo=None)
     today_date = now.date()
     months_needed = sorted({
         (today_date.year, today_date.month),
@@ -1719,6 +1720,7 @@ def get_cleaning_tracker(
     name_by_id: dict[str, str] = {}
     daily_by_plant: dict[str, dict[str, float]] = {}
     plant_capacities: dict[str, float | None] = {}
+    cfg_by_label: dict[str, tuple[Any, dict[str, Any]]] = {}
     for acc_snap in acc_list:
         acc_id = acc_snap["id"]
         label = acc_snap["name"]
@@ -1732,8 +1734,59 @@ def get_cleaning_tracker(
         if not sn:
             continue
         acc_cfg = get_account_or_404(acc_id)
+        cfg_by_label[label] = (acc_cfg, acc_snap)
         for y, m in months_needed:
             daily_by_plant[label].update(_fetch_monthly_daily_kwh(acc_cfg, sn, y, m, refresh=refresh))
+
+    # Fetch Open-Meteo irradiance over the cleaning window so cloudy days aren't misread as dust/soiling
+    all_dates = sorted({
+        d
+        for p_map in daily_by_plant.values()
+        for d, kwh in p_map.items()
+        if d <= today_date.isoformat() and kwh is not None and kwh > 0.05
+    })
+    if days > 0 and len(all_dates) > days:
+        all_dates = all_dates[-days:]
+    wx_begin = (
+        datetime.strptime(all_dates[0], "%Y-%m-%d").date()
+        if all_dates
+        else (today_date - timedelta(days=min(days, 45)))
+    )
+    fb_plant, fb_lat, fb_lon, fb_label = _fleet_weather_fallback(acc_list)
+    wx_memo: dict[tuple[Any, ...], dict[str, Any] | None] = {}
+    plant_weather_map: dict[str, dict[str, Any] | None] = {}
+    for label, (acc_cfg, acc_snap) in cfg_by_label.items():
+        prof = resolve_site_profile(acc_cfg.site_meta, acc_cfg.array_spec)
+        lat = prof.get("latitude") if prof.get("latitude") is not None else fb_lat
+        lon = prof.get("longitude") if prof.get("longitude") is not None else fb_lon
+        loc_label = prof.get("locationLabel") or fb_label
+        plant_geo = acc_snap.get("plant") or fb_plant
+        tilt_deg = prof.get("tiltDeg")
+        facing_deg = prof.get("facingDeg")
+        memo_key = (
+            round(lat, 4) if lat is not None else None,
+            round(lon, 4) if lon is not None else None,
+            round(tilt_deg, 1) if tilt_deg is not None else None,
+            round(facing_deg, 1) if facing_deg is not None else None,
+            str((plant_geo or {}).get("city") or ""),
+            wx_begin.isoformat(),
+            today_date.isoformat(),
+        )
+        if memo_key not in wx_memo:
+            try:
+                wx_memo[memo_key] = fetch_hourly_solar_weather(
+                    plant_geo,
+                    wx_begin,
+                    today_date,
+                    latitude=lat,
+                    longitude=lon,
+                    location_label=loc_label,
+                    tilt_deg=tilt_deg,
+                    compass_facing_deg=facing_deg,
+                )
+            except Exception:
+                wx_memo[memo_key] = None
+        plant_weather_map[label] = wx_memo[memo_key]
 
     ref_name = name_by_id.get(reference_id or "") or next(iter(name_by_id.values()), None)
     raw_logs = list_cleaning_logs()
@@ -1749,6 +1802,8 @@ def get_cleaning_tracker(
         reference_plant=ref_name,
         today_date=today_date.isoformat(),
         max_days=days,
+        plant_weather_map=plant_weather_map,
+        now_ist=now_local,
     )
 
 

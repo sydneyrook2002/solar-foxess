@@ -2179,6 +2179,68 @@ def export_timeline_csv(diagnostics: dict[str, Any]) -> str:
     return output.getvalue()
 
 
+def _summarize_daily_open_meteo(
+    wx_data: dict[str, Any] | None,
+    today_str: str,
+    now_ist: datetime,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate Open-Meteo irradiance (kWh/m²) and daytime cloud % per YYYY-MM-DD (so-far on today)."""
+    if not wx_data:
+        return {}
+    use_tilted = bool(wx_data.get("tiltedPlane"))
+    now_hm = now_ist.strftime("%Y-%m-%d %H:%M")
+
+    def _irrad_val(row: dict[str, Any]) -> float:
+        v = row.get("gtiWm2") if use_tilted else row.get("ghiWm2")
+        if v is None:
+            v = row.get("ghiWm2")
+        return max(0.0, float(v or 0.0))
+
+    daily_hours: dict[str, list[dict[str, Any]]] = {}
+    for h in wx_data.get("hours") or []:
+        d = h.get("date")
+        hr = h.get("hour", -1)
+        if not d or not (5 <= hr <= 19):
+            continue
+        daily_hours.setdefault(d, []).append(h)
+
+    today_m15 = [
+        m
+        for m in (wx_data.get("minutely15") or [])
+        if m.get("isoTime", "").startswith(today_str)
+        and m.get("isoTime", "") <= now_hm
+        and 5 <= m.get("hour", -1) <= 19
+    ]
+
+    out: dict[str, dict[str, Any]] = {}
+    for d, hrs in daily_hours.items():
+        clouds: list[float] = []
+        irrad_kwh_m2 = 0.0
+        if d == today_str and today_m15:
+            irrad_kwh_m2 = sum(_irrad_val(m) * 0.25 for m in today_m15) / 1000.0
+            for h in hrs:
+                if h.get("hour", 99) <= now_ist.hour and h.get("cloudPct") is not None:
+                    clouds.append(float(h["cloudPct"]))
+        else:
+            for h in hrs:
+                hr = h.get("hour", -1)
+                weight = 1.0
+                if d == today_str:
+                    if hr > now_ist.hour:
+                        continue
+                    if hr == now_ist.hour:
+                        weight = max(0.0, min(1.0, now_ist.minute / 60.0))
+                irrad_kwh_m2 += _irrad_val(h) * weight / 1000.0
+                if h.get("cloudPct") is not None and _irrad_val(h) >= 40:
+                    clouds.append(float(h["cloudPct"]))
+        out[d] = {
+            "irradKwhM2": round(irrad_kwh_m2, 3),
+            "cloudPct": round(sum(clouds) / len(clouds)) if clouds else None,
+            "tiltedPlane": use_tilted,
+        }
+    return out
+
+
 def compute_cleaning_analytics(
     daily_by_plant: dict[str, dict[str, float]],
     plant_capacities: dict[str, float | None],
@@ -2187,14 +2249,23 @@ def compute_cleaning_analytics(
     reference_plant: str | None = None,
     today_date: str | None = None,
     max_days: int = 45,
+    plant_weather_map: dict[str, dict[str, Any] | None] | None = None,
+    now_ist: datetime | None = None,
 ) -> dict[str, Any]:
     """Compute pre/post-wash yield changes and weather-normalized soiling drift across daily generation."""
-    today_str = today_date or datetime.now(SOLAR_TIMEZONE).date().isoformat()
+    now_local = now_ist or datetime.now(SOLAR_TIMEZONE).replace(tzinfo=None)
+    today_str = today_date or now_local.date().isoformat()
     today_d = datetime.strptime(today_str, "%Y-%m-%d").date()
 
     plant_names = list(daily_by_plant.keys())
     if reference_plant not in plant_names:
         reference_plant = plant_names[0] if plant_names else None
+
+    daily_wx_by_plant: dict[str, dict[str, dict[str, Any]]] = {}
+    for p in plant_names:
+        wx = (plant_weather_map or {}).get(p)
+        daily_wx_by_plant[p] = _summarize_daily_open_meteo(wx, today_str, now_local) if wx else {}
+    weather_available = any(bool(m) for m in daily_wx_by_plant.values())
 
     all_dates = sorted({
         d
@@ -2215,22 +2286,44 @@ def compute_cleaning_analytics(
             else ref_kwh
         )
         day_plants: dict[str, dict[str, Any]] = {}
+        day_clouds: list[float] = []
         for p in plant_names:
             kwh = daily_by_plant[p].get(d)
             cap = plant_capacities.get(p)
             spec = round(kwh / cap, 3) if (kwh is not None and cap and cap > 0) else None
             p_yield = spec if (spec is not None and ref_cap and ref_cap > 0) else kwh
             ratio_pct = None
-            # Only compute fleet ratio when reference has meaningful solar day (or live today partial >= 0.4 kWh)
+            # Only compute fleet ratio when reference has meaningful solar day (or live today partial >= 0.25)
             min_ref = 0.25 if d == today_str else 1.2
             if p_yield is not None and kwh and kwh > 0.05 and ref_yield is not None and ref_yield >= min_ref:
                 ratio_pct = round((p_yield / ref_yield) * 100.0, 1)
+
+            wx_day = daily_wx_by_plant.get(p, {}).get(d)
+            expected_kwh = None
+            weather_pr_pct = None
+            cloud_pct = wx_day.get("cloudPct") if wx_day else None
+            if cloud_pct is not None:
+                day_clouds.append(float(cloud_pct))
+            if wx_day and cap and cap > 0 and wx_day["irradKwhM2"] >= (0.35 if d == today_str else 0.7):
+                irrad = wx_day["irradKwhM2"]
+                expected_kwh = round(cap * irrad * EXPECTED_PR_FACTOR, 2)
+                if kwh is not None and kwh > 0.05 and (cap * irrad) > 0:
+                    raw_pr = (kwh / (cap * irrad)) * 100.0
+                    weather_pr_pct = round(min(130.0, raw_pr), 1)
+
             day_plants[p] = {
                 "kwh": round(kwh, 2) if kwh is not None else None,
+                "expectedKwh": expected_kwh,
+                "weatherPrPct": weather_pr_pct,
                 "specificYield": spec,
                 "ratioVsRefPct": ratio_pct,
+                "cloudPct": cloud_pct,
             }
-        series.append({"date": d, "plants": day_plants})
+        series.append({
+            "date": d,
+            "cloudPct": round(sum(day_clouds) / len(day_clouds)) if day_clouds else None,
+            "plants": day_plants,
+        })
 
     multi_plant = len(plant_names) > 1 and reference_plant is not None
     logs_by_plant: dict[str, list[dict[str, Any]]] = {p: [] for p in plant_names}
@@ -2245,14 +2338,39 @@ def compute_cleaning_analytics(
     for p in plant_names:
         p_logs = logs_by_plant[p]
         latest = p_logs[-1] if p_logs else None
-        use_ratio = multi_plant and p != reference_plant
-        metric_key = "ratioVsRefPct" if use_ratio else "kwh"
-
-        usable_pts = [
-            (row["date"], row["plants"][p][metric_key])
+        pr_pts = [
+            (row["date"], row["plants"][p]["weatherPrPct"])
             for row in series
-            if row["plants"][p].get(metric_key) is not None and row["plants"][p][metric_key] > 0
+            if row["plants"][p].get("weatherPrPct") is not None and row["plants"][p]["weatherPrPct"] > 0
         ]
+        ratio_pts = [
+            (row["date"], row["plants"][p]["ratioVsRefPct"])
+            for row in series
+            if row["plants"][p].get("ratioVsRefPct") is not None and row["plants"][p]["ratioVsRefPct"] > 0
+        ]
+        kwh_pts = [
+            (row["date"], row["plants"][p]["kwh"])
+            for row in series
+            if row["plants"][p].get("kwh") is not None and row["plants"][p]["kwh"] > 0
+        ]
+
+        use_weather_pr = len(pr_pts) >= 4
+        use_ratio = not use_weather_pr and multi_plant and p != reference_plant and len(ratio_pts) >= 3
+        if use_weather_pr:
+            metric_key = "weatherPrPct"
+            usable_pts = pr_pts
+            unit_label = "% PR"
+            baseline_label = "Open-Meteo weather PR"
+        elif use_ratio:
+            metric_key = "ratioVsRefPct"
+            usable_pts = ratio_pts
+            unit_label = f"% vs {reference_plant}"
+            baseline_label = f"vs {reference_plant}"
+        else:
+            metric_key = "kwh"
+            usable_pts = kwh_pts
+            unit_label = " kWh/day"
+            baseline_label = "raw daily kWh"
 
         last_wash_date = latest["cleanedDate"] if latest else None
         days_since = (
@@ -2268,7 +2386,11 @@ def compute_cleaning_analytics(
         recent_avg = None
         decay_pct = None
         clean_recommended = False
-        rec_text = "Log a wash date to measure before/after yield recovery and soiling drift."
+        rec_text = (
+            f"Normalized against {baseline_label}; log a wash date to measure pre/post-wash gain and dust decay."
+            if (use_weather_pr or use_ratio)
+            else "Log a wash date to measure before/after yield recovery (pin roof location for weather baseline)."
+        )
 
         if latest:
             before_vals = [val for d_str, val in usable_pts if d_str < last_wash_date][-7:]
@@ -2278,7 +2400,6 @@ def compute_cleaning_analytics(
             if before_avg and after_avg and before_avg > 0:
                 wash_gain_pct = round(((after_avg - before_avg) / before_avg) * 100.0, 1)
 
-            # Use full post-wash days (excluding partial today when computing peak/decay unless >= 4 days)
             full_after = [val for d_str, val in usable_pts if d_str >= last_wash_date and d_str < today_str]
             eval_after = full_after if len(full_after) >= 4 else after_vals
             if eval_after:
@@ -2291,34 +2412,40 @@ def compute_cleaning_analytics(
             if decay_pct is not None and decay_pct <= -7.0:
                 clean_recommended = True
                 rec_text = (
-                    f"Clean suggested: recent {'output' if not use_ratio else f'ratio vs {reference_plant}'} "
-                    f"drifted {abs(decay_pct):.1f}% below post-wash peak ({days_since}d since {last_wash_date})."
+                    f"Clean suggested ({baseline_label}): drifted {abs(decay_pct):.1f}% below post-wash peak "
+                    f"({recent_avg}{unit_label} vs {post_wash_peak}{unit_label}, {days_since}d since {last_wash_date})."
                 )
             elif days_since is not None and days_since >= 30:
                 clean_recommended = True
                 rec_text = f"{days_since} days since last clean ({last_wash_date}); consider rinsing panels."
             elif wash_gain_pct is not None:
                 direction = "gain" if wash_gain_pct >= 0 else "change"
-                unit = f"% vs {reference_plant}" if use_ratio else " kWh/day"
                 rec_text = (
-                    f"Washed {last_wash_date} ({days_since}d ago): {before_avg}{unit} before → "
-                    f"{after_avg}{unit} after ({'+' if wash_gain_pct > 0 else ''}{wash_gain_pct}% {direction})."
+                    f"Washed {last_wash_date} ({days_since}d ago): {before_avg}{unit_label} before → "
+                    f"{after_avg}{unit_label} after ({'+' if wash_gain_pct > 0 else ''}{wash_gain_pct}% {direction}, {baseline_label})."
                 )
             else:
-                rec_text = f"Last washed {last_wash_date} ({days_since}d ago); tracking post-wash performance."
-        elif use_ratio and len(usable_pts) >= 5:
+                rec_text = f"Last washed {last_wash_date} ({days_since}d ago); tracking {baseline_label}."
+        elif (use_weather_pr or use_ratio) and len(usable_pts) >= 5:
             vals = [v for _, v in usable_pts]
-            peak_val = round(max(vals), 1)
+            # Use 90th-percentile peak over rolling/recent clean window to avoid single outlier weather spikes
+            sorted_vals = sorted(vals)
+            p90_idx = max(0, min(len(sorted_vals) - 1, int(len(sorted_vals) * 0.9) - 1))
+            peak_val = round(sorted_vals[p90_idx], 1)
             recent_avg = round(sum(vals[-3:]) / min(3, len(vals)), 1)
             drift = round(((recent_avg - peak_val) / peak_val) * 100.0, 1) if peak_val > 0 else None
             post_wash_peak = peak_val
             decay_pct = drift
             if drift is not None and drift <= -8.0:
                 clean_recommended = True
-                rec_text = f"Output dropped {abs(drift):.1f}% below recent peak ({recent_avg}% vs {peak_val}% of {reference_plant}); inspect for soiling or log a wash."
+                rec_text = (
+                    f"Dropped {abs(drift):.1f}% below clean-day baseline ({recent_avg}{unit_label} vs {peak_val}{unit_label}, "
+                    f"{baseline_label}); inspect for soiling or log a wash."
+                )
 
         plant_summaries[p] = {
-            "metric": "ratioVsRefPct" if use_ratio else "kwh",
+            "metric": metric_key,
+            "baselineLabel": baseline_label,
             "lastWashDate": last_wash_date,
             "daysSinceWash": days_since,
             "washCount": len(p_logs),
@@ -2335,6 +2462,8 @@ def compute_cleaning_analytics(
     return {
         "referencePlant": reference_plant,
         "multiPlant": multi_plant,
+        "weatherAvailable": weather_available,
+        "expectedPrPct": round(EXPECTED_PR_FACTOR * 100),
         "logs": cleaning_logs,
         "series": series,
         "plantSummaries": plant_summaries,

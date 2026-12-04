@@ -303,6 +303,41 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                     worker.join(timeout=5)
                     self.assertFalse(worker.is_alive())
 
+    def test_cleaning_analytics_normalizes_for_open_meteo_clouds(self):
+        # Cloudy days pre-wash (low sun = low kWh) vs sunny days post-wash (high sun = high kWh)
+        # should show flat Weather PR (~80% PR both before & after), NOT a false wash gain.
+        import analytics
+
+        def make_day(day_str: str, irrad_wm2_per_hr: float, cloud: float):
+            return [{"date": day_str, "hour": h, "isoHour": f"{day_str} {h:02d}:00", "ghiWm2": irrad_wm2_per_hr, "gtiWm2": irrad_wm2_per_hr, "cloudPct": cloud} for h in range(8, 16)]
+
+        hours = (
+            make_day("2026-11-30", 300.0, 75.0)
+            + make_day("2026-12-01", 300.0, 80.0)
+            + make_day("2026-12-02", 600.0, 15.0)
+            + make_day("2026-12-03", 600.0, 10.0)
+        )
+        daily = {
+            "Single Roof": {
+                "2026-11-30": 6.4,
+                "2026-12-01": 6.4,
+                "2026-12-02": 12.8,
+                "2026-12-03": 12.8,
+            }
+        }
+        res = analytics.compute_cleaning_analytics(
+            daily_by_plant=daily,
+            plant_capacities={"Single Roof": 3.33},
+            cleaning_logs=[{"id": "w1", "accountId": "a1", "plantName": "Single Roof", "cleanedDate": "2026-12-02", "note": ""}],
+            today_date="2026-12-03",
+            plant_weather_map={"Single Roof": {"tiltedPlane": True, "hours": hours, "minutely15": []}},
+            now_ist=datetime(2026, 12, 3, 20, 0),
+        )
+        self.assertTrue(res["weatherAvailable"])
+        ps = res["plantSummaries"]["Single Roof"]
+        self.assertEqual(ps["metric"], "weatherPrPct")
+        self.assertAlmostEqual(ps["washGainPct"], 0.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()
