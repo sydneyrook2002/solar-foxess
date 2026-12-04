@@ -316,6 +316,7 @@ export default function App() {
                     settings={settings}
                     active={view === 'compare'}
                     dataVersion={overview?.fetchedAt}
+                    selectedAccountId={selectedAccountId}
                     onSelectAccount={handleSelectAccount}
                     onOpenSettings={() => openView('settings')}
                     globalTime={globalTime}

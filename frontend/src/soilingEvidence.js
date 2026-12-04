@@ -27,7 +27,9 @@ export function modelEvidence(series, washDate) {
   const best = quantile(prs.slice(-30), 0.75);
   const noise = sd(prs.slice(-14)) ?? 6;
   const gap = best - recent;
-  const verdict = gap >= 8 && gap >= 2.5 * noise ? 'likely' : gap >= 5 && gap >= 1.5 * noise ? 'possible' : 'none';
+  // The sunlight model alone is a rough baseline: 'likely' also needs a significant downward trend, otherwise it stays 'possible'.
+  const slide = soilingTrend(series, washDate)?.significant === true;
+  const verdict = gap >= 8 && gap >= 2.5 * noise && slide ? 'likely' : gap >= 5 && gap >= 1.5 * noise ? 'possible' : 'none';
   return { verdict, recent, best, gap, noise, days: days.length };
 }
 

@@ -143,12 +143,13 @@ export function Moment({ diag, colorOf, ts, onClear }) {
     const mine = ++reqId.current;
     setFaults('loading');
     const day = new Date(row.ts + 19_800_000).toISOString().slice(0, 10);
+    let failed = false;
     const out = await Promise.all(names.map(async (n) => {
       const dev = diag.devices?.[n];
       if (!dev?.id || !dev?.deviceSN) return [];
-      try { const r = await getDeviceFaults(dev.id, dev.deviceSN, day); return (r.events || []).filter((e) => Math.abs(e.timestamp - row.ts) <= 15 * 60_000).map((e) => ({ ...e, name: n })); } catch { return []; }
+      try { const r = await getDeviceFaults(dev.id, dev.deviceSN, day); return (r.events || []).filter((e) => Math.abs(e.timestamp - row.ts) <= 15 * 60_000).map((e) => ({ ...e, name: n })); } catch { failed = true; return []; }
     }));
-    if (mine === reqId.current) setFaults(out.flat());
+    if (mine === reqId.current) setFaults(failed && !out.flat().length ? 'error' : out.flat());
   };
   return (
     <div className="pd-moment">
@@ -167,6 +168,7 @@ export function Moment({ diag, colorOf, ts, onClear }) {
       <div className="pd-moment-faults">
         {faults == null && <button type="button" onClick={check}><AlertTriangle size={14} aria-hidden="true" /> Check inverter fault logs near this time</button>}
         {faults === 'loading' && <Skeleton h={34} />}
+        {faults === 'error' && <p className="pd-foot"><AlertTriangle size={13} aria-hidden="true" /> Could not read the fault logs. <button type="button" onClick={check}>Try again</button></p>}
         {Array.isArray(faults) && (faults.length ? <ul className="pd-events">{faults.map((e, i) => <li key={i} data-sev="warning"><span className="pd-ev-dot" style={{ background: colorOf(e.name) }} /><div><b>{e.name}</b> <small>{hhmm(e.timestamp)}</small><p>{e.message || e.code}</p></div></li>)}</ul> : <p className="pd-foot"><CheckCircle2 size={13} aria-hidden="true" /> The inverters logged no fault within 15 minutes of this reading.</p>)}
       </div>
     </div>
@@ -215,18 +217,23 @@ export function LongTerm({ diag, accounts, colorOf, onInspectDay }) {
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   const m = res?.key === key ? res.data : null;
   const hyps = diag.hypotheses || [];
+  // Different sizes make raw kWh meaningless for 'did they drift apart', so use kWh per kWp whenever every plant has a size.
+  const capOf = (name) => Number(accounts.find((a) => a.name === name)?.dcCapacityKwp) || 0;
+  const perKwp = !!m?.plants?.length && m.plants.every((p) => capOf(p.name) > 0);
+  const unit = perKwp ? 'kWh/kWp' : 'kWh';
+  const monthly = (p, i) => { const v = p.monthlyKwh?.[i]; return v == null ? null : perKwp ? v / capOf(p.name) : v; };
   return (
     <>
-      <Card phoneShut title="Month by month" icon={CalendarRange} span="2" subtitle={`Yield across ${m?.year || 'the year'}: did the plants start equal or drift apart?`}>
+      <Card phoneShut title="Month by month" icon={CalendarRange} span="2" subtitle={`${perKwp ? 'Energy per kWp' : 'Energy in kWh (plants differ in size)'} across ${m?.year || 'the year'}: did the plants start equal or drift apart?`}>
         {!res || res.key !== key ? <Skeleton h={220} /> : res.error || !m?.months?.length ? <Empty>The monthly report is not available right now.</Empty> : (
-          <Chart height={240} label="Monthly yield" deps={[m]} build={(t) => {
+          <Chart height={240} label="Monthly yield" deps={[m, perKwp]} build={(t) => {
             const ax = axisTheme(t); const idxs = m.monthIndices || [];
             return {
               grid: { left: 44, right: 8, top: 18, bottom: 26 },
-              tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: (v) => (v == null ? '–' : `${f(v, 0)} kWh`) },
+              tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: (v) => (v == null ? '–' : `${f(v, perKwp ? 1 : 0)} ${unit}`) },
               xAxis: { type: 'category', data: m.months, ...ax.x },
-              yAxis: { type: 'value', name: 'kWh', nameTextStyle: { color: t.muted, fontSize: 11, align: 'right' }, ...ax.y },
-              series: m.plants.map((p) => ({ name: p.name, type: 'bar', barMaxWidth: 18, itemStyle: { color: colorOf(p.name), borderRadius: [4, 4, 0, 0] }, data: idxs.map((i) => p.monthlyKwh?.[i] ?? null) })),
+              yAxis: { type: 'value', name: unit, nameTextStyle: { color: t.muted, fontSize: 11, align: 'right' }, ...ax.y },
+              series: m.plants.map((p) => ({ name: p.name, type: 'bar', barMaxWidth: 18, itemStyle: { color: colorOf(p.name), borderRadius: [4, 4, 0, 0] }, data: idxs.map((i) => monthly(p, i)) })),
             };
           }} />
         )}

@@ -89,8 +89,8 @@ export default function PanelCleaningTracker({
     if (chartMode === 'pr' && data?.weatherAvailable) return 'pr';
     if (chartMode === 'ratio' && data?.multiPlant) return 'ratio';
     if (chartMode === 'kwh') return 'kwh';
-    if (data?.weatherAvailable) return 'kwh';
-    if (data?.multiPlant && (!focusName || focusName !== data?.referencePlant)) return 'ratio';
+    // Plants in different places do not share a sky, so a ratio against another plant misleads; prefer each plant's own weather-adjusted figure.
+    if (data?.weatherAvailable) return 'pr';
     return 'kwh';
   }, [chartMode, data, focusName]);
 

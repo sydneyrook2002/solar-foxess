@@ -65,13 +65,18 @@ function buildCompareInsights(diag) {
   const out = [];
   for (const n of names.filter((x) => x !== ref)) {
     const rc = diag.rootCauses?.[n]; if (!rc) continue;
-    const gap = rc.gapPct ?? 0; const abs = Math.abs(gap);
+    if (rc.gapPct == null) {
+      out.push({ key: `plant-${n}`, Icon: Users, tone: 'info', rank: 4, title: `${n} cannot be compared fairly yet`, body: `Without ${n}'s panel size a gap to ${ref} would only measure how big the plants are. Add its size and location in plant settings.`, cta: 'site',
+        learn: { what: 'A fair comparison divides each plant by its own size and judges it against the sunlight at its own location.', why: 'Size and place are missing for this plant.', action: 'Open plant settings and enter the panel count and watts, location, tilt and direction.' } });
+      continue;
+    }
+    const gap = rc.gapPct; const abs = Math.abs(gap);
     const known = rc.capacityVerified !== false && !!spec(n)?.facingCardinal;
     const sameFacing = spec(n)?.facingCardinal && spec(n)?.facingCardinal === spec(ref)?.facingCardinal;
     const dirNote = known && !sameFacing && abs < 10 && gap < 0;
-    const tone = gap >= -3 || dirNote ? 'good' : known ? (abs >= 15 ? 'issue' : 'watch') : 'watch';
+    const tone = gap >= -3 ? 'good' : dirNote ? 'info' : known ? (abs >= 15 ? 'issue' : 'watch') : 'watch';
     const title = abs < 3 ? `${n} matches ${ref}`
-      : dirNote ? `${n} is ${pct(abs)} behind ${ref}, normal for a different roof direction`
+      : dirNote ? `${n} is ${pct(abs)} behind ${ref}; a different roof direction may explain part of it`
       : !known ? `${n} is ${pct(abs)} ${gap < 0 ? 'behind' : 'ahead of'} ${ref}, but the cause cannot be told yet`
         : gap < 0 ? `${n}: ${rc.headline}` : `${n} is ${pct(abs)} ahead of ${ref}`;
     out.push({
@@ -101,12 +106,12 @@ function buildCompareInsights(diag) {
   const peakV = Math.max(...names.map((n) => diag.plants[n].maxGridVolt || 0));
   if (shared >= 1) {
     out.push({
-      key: 'shared', Icon: TowerControl, tone: shared >= 4 ? 'issue' : 'watch', rank: 0,
-      title: `${shared} output dips hit several plants at the same minutes`,
-      body: `Grid voltage reached ${Math.round(peakV)} V (warning ${Math.round(diag.voltThreshold)} V). These plants are close enough to share a feeder, and opposite roofs cannot share a shadow, so this looks like the grid trimming their output.`,
+      key: 'shared', Icon: TowerControl, tone: 'watch', rank: 0,
+      title: `${shared} output dip${shared > 1 ? 's' : ''} at the same minutes in nearby plants`,
+      body: `Grid voltage reached ${Math.round(peakV)} V (warning ${Math.round(diag.voltThreshold)} V). These plants are close together, so they can share a cloud as well as a feeder. It points at the grid only if each plant's own page shows its string voltage rising and current falling at those minutes.`,
       learn: {
         what: 'When the local grid voltage is too high, every inverter on the feeder reduces its power for a few minutes. On a chart it looks like a sudden dip in full sun.',
-        why: 'Midday is when most rooftop plants export together, which pushes the voltage up. Matching dips across plants, whatever their direction, is the fingerprint.',
+        why: 'Midday is when most rooftop plants export together, which pushes the voltage up. Matching dips can also be one cloud passing over close plants, so check the voltage signature on each plant page.',
         action: 'Report the times to the electricity board. A single plant with a dip no neighbour has is the one to check for shade or a fault.',
       },
     });
@@ -134,41 +139,49 @@ function buildCompareInsights(diag) {
 }
 
 /* ------------------------------------------------------------ leaderboard */
-function Leaderboard({ diag, colorOf, onOpenSettings }) {
+function Leaderboard({ diag, colorOf, onOpenSettings, onOpenPlant }) {
   const ref = diag.referencePlant;
-  const rows = Object.keys(diag.plants).map((n) => ({ n, c: diag.comparison?.plants?.[n], rc: diag.rootCauses?.[n], spec: diag.devices?.[n]?.parsedSpec, p: diag.plants[n] }))
-    .sort((a, b) => (b.c?.specificYield ?? 0) - (a.c?.specificYield ?? 0));
-  const max = Math.max(...rows.map((r) => r.c?.specificYield ?? 0), 0.01);
-  const unknown = rows.filter((r) => r.rc?.capacityVerified === false || !r.spec?.facingCardinal);
+  // Rank by each plant's output against ITS OWN sunlight model, so a plant under a clearer sky or of a different size does not win by luck.
+  const score = (n) => { const w = diag.weather?.plants?.[n]; return w?.weatherOwn && w.actualVsExpectedPct != null && diag.plants[n]?.dcCapacityKwp ? w.actualVsExpectedPct : null; };
+  const all = Object.keys(diag.plants).map((n) => ({ n, s: score(n), c: diag.comparison?.plants?.[n], rc: diag.rootCauses?.[n], spec: diag.devices?.[n]?.parsedSpec, p: diag.plants[n], tilted: diag.weather?.plants?.[n]?.tilted }));
+  const ranked = all.filter((r) => r.s != null).sort((a, b) => b.s - a.s);
+  const unranked = all.filter((r) => r.s == null);
+  const refScore = score(ref);
+  const max = Math.max(...ranked.map((r) => r.s), 100);
   return (
-    <Card title="Who is making the most" icon={Medal} span="2" subtitle={`Energy per kWp over the same matched intervals, against ${ref}`}
-      help="Plants are only compared during intervals where all of them reported, so a missing reading never counts against anyone. Energy is divided by array size (kWp) so a bigger plant does not win by size alone.">
+    <Card title="Who is doing best for its own sky" icon={Medal} span="2" subtitle="Each plant's output against the sunlight at its own location"
+      help="Every plant is judged against what the sunlight at its own place should give it, using its own size, so a bigger plant or a sunnier town does not win by luck. 100% means the plant made what its sunlight model expects. A plant without a location or size cannot be judged this way, so it is listed separately instead of being ranked.">
+      {ranked.length === 0 && <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> No plant has both a location and a size yet, so none can be ranked fairly.</p>}
       <ol className="pd-rank">
-        {rows.map((r, i) => {
-          const gap = r.c?.deltaPct;
-          const unverified = unknown.includes(r);
+        {ranked.map((r, i) => {
+          const gap = refScore != null && r.n !== ref ? r.s - refScore : null;
           return (
             <li key={r.n}>
               <span className="pd-rank-n" style={{ background: `${colorOf(r.n)}22`, color: colorOf(r.n) }}>{i + 1}</span>
               <div className="pd-rank-main">
                 <div className="pd-rank-head">
-                  <strong>{r.n}</strong>
+                  {onOpenPlant ? <button type="button" className="pd-linkname" onClick={() => onOpenPlant(r.n)}>{r.n}</button> : <strong>{r.n}</strong>}
                   {r.spec?.facingCardinal && <span className="pd-tag">{r.spec.facingCardinal} {Math.round(r.spec.facingDeg)}°</span>}
                   {r.p.dcCapacityKwp && <span className="pd-tag">{r.p.dcCapacityKwp} kWp</span>}
-                  {r.n === ref ? <span className="pd-tag" data-tone="accent">Reference</span> : r.rc && <span className="pd-tag">{label(r.rc.category)}</span>}
-                  {unverified && <span className="pd-tag" data-tone="watch"><TriangleAlert size={11} aria-hidden="true" /> not like for like</span>}
+                  {r.n === ref && <span className="pd-tag" data-tone="accent">Reference</span>}
+                  {r.tilted === false && <span className="pd-tag" data-tone="watch" title="Direction or tilt not set, so the sunlight model is approximate">approximate</span>}
                 </div>
-                <span className="pd-track"><i style={{ width: `${Math.max(3, ((r.c?.specificYield ?? 0) / max) * 100)}%`, background: colorOf(r.n) }} /></span>
+                <span className="pd-track"><i style={{ width: `${Math.max(3, (r.s / max) * 100)}%`, background: colorOf(r.n) }} /></span>
+                <small className="pd-rank-sub">{f(r.c?.specificYield, 2)} kWh/kWp in the matched intervals (not weather-adjusted)</small>
               </div>
-              <div className="pd-rank-val"><b>{f(r.c?.specificYield, 2)}</b><small>kWh/kWp</small>{r.n !== ref && gap != null && <em data-neg={gap < 0}>{gap >= 0 ? '+' : ''}{f(gap, 1)}%</em>}</div>
+              <div className="pd-rank-val"><b>{f(r.s, 0)}%</b><small>of its sunlight</small>{gap != null && <em data-neg={gap < -8}>{Math.abs(gap) < 8 ? 'level' : `${gap >= 0 ? '+' : ''}${f(gap, 0)} pts`}</em>}</div>
             </li>
           );
         })}
       </ol>
-      {unknown.length > 0 && (
-        <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> {unknown.map((r) => r.n).join(' and ')} {unknown.length > 1 ? 'have' : 'has'} no panel direction or verified size, so {unknown.length > 1 ? 'their' : 'its'} gap cannot be explained. <button type="button" onClick={onOpenSettings}>Add plant details</button></p>
+      {unranked.length > 0 && (
+        <div className="pd-unranked">
+          <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> Not ranked: {unranked.map((r) => r.n).join(', ')}. {unranked.length > 1 ? 'They need' : 'It needs'} a location and a panel size before {unranked.length > 1 ? 'they' : 'it'} can be judged against {unranked.length > 1 ? 'their' : 'its'} own sky.</p>
+          <ul className="pd-rank-un">{unranked.map((r) => <li key={r.n}><strong>{r.n}</strong><small>{f(r.c?.specificYield, 2)} kWh/kWp matched, no sky model</small></li>)}</ul>
+          {onOpenSettings && <button className="pd-linkbtn" onClick={onOpenSettings}>Add plant details</button>}
+        </div>
       )}
-      <p className="pd-foot">{diag.comparison?.matchedIntervals} of {diag.comparison?.possibleIntervals} daytime intervals matched across all plants · {diag.comparison?.usableDays} of {diag.comparison?.totalDays} days usable</p>
+      <p className="pd-foot">{diag.comparison?.matchedIntervals ?? '–'} of {diag.comparison?.possibleIntervals ?? '–'} daytime intervals matched across all plants · {diag.comparison?.usableDays ?? '–'} of {diag.comparison?.totalDays ?? '–'} days usable</p>
     </Card>
   );
 }
@@ -332,14 +345,14 @@ function EventsCard({ diag, colorOf }) {
       <span className="pd-ev-dot" style={{ background: colorOf([...g.plants][0]) }} />
       <div>
         <b>{kinds[g.type] || g.type}</b> <small>{g.time}</small>
-        <p>{g.plants.size > 1 ? `Hit ${[...g.plants].join(' and ')} together, so it is most likely the grid.` : `${[...g.plants][0]}: ${g.items[0].summary}`}</p>
+        <p>{g.plants.size > 1 ? `Hit ${[...g.plants].join(' and ')} at the same minutes: a wide cloud, a regional grid event or a data gap are all possible. Open each plant to see its string voltage at that time.` : `${[...g.plants][0]}: ${g.items[0].summary}`}</p>
       </div>
     </li>
   );
   const counts = Object.entries(groups.reduce((a, g) => ({ ...a, [kinds[g.type] || g.type]: (a[kinds[g.type] || g.type] || 0) + 1 }), {}));
   return (
     <Card title="Incidents" icon={TriangleAlert} span="2" defaultShut={groups.length > 4} subtitle={groups.length ? counts.map(([k, v]) => `${v} ${k.toLowerCase()}`).join(' · ') : 'Nothing unusual recorded'}
-      help="Automatically found moments where output fell or rose sharply, or grid voltage went high. Events within ten minutes of each other are grouped; one that hits several plants at once is almost always the grid.">
+      help="Automatically found moments where output fell or rose sharply, or grid voltage went high. Events within ten minutes of each other are grouped; one that hits several plants at once could be the grid, a wide cloud or a data gap, so check each plant.">
       {!groups.length ? <Empty>No incidents in this range.</Empty> : (
         <>
           <ul className="pd-events">{groups.slice(0, 3).map(row)}</ul>
@@ -427,11 +440,11 @@ function Technical({ diag, colorOf }) {
 }
 
 /* ------------------------------------------------------------------- page */
-export default function CompareDashboard({ accounts, active = true, dataVersion, onOpenSettings }) {
+export default function CompareDashboard({ accounts, active = true, dataVersion, onOpenSettings, onSelectAccount, selectedAccountId }) {
   const [period, setPeriod] = useState('recent');
   const [custom, setCustom] = useState(null);
   const [selection, setSelection] = useState(null);
-  const [referenceId, setReference] = useState('');
+  const [referenceId, setReference] = useState(selectedAccountId || '');
   const [guideInput, setGuideInput] = useState('245');
   const [guide, setGuide] = useState(245);
   const selected = selection ? accounts.filter((a) => selection.includes(a.id)) : accounts;
@@ -451,7 +464,7 @@ export default function CompareDashboard({ accounts, active = true, dataVersion,
 
   if (accounts.length < 2) {
     return (
-      <div className="pd"><header className="pd-header"><div><div className="pd-title"><h1>Compare plants</h1></div><p className="pd-sub">Benchmark your plant against others under the same sky.</p></div></header>
+      <div className="pd"><header className="pd-header"><div><div className="pd-title"><h1>Compare plants</h1></div><p className="pd-sub">Benchmark your plant against others, each measured against its own sunlight.</p></div></header>
         <section className="pd-compare"><div><h2>Add a second plant</h2><p>Comparison needs at least two plants. Connect another FoxESS plant to start.</p></div><button type="button" onClick={onOpenSettings}>Add a plant</button></section></div>
     );
   }
@@ -504,7 +517,7 @@ export default function CompareDashboard({ accounts, active = true, dataVersion,
             </div>
           ) : (
             <div className="pd-grid">
-              <Leaderboard diag={diag} colorOf={colorOf} onOpenSettings={onOpenSettings} />
+              <Leaderboard diag={diag} colorOf={colorOf} onOpenSettings={onOpenSettings} onOpenPlant={onSelectAccount ? (name) => { const a = accounts.find((x) => x.name === name); if (a) onSelectAccount(a.id); } : null} />
               <InsightsCard items={insights} onOpenSettings={onOpenSettings} title="What the comparison says" subtitle="Tap a finding to see the evidence and what to do."
                 help="Each finding combines the matched energy, the time of day, the electrical readings and what is known about each roof. Where a plant's direction or size is unknown, the app says so instead of guessing a cause." />
               <PlantCards diag={diag} colorOf={colorOf} />

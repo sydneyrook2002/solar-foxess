@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowRight, BatteryCharging, CalendarClock, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock, CloudSun, Compass, Cpu, Droplets, Gauge, Info,
-  ArrowLeftRight, ArrowUpDown, RefreshCw, BadgeCheck, CalendarDays, History, Leaf, MapPin, Percent, PlugZap, Ruler, SlidersHorizontal, SunMedium, TowerControl, Users, Sparkles, Sun, Sunrise, Sunset, Thermometer, TrendingUp, TriangleAlert, Wallet, Wifi, Zap,
+  ArrowLeftRight, ArrowUpDown, RefreshCw, BadgeCheck, CalendarDays, History, Leaf, MapPin, Percent, PlugZap, Ruler, SlidersHorizontal, SunMedium, TowerControl, Users, Sparkles, Sun, Sunrise, Sunset, Thermometer, TrendingUp, TriangleAlert, Wallet, Wifi, Zap, SlidersHorizontal as SetupIcon, CircleCheck,
 } from 'lucide-react';
 import {
   addCleaningLog, deleteCleaningLog, getAccountWeather, getCleaningTracker, getDeviceFaults, getDeviceHistory, getDeviceReport,
@@ -12,6 +12,7 @@ import { historyRows, nonnegative } from '../diagnosticReadings';
 import { powerFlowReadings } from '../powerFlowReadings';
 import { buildInsights, verdict, partStatus } from '../plantInsights';
 import { diagnoseElectrical } from '../electricalDiagnosis';
+import { buildIssues, CHECKS, EVENT_LABEL, voltageVsExport, dataQuality, lossBreakdown } from '../issues';
 import { siteProfile } from '../siteProfile';
 import { MIN_AFTER_DAYS, alignSeries, modelEvidence, ownWashEvidence, peerPace, peerWashEvidence, soilingTrend } from '../soilingEvidence';
 import { shiftSolarDate, solarDateWindow, toSolarDatetimeInput } from '../solarTime';
@@ -266,23 +267,29 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
   const pastSunset = sunset != null && Date.now() > sunset;
   const finished = isToday && !live && (pastSunset || (last != null && Date.now() - last > 30 * 60_000));
   const projected = isToday && !finished && !pastSunset && (w?.expectedAcKwh ?? 0) >= 1 && w?.expectedFullDayAcKwh && w.actualVsExpectedPct ? Math.max(energy ?? 0, w.expectedFullDayAcKwh * w.actualVsExpectedPct / 100) : null;
+  const lastTs = Date.parse(String(account.devices?.[0]?.lastUpdateTime || '').replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(String(account.devices?.[0]?.lastUpdateTime || '')) ? '' : '+05:30'));
+  // Idle is only a fair word when the sun is down; in daylight a silent logger means the data stopped.
+  const stale = isToday && !live && !pastSunset && Number.isFinite(lastTs) && Date.now() - lastTs > 20 * 60_000 && new Date(Date.now() + 19_800_000).getUTCHours() >= 8;
   const co2 = num(settings?.co2KgPerKwh);
   const past = (data.series || []).filter((r) => !r.partial && r.kwh > 0 && r.date < date).slice(-7).map((r) => r.kwh);
   const avg7 = past.length >= 3 ? past.reduce((a, b) => a + b, 0) / past.length : null;
   const full = projected ?? (isToday && !finished ? null : energy);
-  const vsAvg = avg7 && full != null ? (full / avg7 - 1) * 100 : null;
+  // Compare the performance ratio (weather removed), not raw kWh: a cloudy day should not read as a fault.
+  const prPast = (data.series || []).filter((r) => !r.partial && r.weatherPrPct != null && r.date < date).slice(-7).map((r) => r.weatherPrPct).sort((a, b) => a - b);
+  const prMed = prPast.length >= 3 ? prPast[Math.floor(prPast.length / 2)] : null;
+  const vsAvg = prMed && w?.performanceRatioPct != null && (!isToday || finished) ? (w.performanceRatioPct / prMed - 1) * 100 : null;
+  const vsAvgRaw = vsAvg == null && avg7 && full != null && (!isToday || finished) ? (full / avg7 - 1) * 100 : null;
   const stats = [
-    ['Now', isToday ? (live ? f(t.generationPower, 2) : 'Idle') : null, live ? 'kW' : '', Zap],
+    ['Now', isToday ? (live ? f(t.generationPower, 2) : stale ? 'No data' : 'Idle') : null, live ? 'kW' : '', Zap],
     ['Peak', peak ? f(peak.value, 2) : null, 'kW', Gauge],
     [isToday ? 'Yield today' : 'Yield', account.dcCapacityKwp && energy != null ? f(energy / account.dcCapacityKwp, 2) : null, 'kWh/kWp', Sun],
     ['PR', w?.performanceRatioPct != null ? f(w.performanceRatioPct, 0) : null, '%', Percent],
-    ['vs 7-day avg', vsAvg != null ? `${vsAvg >= 0 ? '+' : ''}${f(vsAvg, 0)}` : null, '%', ArrowUpDown],
+    ['PR vs 7 days', vsAvg != null ? `${vsAvg >= 0 ? '+' : ''}${f(vsAvg, 0)}` : null, '%', ArrowUpDown],
+    ['Energy vs 7 days', vsAvgRaw != null ? `${vsAvgRaw >= 0 ? '+' : ''}${f(vsAvgRaw, 0)}` : null, '%', ArrowUpDown],
     ['CO₂ avoided', co2 && energy != null ? f(energy * co2, 1) : null, 'kg', Leaf],
     ['Active', first ? `${hhmm(first)}–${isToday && !finished ? 'now' : hhmm(last)}` : null, '', Sunrise],
-    ['This month', isToday ? f(t.monthGeneration, 0) : null, 'kWh', CalendarDays],
-    ['Lifetime', f(t.cumulativeGeneration, 0), 'kWh', History],
   ].filter((x) => x[1] != null);
-  const waiting = !data.ready || !data.extraReady ? ['Peak', 'PR', 'vs 7-day avg'].filter((l) => !stats.some((x) => x[0] === l)) : [];
+  const waiting = !data.ready || !data.extraReady ? ['Peak', 'PR', 'PR vs 7 days'].filter((l) => !stats.some((x) => x[0] === l)) : [];
   return (
     <Card className="pd-hero" span="2">
       <p className="pd-eyebrow">{isToday ? 'Generated today' : `Generated on ${date}`}</p>
@@ -337,7 +344,7 @@ function FlowCard({ flow, device, account, profile, date }) {
           <span className="pd-stage-ico"><TowerControl size={18} strokeWidth={1.7} aria-hidden="true" /></span>
           <small>{hasLoad ? 'Home and grid' : 'AC output'}</small>
           <strong>{f(hasLoad ? (flow.gridOut ?? flow.load ?? flow.ac) : flow.ac, 2) ?? '–'}<em>kW</em></strong>
-          {grid?.volts > 0 && live && <Bar v={Math.min(100, (grid.volts / (profile.gridMax || 253)) * 100)} tone={grid.volts >= (profile.gridWarn || 245) ? 'warn' : 'green'} />}
+          {grid?.volts > 0 && live && <Bar v={Math.max(2, Math.min(100, ((grid.volts - 207) / ((profile.gridMax || 253) - 207)) * 100))} tone={grid.volts >= (profile.gridWarn || 245) ? 'warn' : 'green'} />}
           <p>{grid?.volts ? <><b>{f(grid.volts, 0)} V</b>{grid.frequency ? ` · ${f(grid.frequency, 1)} Hz` : ''}{grid.volts >= (profile.gridWarn || 245) ? ', high' : ', normal'}{live || !isToday ? '' : ' · idle'}</> : ''}</p>
           <small className="pd-cap">{hasLoad ? 'Power reaching your home and the grid' : 'Power sent to the grid, and its voltage'}</small>
         </div>
@@ -395,8 +402,155 @@ function InsightsCard({ items, onOpenSettings, title = 'What the data says', sub
     </Card>
   );
 }
+
+/* ---------------------------------------------------------- issues (root cause) */
+
+// One small chart per root-cause area, showing the readings behind the verdict.
+function EvidenceChart({ area: name, rows, date, profile }) {
+  const { begin } = useMemo(() => solarDateWindow(date), [date]);
+  const pts = (k, from = begin, shift = 0) => rows.filter((r) => r.timestamp >= from && r.timestamp < from + DAY && nonnegative(r[k]) != null).map((r) => [r.timestamp + shift, nonnegative(r[k])]);
+  const spec = useMemo(() => {
+    if (name === 'Grid') return { note: 'Grid voltage against the warning and limit lines. Output (faint) falling when the line is high means the inverter is trimming.', main: [['Grid voltage (V)', pts('RVolt'), '#2563eb']], side: ['Output (kW)', pts('generationPower')], lines: [[profile.gridWarn || 245, 'Warning'], [profile.gridMax || 253, 'Limit']], unit: 'V', min: 'dataMin' };
+    if (name === 'Shade') return { note: 'Output today against the previous days. A dip at the same clock time on several days is a fixed shadow.', main: [['Today', pts('generationPower'), '#d97706'], ...[1, 2, 3].map((k) => [`${k} day${k > 1 ? 's' : ''} before`, pts('generationPower', begin - k * DAY, k * DAY), ['#94a3b8', '#64748b', '#475569'][k - 1]])], unit: 'kW', min: 0 };
+    if (name === 'Panels') return { note: 'String PV1 voltage and current. Both should rise and fall smoothly with the sun.', main: [['PV1 voltage (V)', pts('pv1Volt'), '#0d9488']], side: ['PV1 current (A)', pts('pv1Current')], unit: 'V', min: 0 };
+    if (name === 'Inverter') return { note: 'Inverter casing temperature with output (faint). Conversion drifting down as it gets hot is the sign to look for.', main: [['Casing temperature (°C)', pts('invTemperation'), '#dc2626']], side: ['Output (kW)', pts('generationPower')], unit: '°C', min: 'dataMin' };
+    return null;
+  }, [name, rows, begin, profile]);
+  if (!spec || !spec.main.some((m) => m[1].length > 2)) return null;
+  return (
+    <div className="pd-evidence">
+      <p className="pd-foot">{spec.note}</p>
+      <Chart height={230} label={`${name} evidence`} deps={[spec, begin]} build={(t) => {
+        const ax = axisTheme(t);
+        const series = spec.main.map(([n, d, c], i) => ({ name: n, type: 'line', data: d, showSymbol: false, smooth: 0.2, lineStyle: { width: i === 0 ? 2 : 1.2, color: c }, itemStyle: { color: c }, ...(i === 0 && spec.lines ? { markLine: { silent: true, symbol: 'none', data: spec.lines.map(([y, l]) => ({ yAxis: y, label: { formatter: l, color: t.muted, fontSize: 10 }, lineStyle: { color: l === 'Limit' ? '#dc2626' : '#d97706', type: 'dashed' } })) } } : {}) }));
+        if (spec.side) series.push({ name: spec.side[0], type: 'line', yAxisIndex: 1, data: spec.side[1], showSymbol: false, areaStyle: area('#94a3b8'), lineStyle: { width: 1, color: '#94a3b8', opacity: 0.6 }, itemStyle: { color: '#94a3b8' }, z: 0 });
+        const xs = spec.main.flatMap((m) => m[1].map((p) => p[0]));
+        return {
+          grid: { left: 40, right: spec.side ? 36 : 12, top: 16, bottom: 28 },
+          xAxis: { ...timeAxis(t, begin), min: Math.max(begin, Math.min(...xs) - 1_800_000), max: Math.min(begin + DAY, Math.max(...xs) + 1_800_000), interval: 3 * 3_600_000 },
+          yAxis: [{ type: 'value', min: spec.min, scale: true, ...ax.y }, ...(spec.side ? [{ type: 'value', min: 0, position: 'right', splitLine: { show: false }, axisLabel: { color: t.muted, fontSize: 11 } }] : [])],
+          tooltip: { trigger: 'axis', valueFormatter: (v) => (v == null ? '' : Number(v).toFixed(1)) },
+          series,
+        };
+      }} />
+      <div className="pd-legend" aria-hidden="true">{spec.main.map(([n, , c]) => <span key={n}><i style={{ background: c }} />{n}</span>)}{spec.side && <span><i style={{ background: '#94a3b8' }} />{spec.side[0]}</span>}</div>
+    </div>
+  );
+}
+
+
+function ExportScatter({ rows, profile }) {
+  const fit = useMemo(() => voltageVsExport(rows, nonnegative), [rows]);
+  if (!fit) return <p className="pd-foot">Not enough production readings yet to relate voltage to output.</p>;
+  const gWarn = profile.gridWarn || 245;
+  const verdictText = fit.r2 < 0.1 ? 'Voltage barely follows output, so the level is set by the street, not by this plant.'
+    : fit.k >= 3 ? `Voltage climbs about ${fit.k.toFixed(1)} V for every kW exported. That is steep, but it also includes the whole street's midday rise (every neighbour exporting at once), so it is an upper bound for this plant's own wiring. If it stays this steep, ask the installer to check the AC cable size and joints.`
+    : `Voltage climbs about ${fit.k.toFixed(1)} V per kW exported, which is modest, so the plant's wiring looks fine.`;
+  const base = fit.v0 >= gWarn - 5 ? ` It is already about ${Math.round(fit.v0)} V with almost no output, so the street or transformer is running high: that is a case for the electricity board.` : ` With almost no output it would be about ${Math.round(fit.v0)} V.`;
+  return (
+    <div className="pd-evidence">
+      <p className="pd-foot">Grid voltage against output, every reading in the loaded days. {verdictText}{base} ({fit.n} readings, fit quality {Math.round(fit.r2 * 100)}%)</p>
+      <Chart height={220} label="Voltage against output" deps={[fit, gWarn]} build={(t) => {
+        const ax = axisTheme(t);
+        const xs = fit.pts.map((p) => p[0]); const x1 = Math.max(...xs);
+        return {
+          grid: { left: 42, right: 14, top: 14, bottom: 34 },
+          xAxis: { type: 'value', name: 'kW', nameLocation: 'middle', nameGap: 22, min: 0, ...ax.x },
+          yAxis: { type: 'value', scale: true, name: 'V', ...ax.y },
+          tooltip: { trigger: 'item', formatter: (p) => `${p.value[0].toFixed(2)} kW · ${p.value[1].toFixed(0)} V` },
+          series: [
+            { type: 'scatter', data: fit.pts, symbolSize: 4, itemStyle: { color: '#2563eb', opacity: 0.35 }, markLine: { silent: true, symbol: 'none', data: [{ yAxis: gWarn, label: { formatter: 'Warning', color: t.muted, fontSize: 10 }, lineStyle: { color: '#d97706', type: 'dashed' } }] } },
+            { type: 'line', data: [[0, fit.v0], [x1, fit.v0 + fit.k * x1]], showSymbol: false, lineStyle: { color: '#dc2626', width: 2 }, itemStyle: { color: '#dc2626' }, z: 3 },
+          ],
+        };
+      }} />
+    </div>
+  );
+}
+
+function EventTable({ events, classes }) {
+  const list = (events || []).filter((e) => classes.includes(e.cls));
+  if (!list.length) return null;
+  return (
+    <div className="pd-events">
+      <b>Sudden drops, what they looked like</b>
+      <ul>{list.slice(0, 8).map((e) => (
+        <li key={e.ts}><span>{hhmm(e.ts)}</span><span>{f(e.before, 1)} to {f(e.after, 1)} kW</span><span>{EVENT_LABEL[e.cls]}{e.volt ? ` · ${Math.round(e.volt)} V` : ''}</span><span>{f(e.lost, 2)} kWh</span></li>
+      ))}</ul>
+    </div>
+  );
+}
+
+function LossBar({ loss }) {
+  if (!loss) return null;
+  if (loss.shortfall <= 0.1) return <div className="pd-loss"><b>Output is at or above the sunlight model</b><p className="pd-foot">{f(loss.actual, 1)} kWh made against {f(loss.expected, 1)} kWh expected, so there is no shortfall to explain.</p></div>;
+  const rows = [...loss.parts, { key: 'rest', label: loss.unexplained >= 0 ? 'Not explained (dust, shade, model error)' : 'Output above the model', kwh: Math.abs(loss.unexplained) }];
+  const total = Math.max(0.01, rows.reduce((s, r) => s + r.kwh, 0));
+  return (
+    <div className="pd-loss">
+      <b>{loss.shortfall >= 0 ? `Where ${f(loss.shortfall, 1)} kWh below the sunlight model went` : `${f(-loss.shortfall, 1)} kWh above the sunlight model`}</b>
+      <div className="pd-loss-bar" aria-hidden="true">{rows.map((r) => <i key={r.key} data-k={r.key} style={{ width: `${(r.kwh / total) * 100}%` }} />)}</div>
+      <ul>{rows.map((r) => <li key={r.key}><i data-k={r.key} />{r.label}<b>{f(r.kwh, 1)} kWh</b></li>)}</ul>
+      <p className="pd-foot">Only losses with a clear signature are named, and dip losses are estimates (up to 20 minutes each). The rest cannot be split from output alone on this kind of inverter.</p>
+    </div>
+  );
+}
+
+const AREA_ICON = { Output: Activity, Grid: Zap, Shade: Compass, Panels: Sun, Inverter: Cpu, Dust: Droplets, Setup: SetupIcon };
+const TONE_WORD = { issue: 'Problem', watch: 'Check', info: 'Note', good: 'Fine', unknown: 'No data' };
+function IssuesCard({ insights, diagnosis, onOpenSettings, rows, date, profile, weather, device }) {
+  const [sel, setSel] = useState(null);
+  if (!insights || !diagnosis) return <Card title="Where to look" icon={Compass} span="2"><Skeleton h={140} /></Card>;
+  const sun = profile.sun?.(date);
+  const quality = sun && rows?.length ? dataQuality(rows, solarDateWindow(date).begin, sun.sunrise, sun.sunset) : null;
+  const r = buildIssues({ diagnosis, insights, quality });
+  const loss = lossBreakdown({ diagnosis, weather });
+  const shown = sel ? r.areas.find((a) => a.area === sel) : null;
+  return (
+    <Card title="Where to look" icon={Compass} className="pd-issues" span="2"
+      subtitle={r.open.length ? `${r.open.length} area${r.open.length === 1 ? '' : 's'} to look at, ${r.clear.length} checked and fine` : 'Nothing needs attention today'}
+      help="Every finding is grouped by where the loss comes from: the grid, shade, the panels, the inverter, dust or the plant details. An area with no data is never shown as fine.">
+      <ul className="pd-areas" role="tablist" aria-label="Root-cause areas">
+        {r.areas.map((a) => {
+          const Icon = AREA_ICON[a.area];
+          return (
+            <li key={a.area}>
+              <button role="tab" aria-selected={sel === a.area} data-tone={a.tone} onClick={() => setSel(sel === a.area ? null : a.area)}>
+                <span className="pd-area-ico"><Icon size={17} strokeWidth={1.7} aria-hidden="true" /></span>
+                <b>{a.area}</b><small>{TONE_WORD[a.tone]}</small>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {!shown && r.open.length > 0 && (
+        <ul className="pd-issue-list">
+          {r.open.flatMap((a) => a.items.filter((x) => x.tone === 'issue' || x.tone === 'watch').slice(0, 2).map((x) => (
+            <li key={x.id} data-tone={x.tone}><button onClick={() => setSel(a.area)}><small>{a.area}</small><span>{x.title}</span><ChevronRight size={15} aria-hidden="true" /></button></li>
+          )))}
+        </ul>
+      )}
+      {!shown && r.open.length === 0 && <p className="pd-foot"><CircleCheck size={14} aria-hidden="true" /> Checked and fine: {r.clear.map((a) => a.area).join(', ') || 'nothing yet'}.{r.unknown.length ? ` Not enough data to judge: ${r.unknown.map((a) => a.area).join(', ')}.` : ''}</p>}
+      {shown && (
+        <div className="pd-drill" data-tone={shown.tone}>
+          <h3>{shown.area}</h3>
+          {shown.tone === 'unknown' && <p>There is no reading that speaks to this yet, so it is not counted as fine.</p>}
+          <EvidenceChart key={`${shown.area}-${date}`} area={shown.area} rows={rows || []} date={date} profile={profile} />
+          {shown.area === 'Output' && <LossBar loss={loss} />}
+          {shown.area === 'Grid' && <ExportScatter rows={rows || []} profile={profile} />}
+          {shown.area === 'Grid' && <EventTable events={diagnosis.events} classes={['trim', 'trip', 'outage']} />}
+          {shown.area === 'Shade' && <EventTable events={diagnosis.events} classes={['cloud', 'unknown']} />}
+          {shown.items.map((x) => (<div key={x.id} data-tone={x.tone}><b>{x.title}</b><p>{x.body}</p>{x.learn && <details><summary>What this means and what to do</summary><p><b>Meaning.</b> {x.learn.what}</p>{x.learn.why && <p><b>Why.</b> {x.learn.why}</p>}{x.learn.action && <p><b>Do.</b> {x.learn.action}</p>}</details>}</div>))}
+          {shown.good.length > 0 && <div className="pd-ruled"><b>Looks fine</b>{shown.good.map((x) => <p key={x.id}>{x.title}</p>)}</div>}
+          {(shown.tone === 'issue' || shown.tone === 'watch') && <div className="pd-checks"><b>What to check</b><ul>{CHECKS[shown.area].map((c) => <li key={c}>{c}</li>)}</ul></div>}
+          {shown.area === 'Setup' && <button onClick={onOpenSettings}>Open plant settings</button>}
+        </div>
+      )}
+    </Card>
+  );
+}
 /* ----------------------------------------------------------- power chart */
-function PowerCard({ data, date }) {
+function PowerCard({ data, date, profile = {} }) {
   const [show, setShow] = useState({ ac: true, dc: true, exp: true, yest: false });
   const { begin } = useMemo(() => solarDateWindow(date), [date]);
   const rows = data.rows || [];
@@ -468,7 +622,7 @@ function PowerCard({ data, date }) {
         <More label="Peak, drops, voltage, temperature" defaultOpen={false}><div className="pd-findings">
           {model.peakAC && <div><span><TrendingUp size={13} aria-hidden="true" />Peak output</span><b>{f(model.peakAC.value, 2)} kW</b><small>at {hhmm(model.peakAC.row.timestamp)}</small></div>}
           {model.largestDrop && <div data-tone="watch"><span><TriangleAlert size={13} aria-hidden="true" />Largest sudden drop</span><b>{f(model.largestDrop.acDrop, 2)} kW</b><small>at {hhmm(model.largestDrop.row.timestamp)}{model.largestDrop.dcDrop == null ? ' · no panel reading to tell the cause' : model.largestDrop.dcDrop < 0.15 ? ' · panels held, so the grid side dipped' : ' · panel input fell too, which fits a passing cloud'}</small></div>}
-          {model.grid && <div data-tone={model.grid.peak.value >= 245 ? 'watch' : undefined}><span><Zap size={13} aria-hidden="true" />Grid voltage peak</span><b>{f(model.grid.peak.value, 0)} V</b><small>{model.grid.count} readings at or above 245 V{model.grid.peak.value >= 245 ? ' · near the inverter limit' : ''}</small></div>}
+          {model.grid && <div data-tone={model.grid.peak.value >= (profile.gridWarn || 245) ? 'watch' : undefined}><span><Zap size={13} aria-hidden="true" />Grid voltage peak</span><b>{f(model.grid.peak.value, 0)} V</b><small>{model.grid.count} readings at or above 245 V{model.grid.peak.value >= 245 ? ' · near the inverter limit' : ''}</small></div>}
           {model.peakTemperature && <div data-tone={model.peakTemperature.value >= 70 ? 'watch' : undefined}><span><Thermometer size={13} aria-hidden="true" />Inverter peak temp</span><b>{f(model.peakTemperature.value, 0)} °C</b><small>at {hhmm(model.peakTemperature.row.timestamp)}</small></div>}
         </div></More>
       )}
@@ -579,7 +733,7 @@ function Meter({ label, value, unit, min, max, warnAbove, digits = 1 }) {
     </div>
   );
 }
-function ElectricalCard({ data, date, device, account, diagnosis }) {
+function ElectricalCard({ data, date, device, account, diagnosis, profile = {} }) {
   const isToday = date === todayStr();
   const [tab, setTab] = useState('pv');
   const { begin } = solarDateWindow(date);
@@ -601,25 +755,6 @@ function ElectricalCard({ data, date, device, account, diagnosis }) {
   const palette = ['#fbbf24', TEAL, VIOLET, '#f472b6', '#60a5fa', '#a3e635'];
   return (
     <Card title="Electrical health" icon={Gauge} span="2" subtitle="What the panels, inverter, grid and shadows are doing, in plain words" help="Meters show the most recent reading against a normal range. Strings are your panel groups: similar voltage and current across strings is healthy, one far lower points to shade or a fault. Grid voltage above 245 V can make the inverter curtail power; temperatures above 70 °C reduce output." >
-      {diagnosis && (
-        <ul className="pd-diag" aria-label="Diagnosis">
-          {diagnosis.map((d) => {
-            const Icon = { Panels: Sun, Inverter: Cpu, Grid: Zap, Shading: Compass }[d.area];
-            return (
-              <li key={d.area} data-tone={d.tone}>
-                <details open={!narrow}>
-                  <summary>
-                    <span className="pd-diag-icon"><Icon size={17} strokeWidth={1.7} aria-hidden="true" /></span>
-                    <div><small>{d.area}</small><h3>{d.title}</h3></div>
-                    <ChevronDown size={15} className="pd-ins-chev" aria-hidden="true" />
-                  </summary>
-                  <p>{d.detail}</p>
-                </details>
-              </li>
-            );
-          })}
-        </ul>
-      )}
       <More label="Show readings and history" defaultOpen={false}><div className="pd-tools"><Segmented label="Electrical group" value={active} onChange={setTab} options={tabs} /></div>
       <h3 className="pd-sub3 pd-meters-title">{isToday ? 'Latest readings' : 'Readings at the end of this day'} <small>bar shows where the value sits in its normal range</small></h3>
       <div className="pd-meters">
@@ -632,7 +767,7 @@ function ElectricalCard({ data, date, device, account, diagnosis }) {
         ))}
         {active === 'grid' && (
           <div className="pd-group"><h3>AC terminal</h3>
-            <Meter label="Voltage" value={nonnegative(latest?.RVolt)} unit=" V" min={200} max={260} warnAbove={245} digits={0} />
+            <Meter label="Voltage" value={nonnegative(latest?.RVolt)} unit=" V" min={200} max={260} warnAbove={profile.gridWarn || 245} digits={0} />
             <Meter label="Frequency" value={nonnegative(latest?.RFreq)} unit=" Hz" min={48} max={52} digits={2} />
             <Meter label="Current" value={nonnegative(latest?.RCurrent)} unit=" A" min={0} max={30} />
           </div>
@@ -705,6 +840,8 @@ function SoilingCard({ account, data }) {
   const [note, setNote] = useState('');
   const [when, setWhen] = useState(todayStr());
   const [adding, setAdding] = useState(false);
+  const [saveErr, setSaveErr] = useState('');
+  const [saving, setSaving] = useState(false);
   if (!data.ready || !data.extraReady) return <Card title="Panel health and soiling" icon={Droplets} span="2"><Skeleton h={260} /></Card>;
   const s = data.cleaning;
   const series = (data.series || []).filter((r) => !r.partial);
@@ -731,13 +868,13 @@ function SoilingCard({ account, data }) {
   const tone = ev.tone;
   const logs = data.logs || [];
   const stats = s ? [
-    ['Recent performance', s.recentAvg, '%', Gauge],
+    ['Recent performance ratio', s.recentAvg, '%', Gauge],
     ['Last washed', s.lastWashDate || 'not logged', '', Droplets], ['Days since wash', s.daysSinceWash, 'd', Clock],
     ['Wash gain', owDone && ow.clear ? ow.jumpPct : null, '%', Sparkles],
     ['Trend', tr ? Math.round(tr.perDay * 10) / 10 : null, tr ? ' pts/day' : '', Gauge],
   ].filter((x) => x[1] != null) : [];
   const canEdit = account.canEdit !== false;
-  const submit = (e) => { e.preventDefault(); addCleaningLog({ accountId: account.id, cleanedDate: when, note }).then(() => { setNote(''); setAdding(false); data.reload(); }); };
+  const submit = (e) => { e.preventDefault(); if (saving) return; setSaving(true); setSaveErr(''); addCleaningLog({ accountId: account.id, cleanedDate: when, note }).then(() => { setNote(''); setAdding(false); data.reload(); }).catch((err) => setSaveErr(err?.message || 'Could not save the wash.')).finally(() => setSaving(false)); };
   const marks = (t) => ({ symbol: 'none', silent: true, data: washLines(logs, t, (d) => d.slice(5)), label: { color: '#38bdf8', fontSize: 10 } });
   return (
     <Card title="Panel health and soiling" icon={Droplets} span="2" subtitle="Is dust costing you energy, and when to wash"
@@ -804,10 +941,11 @@ function SoilingCard({ account, data }) {
         </div>
         {logs.length === 0 && !adding && <p className="pd-foot">No washes logged yet. Log one and the app will measure how much it recovered.</p>}
         {logs.slice(0, 6).map((l) => (
-          <p key={l.id}><Droplets size={13} aria-hidden="true" /><span>{(l.cleanedDate || l.cleaned_date || '').slice(0, 10)}</span>{l.note && <small>{l.note}</small>}{canEdit && <button onClick={() => deleteCleaningLog(l.id).then(data.reload)}>Remove</button>}</p>
+          <p key={l.id}><Droplets size={13} aria-hidden="true" /><span>{(l.cleanedDate || l.cleaned_date || '').slice(0, 10)}</span>{l.note && <small>{l.note}</small>}{canEdit && <button onClick={() => { if (window.confirm('Remove this wash from the log? The wash-effect measurement will change.')) deleteCleaningLog(l.id).then(data.reload).catch((err) => setSaveErr(err?.message || 'Could not remove the wash.')); }}>Remove</button>}</p>
         ))}
         {canEdit && adding && (
           <form onSubmit={submit}>
+            {saveErr && <p className="pd-foot" role="alert">{saveErr}</p>}
             <input type="date" value={when} max={todayStr()} onChange={(e) => setWhen(e.target.value)} aria-label="Wash date" />
             <input type="text" value={note} placeholder="Note, e.g. water wash only" onChange={(e) => setNote(e.target.value)} aria-label="Wash note" />
             <button type="submit" className="pd-primary">Save wash</button>
@@ -830,10 +968,12 @@ function DeviceCard({ account, device, profile, date }) {
   const rows = [
     ['Inverter', [device.deviceType, d.productType].filter(Boolean).join(' · '), Cpu],
     ['Rated output', d.capacity ? `${d.capacity} kW AC` : null, Zap],
-    ['Panels', meta?.panelCount ? `${meta.panelCount} × ${meta.panelWatts} W = ${f((meta.panelCount * meta.panelWatts) / 1000, 2)} kWp` : account.dcCapacityKwp ? `${account.dcCapacityKwp} kWp (${account.dcCapacitySource === 'foxcloud' ? 'from FoxCloud' : 'configured'})` : null, Sun],
+    ['Panels', meta?.panelCount && meta?.panelWatts ? `${meta.panelCount} × ${meta.panelWatts} W = ${f((meta.panelCount * meta.panelWatts) / 1000, 2)} kWp` : account.dcCapacityKwp ? `${account.dcCapacityKwp} kWp (${account.dcCapacitySource === 'foxcloud' ? 'from FoxCloud' : 'configured'})` : null, Sun],
     ['Array direction', meta?.facingCardinal ? `${meta.facingCardinal}${meta.facingDeg != null ? ` ${Math.round(meta.facingDeg)}°` : ''}${meta.tiltDeg != null ? ` · tilt ${Math.round(meta.tiltDeg)}°` : ''}` : 'not set', Compass],
     ['Connection', mod ? `${mod.signal != null ? `${mod.signal}% signal` : 'online'}${mod.softVersion ? ` · fw ${mod.softVersion}` : ''}` : device.status === 1 ? 'online' : sun && Date.now() > sun.sunset ? 'idle after sunset' : 'offline', Wifi],
     ['Last reading', device.lastUpdateTime ? device.lastUpdateTime.slice(0, 16).replace('T', ' ') + ' IST' : null, Clock],
+    ['This month', f(account.totals?.monthGeneration, 0) != null && account.totals?.monthGeneration != null ? `${f(account.totals.monthGeneration, 0)} kWh` : null, CalendarDays],
+    ['Lifetime', account.totals?.cumulativeGeneration != null ? `${f(account.totals.cumulativeGeneration, 0)} kWh` : null, History],
     ['Installed', account.plant?.createDate ? account.plant.createDate.slice(0, 10) : null, CalendarClock],
     ['Data allowance', q?.total && q.remaining != null ? `${q.remaining.toLocaleString('en-IN')} of ${q.total.toLocaleString('en-IN')} API calls left today` : null, Activity],
     ['Sun', sun ? `${clock(sun.sunrise)} to ${clock(sun.sunset)} · ${f(sun.dayLengthH, 1)} h` : null, Sunrise],
@@ -877,7 +1017,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   const sunNow = profile.sun?.(date);
   const inProgress = isToday && !(sunNow && Date.now() > sunNow.sunset);
   const insights = useMemo(() => (data.ready && data.extraReady ? buildInsights({ account, flow, device, profile, diagnosis, isToday: inProgress, date, ...data }) : null), [inProgress, data, account, flow, profile, diagnosis, isToday]);
-  const v = insights ? verdict(insights) : null;
+  const v = insights ? verdict(insights, diagnosis) : null;
   const partsVisible = !data.ready || (data.weather?.timeOfDay || []).filter((p) => p.vsExpectedPct != null && p.samples >= 12).length >= 2;
   const rowCount = 2 + (partsVisible ? 1 : 0) + (!data.ready || data.match ? 1 : 0);
   if (!device) return <Empty>{account.error || 'No inverter data for this plant yet.'}</Empty>;
@@ -886,9 +1026,9 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
       <Header account={account} date={date} setDate={setDate} v={v} />
       <div className="pd-grid">
         <Hero account={account} data={full} date={date} settings={settings} sunset={profile.sun?.(date)?.sunset} />
+        <PowerCard data={full} date={date} profile={profile} />
+        <IssuesCard insights={insights} diagnosis={diagnosis} onOpenSettings={onOpenSettings} rows={data.rows} date={date} profile={profile} weather={data.weather} />
         <FlowCard flow={flow} device={device} account={account} profile={profile} date={date} />
-        <InsightsCard items={insights} onOpenSettings={onOpenSettings} />
-        <PowerCard data={full} date={date} />
         <Section title="How the day compares" note="Against the sunlight model and the day before" />
         <div className="pd-row" data-count={rowCount}>
         <PacingCard data={data} />
@@ -897,7 +1037,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
         <EnergyCard account={account} device={device} date={date} dayKwh={(data.series || []).find((r) => r.date === date)?.kwh ?? null} />
         </div>
         <Section title="Health checks" note="Panels, inverter, grid, shade and dust" />
-        <ElectricalCard data={data} date={date} device={device} account={account} diagnosis={diagnosis} />
+        <ElectricalCard data={data} date={date} device={device} account={account} diagnosis={diagnosis} profile={profile} />
         <SoilingCard account={account} data={data} />
         <Section title="Your plant" note="What is installed and where" />
         <DeviceCard account={account} device={device} profile={profile} date={date} />

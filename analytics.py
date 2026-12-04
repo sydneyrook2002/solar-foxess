@@ -443,7 +443,8 @@ def _correlate_weather(
     plant_wx: dict[str, dict[str, Any]] = {}
     tilted_notes: list[str] = []
     for p in plant_names:
-        p_wx = (plant_weather_map or {}).get(p) or base_wx
+        own_wx = (plant_weather_map or {}).get(p)
+        p_wx = own_wx or base_wx
         p_hours = [h for h in p_wx.get("hours", []) if 6 <= h.get("hour", -1) <= 18 and (max_obs_hr is None or h["isoHour"] <= max_obs_hr)]
         if not p_hours:
             p_hours = active_hours
@@ -474,6 +475,7 @@ def _correlate_weather(
         if align_5m["bucketPearsonR"] is not None:
             fit["ghiPearsonR"] = align_5m["bucketPearsonR"]
         fit["facingLabel"] = site_prof.get("facingLabel")
+        fit["weatherOwn"] = bool(own_wx)
         plant_wx[p] = fit
         if use_tilted and site_prof.get("facingLabel"):
             tilted_notes.append(f"{p} ({site_prof['facingLabel']})")
@@ -870,6 +872,16 @@ def _quantiles(values: list[float]) -> dict[str, float | None]:
     }
 
 
+def _size_scales(plant_meta: dict[str, dict[str, Any]], reference_plant: str) -> dict[str, float]:
+    """cap_ref / cap_p: multiply a raw power ratio by this to compare plants per kWp. 1.0 when a size is unknown."""
+    ref = (plant_meta.get(reference_plant) or {}).get("dcCapacityKwp") or 0
+    out: dict[str, float] = {}
+    for p, m in plant_meta.items():
+        cap = (m or {}).get("dcCapacityKwp") or 0
+        out[p] = (ref / cap) if ref > 0 and cap > 0 else 1.0
+    return out
+
+
 def _compute_condition_bins(
     daytime_rows: list[dict[str, Any]],
     plant_names: list[str],
@@ -877,6 +889,7 @@ def _compute_condition_bins(
     bin_width: float = 0.5,
     exclude_disturbed: bool = False,
     period_filter: str | None = None,
+    scales: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Group matched timestamps into 0.25 or 0.5 kW reference generation bins."""
     max_kw = 4.0
@@ -937,7 +950,8 @@ def _compute_condition_bins(
             rv_vals = [m[0]["RVolt"] for m in matched_pairs if m[0].get("RVolt") is not None]
             t_vals = [m[0]["invTemperation"] for m in matched_pairs if m[0].get("invTemperation") is not None]
 
-            ratios = [m[0]["pv1Power"] / m[1]["pv1Power"] for m in matched_pairs if m[1].get("pv1Power", 0) >= 0.15]
+            sc = (scales or {}).get(p, 1.0)
+            ratios = [sc * m[0]["pv1Power"] / m[1]["pv1Power"] for m in matched_pairs if m[1].get("pv1Power", 0) >= 0.15]
             dv_vals = [m[0]["pv1Volt"] - m[1]["pv1Volt"] for m in matched_pairs if m[0].get("pv1Volt") is not None and m[1].get("pv1Volt") is not None]
             di_vals = [m[0]["pv1Current"] - m[1]["pv1Current"] for m in matched_pairs if m[0].get("pv1Current") is not None and m[1].get("pv1Current") is not None]
             drv_vals = [m[0]["RVolt"] - m[1]["RVolt"] for m in matched_pairs if m[0].get("RVolt") is not None and m[1].get("RVolt") is not None]
@@ -1136,10 +1150,12 @@ def _compute_period_separation(
     daytime_rows: list[dict[str, Any]],
     plant_names: list[str],
     reference_plant: str,
+    scales: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Separate fault-free operating periods from shutdown/reconnection & >=250V grid periods."""
     sep: dict[str, Any] = {}
     for p in plant_names:
+        sc = (scales or {}).get(p, 1.0)
         fault_free_ratios: list[float] = []
         disturbed_ratios: list[float] = []
         disturbed_count = 0
@@ -1159,11 +1175,11 @@ def _compute_period_separation(
             if is_disturbed:
                 disturbed_count += 1
                 if rp is not None and rp >= 0.30:
-                    disturbed_ratios.append(pp / rp)
+                    disturbed_ratios.append(sc * pp / rp)
             else:
                 fault_free_count += 1
                 if rp is not None and rp >= 0.30:
-                    fault_free_ratios.append(pp / rp)
+                    fault_free_ratios.append(sc * pp / rp)
 
         sep[p] = {
             "faultFreeSamples": fault_free_count,
@@ -1389,18 +1405,12 @@ def _diagnose_root_causes(
     """Build per-plant pattern & hypothesis summary using strictly matched AC energy for gaps."""
     ref_s = plant_stats.get(reference_plant, {})
     ref_eff = ref_s.get("meanEfficiencyPct")
-    all_have_cap = bool(plant_names) and all((plant_stats[p].get("dcCapacityKwp") or 0) > 0 for p in plant_names)
-    use_ac_spec = all_have_cap and ref_s.get("matchedAcSpecificYield") is not None
-    use_ac_kwh = (not use_ac_spec) and ref_s.get("matchedAcKwh") is not None
-    if use_ac_spec:
-        ref_spec = ref_s.get("matchedAcSpecificYield") or 0
-        yield_unit = "specific yield"
-    elif use_ac_kwh:
-        ref_spec = ref_s.get("matchedAcKwh") or 0
-        yield_unit = "matched AC energy"
-    else:
-        ref_spec = 0
-        yield_unit = "matched AC energy"
+    # A gap is only meaningful per kWp: raw kWh would call a smaller plant "weaker".
+    ref_cap = ref_s.get("dcCapacityKwp") or 0
+    use_ac_spec = ref_cap > 0 and ref_s.get("matchedAcSpecificYield") is not None
+    use_ac_kwh = False
+    ref_spec = (ref_s.get("matchedAcSpecificYield") or 0) if use_ac_spec else 0
+    yield_unit = "specific yield"
     ref_voc = None
 
     # Compute max idle voltage (requiring non-missing low current 0 <= I <= 0.1A while V > 100V), peak-PV1 state, and grouped interruption episodes
@@ -1486,10 +1496,8 @@ def _diagnose_root_causes(
         pm_ratio = per.get("afternoon", {}).get("meanRatioVsRef")
         cov_pct = cmp_p.get("coveragePct")
         period_cov = cmp_p.get("periodCoverage") or {}
-        if use_ac_spec and ps.get("matchedAcSpecificYield") is not None:
+        if use_ac_spec and (ps.get("dcCapacityKwp") or 0) > 0 and ps.get("matchedAcSpecificYield") is not None:
             spec = ps.get("matchedAcSpecificYield")
-        elif use_ac_kwh and ps.get("matchedAcKwh") is not None:
-            spec = ps.get("matchedAcKwh")
         else:
             spec = None
         gap_pct = round(((spec - ref_spec) / ref_spec) * 100, 1) if (spec is not None and ref_spec > 0) else None
@@ -1520,7 +1528,7 @@ def _diagnose_root_causes(
             reasons.append(f"Mean PV1 current {ps.get('meanPvCurrent')} A {eff_note}")
             if ex["highGridCount"] > 5:
                 reasons.append(f"Grid RVolt reached {ps.get('maxGridVolt')} V ({ex['highGridCount']} samples ≥ {int(volt_threshold)} V).")
-                actions.append("Monitor midday grid voltage peaks (10:00 AM–2:00 PM IST) against fault logs near 253 V.")
+                actions.append("Monitor midday grid voltage peaks (10:00 AM–2:00 PM IST) against fault logs near the warning voltage.")
         elif gap_pct is None:
             category = "insufficient_data"
             headline = "Insufficient matched AC data"
@@ -1635,7 +1643,7 @@ def _diagnose_root_causes(
                 else:
                     actions.append("Check FoxESS fault logs for brief grid dropouts (RVolt under 50 V) in this window.")
 
-        capacity_verified = ps.get("dcCapacitySource") != "foxcloud"
+        capacity_verified = bool(ps.get("dcCapacityKwp")) and ps.get("dcCapacitySource") != "foxcloud"
         if use_ac_spec and p != reference_plant and (not capacity_verified or ref_s.get("dcCapacitySource") == "foxcloud"):
             unverified = [name for name in (p, reference_plant) if plant_stats.get(name, {}).get("dcCapacitySource") == "foxcloud"]
             reasons.append(
@@ -1852,6 +1860,7 @@ def _matched_energy_summary(
         previous = row
 
     baseline = energy.get(reference, 0)
+    ref_cap_kwp = (plant_meta.get(reference) or {}).get("dcCapacityKwp")
     total_daylight = len(daylight)
     rows = {}
     for p in names:
@@ -1867,7 +1876,7 @@ def _matched_energy_summary(
             },
             "energyKwh": round(energy[p], 3) if matched_intervals else None,
             "specificYield": round(energy[p] / cap, 3) if matched_intervals and cap and cap > 0 else None,
-            "deltaPct": round(100 * (energy[p] / baseline - 1), 1) if baseline > 0 else None,
+            "deltaPct": round(100 * ((energy[p] / cap) / (baseline / ref_cap_kwp) - 1), 1) if baseline > 0 and cap and cap > 0 and ref_cap_kwp and ref_cap_kwp > 0 else None,
         }
     return {
         "daytimeBuckets": total_daylight,
@@ -1905,6 +1914,7 @@ def compute_diagnostics(
     plant_names = list(plant_meta.keys())
     if reference_plant not in plant_meta and plant_names:
         reference_plant = plant_names[0]
+    scales = _size_scales(plant_meta, reference_plant)
 
     timeline = build_aligned_timeline(plant_histories, plant_meta, begin_dt, end_dt)
 
@@ -1949,7 +1959,7 @@ def compute_diagnostics(
             entry[f"{p}__efficiencyPct"] = pd.get("efficiencyPct")
             entry[f"{p}__normalizedPower"] = pd.get("normalizedPower")
             if pv1p is not None and ref_p is not None and ref_p >= 0.30:
-                entry[f"{p}__relRatio"] = round(pv1p / ref_p, 4)
+                entry[f"{p}__relRatio"] = round(scales.get(p, 1.0) * pv1p / ref_p, 4)
             else:
                 entry[f"{p}__relRatio"] = None
         waveform_series.append(entry)
@@ -1980,7 +1990,7 @@ def compute_diagnostics(
             v_vals = [r["plants"].get(p, {}).get("pv1Volt") for r in sub if r["plants"].get(p, {}).get("pv1Volt") is not None]
             i_vals = [r["plants"].get(p, {}).get("pv1Current") for r in sub if r["plants"].get(p, {}).get("pv1Current") is not None]
             ratios = [
-                r["plants"][p]["pv1Power"] / r["plants"][reference_plant]["pv1Power"]
+                scales.get(p, 1.0) * r["plants"][p]["pv1Power"] / r["plants"][reference_plant]["pv1Power"]
                 for r in sub
                 if r["plants"].get(p, {}).get("pv1Power") is not None
                 and (r["plants"].get(reference_plant, {}).get("pv1Power") or 0) >= 0.15
@@ -2088,10 +2098,10 @@ def compute_diagnostics(
                 })
 
     mppt_regimes = _compute_weighted_regimes(daytime_rows, plant_names, volt_threshold)
-    condition_bins = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, exclude_disturbed=False)
-    condition_bins_fault_free = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, exclude_disturbed=True)
-    condition_bins_am = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, period_filter="am_only")
-    condition_bins_pm = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, period_filter="pm_only")
+    condition_bins = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, exclude_disturbed=False, scales=scales)
+    condition_bins_fault_free = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, exclude_disturbed=True, scales=scales)
+    condition_bins_am = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, period_filter="am_only", scales=scales)
+    condition_bins_pm = _compute_condition_bins(daytime_rows, plant_names, reference_plant, bin_width=bin_width, period_filter="pm_only", scales=scales)
     plateau_analysis = _detect_plateau_and_nonlinearity(condition_bins, plant_names, reference_plant)
 
     # Per-date breakdown
@@ -2103,7 +2113,7 @@ def compute_diagnostics(
         for p in plant_names:
             pv1p = [r["plants"].get(p, {}).get("pv1Power") for r in d_rows if r["plants"].get(p, {}).get("pv1Power") is not None]
             ratios = [
-                r["plants"][p]["pv1Power"] / r["plants"][reference_plant]["pv1Power"]
+                scales.get(p, 1.0) * r["plants"][p]["pv1Power"] / r["plants"][reference_plant]["pv1Power"]
                 for r in d_rows
                 if r["plants"].get(p, {}).get("pv1Power") is not None
                 and (r["plants"].get(reference_plant, {}).get("pv1Power") or 0) >= 0.30
@@ -2116,7 +2126,7 @@ def compute_diagnostics(
         by_date[d_str] = d_stats
 
     voltage_drop_transitions = _compute_voltage_drop_transitions(daytime_rows, plant_names, reference_plant, plant_meta)
-    period_separation = _compute_period_separation(daytime_rows, plant_names, reference_plant)
+    period_separation = _compute_period_separation(daytime_rows, plant_names, reference_plant, scales=scales)
     firmware_comparison = _compute_firmware_serial_comparison(plant_meta)
     hourly_profile = _compute_hourly_profile(daytime_rows, plant_names)
 
@@ -2232,22 +2242,19 @@ def compute_diagnostics(
             continue
         ps = plant_stats[p]
         reg = regression_summary.get(p, {})
-        if all_have_cap and ref_stats.get("matchedAcSpecificYield") and ps.get("matchedAcSpecificYield") is not None:
+        pair_sized = (ref_stats.get("dcCapacityKwp") or 0) > 0 and (ps.get("dcCapacityKwp") or 0) > 0
+        if pair_sized and ref_stats.get("matchedAcSpecificYield") and ps.get("matchedAcSpecificYield") is not None:
             deficit_pct = ((ps["matchedAcSpecificYield"] - ref_stats["matchedAcSpecificYield"]) / ref_stats["matchedAcSpecificYield"]) * 100.0
             p_en, ref_en = ps["matchedAcKwh"], ref_stats["matchedAcKwh"]
             p_yld, ref_yld = ps["matchedAcSpecificYield"], ref_stats["matchedAcSpecificYield"]
-        elif ref_stats.get("matchedAcKwh") and ps.get("matchedAcKwh") is not None:
-            deficit_pct = ((ps["matchedAcKwh"] - ref_stats["matchedAcKwh"]) / ref_stats["matchedAcKwh"]) * 100.0
-            p_en, ref_en = ps["matchedAcKwh"], ref_stats["matchedAcKwh"]
-            p_yld, ref_yld = ps.get("matchedAcSpecificYield"), ref_stats.get("matchedAcSpecificYield")
         else:
-            deficit_pct = None
+            deficit_pct = None  # without both sizes a kWh gap would only measure plant size, so no finding is made
 
         if deficit_pct is not None and deficit_pct <= -10.0:
             findings.append({
                 "id": f"deficit-{p}",
                 "plant": p,
-                "title": f"{p} generated {abs(deficit_pct):.1f}% less matched AC {'specific yield' if all_have_cap else 'energy'} than {reference_plant}",
+                "title": f"{p} generated {abs(deficit_pct):.1f}% less matched AC specific yield than {reference_plant}",
                 "observed": f"Matched AC: {p_en} kWh ({p_yld if p_yld is not None else '—'} kWh/kWp) vs {reference_plant}: {ref_en} kWh ({ref_yld if ref_yld is not None else '—'} kWh/kWp).",
                 "supportingMetrics": f"Mean PV1: {ps['meanPvVolt']} V / {ps['meanPvCurrent']} A vs {ref_stats['meanPvVolt']} V / {ref_stats['meanPvCurrent']} A; PV1 slope vs ref: {reg.get('slope')} (R^2={reg.get('r2')}); Qualifying Conv Eff: {ps['meanEfficiencyPct'] if ps['meanEfficiencyPct'] is not None else 'N/A'}%.",
                 "evidenceStrength": "High" if (reg.get("r2") or 0) >= 0.85 else "Moderate",

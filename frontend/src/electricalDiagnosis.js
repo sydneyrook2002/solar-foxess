@@ -7,23 +7,61 @@ const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
 const hhmm = (ts) => { const d = new Date(ts + 19_800_000); return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`; };
 const r1 = (v, d = 1) => Number(v).toFixed(d);
 
-// Sudden output drops that recover. Each carries the grid voltage just before it, because an inverter that
-// trims power when the grid is too high looks exactly like shading on the output curve.
-function dips(rows, begin, gWarn) {
+// Sudden output drops that recover. A cloud, a shadow and an inverter backing off at high grid voltage all look the
+// same on the AC curve, so each drop is classified from the DC side as well:
+//   cloud : string current falls, string voltage stays flat or sags, grid voltage not near the limit
+//   trim  : string voltage rises while current falls (the inverter moves off the maximum power point) with the grid high
+//   trip  : output goes to zero while the grid is still present and was near the limit just before
+//   outage: the grid itself disappeared
+function dips(rows, begin, gWarn, gMax = 253, minDrop = 0.7) {
   const pts = rows.filter((r) => r.timestamp >= begin + 7 * 3_600_000 && r.timestamp <= begin + 18.5 * 3_600_000 && nonnegative(r.generationPower) != null);
   const events = [];
   for (let i = 2; i < pts.length; i++) {
     const before = Math.max(pts[i - 1].generationPower, pts[i - 2].generationPower);
     const drop = before - pts[i].generationPower;
-    if (drop >= 0.7 && pts[i].generationPower <= before * 0.6 && pts[i].timestamp - pts[i - 1].timestamp <= 600_000) {
+    if (drop >= minDrop && pts[i].generationPower <= before * 0.6 && pts[i].timestamp - pts[i - 1].timestamp <= 600_000) {
       const volt = Math.max(nonnegative(pts[i - 1].RVolt) || 0, nonnegative(pts[i - 2].RVolt) || 0);
       const rv = nonnegative(pts[i].RVolt);
-      const ev = { ts: pts[i].timestamp, size: drop, volt, voltKnown: volt > 0, outage: rv != null && rv < 50, linked: volt >= gWarn };
+      const vB = mean([pts[i - 1], pts[i - 2]].map((r) => nonnegative(r.pv1Volt)).filter((v) => v > 0));
+      const vA = nonnegative(pts[i].pv1Volt);
+      const iB = mean([pts[i - 1], pts[i - 2]].map((r) => nonnegative(r.pv1Current)).filter((v) => v > 0));
+      const iA = nonnegative(pts[i].pv1Current);
+      const haveDc = vB != null && vA != null && iB != null && iA != null && vA > 0;
+      const dV = haveDc ? vA / vB - 1 : null;
+      const iDrop = haveDc ? 1 - iA / iB : null;
+      const outage = rv != null && rv < 50;
+      let cls = 'unknown';
+      if (outage) cls = 'outage';
+      else if (pts[i].generationPower < 0.05 && rv != null && rv > 180 && volt >= gMax - 2) cls = 'trip';
+      else if (haveDc && dV >= 0.03 && iDrop >= 0.3 && volt >= gWarn) cls = 'trim';
+      else if (haveDc && dV < 0.03 && iDrop >= 0.3) cls = 'cloud';
+      // Without DC readings the grid can only be suspected when the voltage is right at the limit.
+      const linked = cls === 'trim' || cls === 'trip' || (cls === 'unknown' && volt >= gMax - 2);
+      // Energy lost: whole event, from the drop until output is back above 85% of what it was.
+      let lost = 0;
+      for (let j = i; j < pts.length && pts[j].timestamp - pts[i].timestamp <= 20 * 60_000 && pts[j].generationPower < before * 0.85; j++) {
+        const dt = Math.min(10 * 60_000, (pts[j + 1]?.timestamp ?? pts[j].timestamp + 300_000) - pts[j].timestamp) / 3_600_000;
+        lost += (before - pts[j].generationPower) * dt;
+      }
+      const ev = { ts: pts[i].timestamp, size: drop, volt, voltKnown: volt > 0, outage, cls, linked, signature: cls === 'trim' || cls === 'cloud', lost: lost || (drop * 5) / 60, before, after: pts[i].generationPower, dV, iDrop };
       const last = events.at(-1);
       if (last && pts[i].timestamp - last.ts < 30 * 60_000) { if (drop > last.size) Object.assign(last, ev); } else events.push(ev);
     }
   }
   return events;
+}
+
+// Several consecutive samples on a flat ceiling at the inverter rating: a single reading touching the rating is not clipping.
+export function clippedRun(rows, from, to, rated) {
+  if (!(rated > 0)) return null;
+  const pts = rows.filter((r) => r.timestamp >= from && r.timestamp < to && nonnegative(r.generationPower) != null);
+  let run = []; let best = [];
+  for (const r of pts) {
+    if (r.generationPower >= rated * 0.95 && (!run.length || r.generationPower >= run[0] * 0.98)) run.push(r.generationPower);
+    else { if (run.length > best.length) best = run; run = r.generationPower >= rated * 0.95 ? [r.generationPower] : []; }
+  }
+  if (run.length > best.length) best = run;
+  return best.length >= 3 ? { samples: best.length, peak: Math.max(...best) } : null;
 }
 
 export function diagnoseElectrical({ rows, begin, device, account, weather, faults = [], profile }) {
@@ -36,6 +74,16 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
   const kwp = Number(account.dcCapacityKwp) || null;
   const rated = Number(device?.detail?.capacity) || null;
 
+  const interruptions = faults.filter((e) => e && (e.code || e.message));
+  // Each logged fault belongs to one area, by what the message is about, and is shown once.
+  const family = (e) => { const m = `${e.message || ''} ${e.code || ''}`;
+    if (/(dc bus|bus|relay|dsp|fan|over ?temp|temperature|hardware|inverter)/i.test(m)) return 'Inverter';
+    if (/isolat|insulat|ground|earth|arc|pv|string/i.test(m)) return 'Panels';
+    if (/(grid|mains|utility|island|freq(uency)?|volt(age)?|ac)/i.test(m)) return 'Grid';
+    return 'Inverter'; };
+  const faultsBy = { Grid: [], Panels: [], Inverter: [] };
+  interruptions.forEach((e) => faultsBy[family(e)].push(e));
+  const faultNote = (list, tail) => `FoxCloud logged ${list.length} fault${list.length > 1 ? 's' : ''}: ${list.slice(0, 2).map((e) => e.message || e.code).join(', ')}. ${tail}`;
   // ---------------- Panels (DC side)
   const strings = [1, 2, 3, 4].filter((n) => day.some((r) => nonnegative(r[`pv${n}Volt`]) > 0));
   const mapped = (account.siteMeta?.mappedInputs || []).map((s) => Number(String(s).replace(/\D/g, ''))).filter(Boolean);
@@ -59,11 +107,12 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     const vmin = volts.length ? Math.min(...volts) : null;
     const vmax = volts.length ? Math.max(...volts) : null;
     panels = {
-      tone: share != null && share < 0.5 && (weather?.peakWm2 ?? 0) >= 600 ? 'watch' : 'good',
+      tone: share != null && (weather?.peakWm2 ?? 0) >= 600 && share / (weather.peakWm2 / 1000) < 0.6 ? 'watch' : 'good',
       title: share != null ? `Panels delivered up to ${Math.round(share * 100)}% of their rating` : 'Panels are delivering',
       detail: `Peak DC power ${r1(peakDc, 2)} kW at ${hhmm(peakDcAt)}${kwp ? ` from a ${r1(kwp, 2)} kWp array` : ''}. ${vmin ? `String PV1 voltage stayed between ${Math.round(vmin)} and ${Math.round(vmax)} V while producing. ` : ''}A healthy array reaches roughly 70 to 90% of its rating at midday on a clear day, so a much lower peak under bright sun points to shade, dirt or mismatched panels.`,
     };
   }
+  if (faultsBy.Panels.length) panels = { ...panels, tone: 'issue', faults: true, title: `${faultsBy.Panels.length} panel-side fault${faultsBy.Panels.length > 1 ? 's' : ''} logged`, detail: `${faultNote(faultsBy.Panels, 'Isolation or string faults mean current is leaking or a string is unsafe: have the array inspected.')} ${panels.detail}` };
   out.push({ area: 'Panels', ...panels });
 
   // ---------------- Inverter
@@ -74,16 +123,18 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
   const temps = day.map((r) => nonnegative(r.invTemperation)).filter((v) => v != null);
   const peakT = temps.length ? Math.max(...temps) : null;
   const peakAc = Math.max(...prod.map((r) => r.generationPower));
+  const clip = clippedRun(day, begin, begin + DAY, rated);
   let inv;
   if (avgEff != null && avgEff < 0.9) {
     inv = { tone: 'watch', title: `Inverter converts at ${Math.round(avgEff * 100)}%`, detail: `Healthy inverters turn 95 to 98% of DC into AC. Yours loses more, which is usually heat or running outside its best voltage range.` };
   } else if (hot.length >= 6 && cool.length >= 6 && mean(cool.map((x) => x.e)) - mean(hot.map((x) => x.e)) > 0.02) {
     inv = { tone: 'watch', title: 'Efficiency drops when the inverter is hot', detail: `Conversion is ${Math.round(mean(cool.map((x) => x.e)) * 100)}% when cool and ${Math.round(mean(hot.map((x) => x.e)) * 100)}% above 62 °C${peakT != null ? ` (peak ${Math.round(peakT)} °C)` : ''}. Shade the unit and keep its vents clear.` };
-  } else if (rated && peakAc >= rated * 0.95) {
-    inv = { tone: 'watch', title: 'Inverter hit its power limit', detail: `Output reached ${r1(peakAc, 2)} kW of a ${rated} kW rating, so extra sun was clipped. Fine occasionally; frequent clipping means the array outgrew the inverter.` };
+  } else if (clip) {
+    inv = { tone: 'watch', title: 'Inverter held at its power limit', detail: `Output sat flat near ${r1(clip.peak, 2)} kW of a ${rated} kW rating for ${clip.samples} readings in a row, so extra sun was clipped. Fine occasionally; frequent clipping means the array outgrew the inverter.` };
   } else {
     inv = { tone: 'good', title: avgEff != null ? `Inverter converts at ${Math.round(avgEff * 100)}%` : 'Inverter behaving normally', detail: `Conversion stays ${avgEff != null ? 'near ' + Math.round(avgEff * 100) + '%' : 'steady'} ${peakT != null ? ` and the casing peaked at ${Math.round(peakT)} °C` : ''}${rated ? `, with ${r1(peakAc, 2)} of ${rated} kW used at best` : ''}. Nothing points at the inverter.` };
   }
+  if (faultsBy.Inverter.length) inv = { ...inv, tone: 'issue', faults: true, title: `${faultsBy.Inverter.length} inverter fault${faultsBy.Inverter.length > 1 ? 's' : ''} logged`, detail: `${faultNote(faultsBy.Inverter, 'An inverter code needs a look: read it on the display or ask the installer.')} ${inv.detail}` };
   out.push({ area: 'Inverter', ...inv });
 
   // ---------------- Grid
@@ -91,17 +142,17 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
   const vmaxGrid = gv.length ? Math.max(...gv.map((x) => x.v)) : null;
   const high = gv.filter((x) => x.v >= gWarn);
   const fs = gv.map((x) => x.f).filter((x) => x > 0);
-  const interruptions = faults.filter((e) => e && (e.code || e.message));
-  const allDips = dips(rows, begin, gWarn);
+  const minDrop = Math.max(0.3, 0.15 * (Number(account.dcCapacityKwp) || 0));
+  const allDips = dips(rows, begin, gWarn, gMax, minDrop);
   const gridDips = allDips.filter((e) => e.linked && !e.outage);
-  const lostKwh = gridDips.reduce((t, e) => t + (e.size * 5) / 60, 0);
+  const lostKwh = gridDips.reduce((t, e) => t + e.lost, 0);
   let grid;
   if (gridDips.length >= 2) {
     const pk = Math.max(...gridDips.map((e) => e.volt));
     grid = {
       tone: pk >= gMax - 2 && (gridDips.length >= 6 || lostKwh >= 0.5) ? 'issue' : 'watch',
-      title: `High grid voltage is cutting your output (${gridDips.length} times)`,
-      detail: `${gridDips.length} sudden drops ${when} came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). The inverter trims power to push voltage back down, so this looks like the grid rather than your panels, and a plant on the same feeder dipping at the same minutes would confirm it. Roughly ${r1(lostKwh, 1)} kWh lost ${when}. If it keeps happening, report it to the electricity board.`,
+      title: gridDips.some((e) => e.signature || e.cls === 'trip') ? `High grid voltage is cutting your output (${gridDips.length} times)` : `Output dropped ${gridDips.length} times while grid voltage was high`,
+      detail: `${gridDips.length} sudden drops ${when} came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). The inverter trims power to push voltage back down, ${gridDips.every((e) => e.cls === 'trim' || e.cls === 'trip') ? 'The string voltage rose while its current fell each time, the signature of the inverter backing off, not of a cloud.' : gridDips.some((e) => e.cls === 'trim' || e.cls === 'trip') ? 'In some of them the string voltage rose while its current fell, which fits the inverter backing off.' : 'The string readings could not confirm the cause, so the grid is only a suspect.'} A plant on the same feeder dipping at the same minutes would add evidence. Roughly ${r1(lostKwh, 1)} kWh lost ${when}. If it keeps happening, report it to the electricity board.`,
     };
   } else if (high.length) {
     const effHigh = mean(eff.filter((x) => x.v >= gWarn).map((x) => x.e));
@@ -110,34 +161,35 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     grid = {
       tone: vmaxGrid >= gMax ? 'issue' : 'watch',
       title: `Grid voltage reached ${Math.round(vmaxGrid)} V`,
-      detail: `${high.length} readings were at or above ${gWarn} V (limit about ${gMax} V, nominal ${gNom} V). ${limited ? `Conversion fell from ${Math.round(effLow * 100)}% to ${Math.round(effHigh * 100)}% in those moments, so the inverter is likely trimming output. ` : effHigh != null && effLow != null ? 'Conversion did not visibly drop in those moments. ' : 'There is not enough data to tell whether output suffered. '}High midday voltage is a feeder issue: if it keeps costing energy, report it to the electricity board.`,
+      detail: `${high.length} readings were at or above ${gWarn} V (limit about ${gMax} V, nominal ${gNom} V). ${limited ? `Conversion fell from ${Math.round(effLow * 100)}% to ${Math.round(effHigh * 100)}% in those moments, so the inverter is likely trimming output. ` : effHigh != null && effLow != null ? 'Conversion did not visibly drop in those moments. ' : 'There is not enough data to tell whether output suffered. '}High midday voltage is set mostly by the grid around you, not by this plant: if it starts costing energy, report it to the electricity board.`,
     };
   } else {
     grid = !gv.length ? { tone: 'info', title: 'No grid readings for this day', detail: 'The inverter reported no grid voltage, so the grid cannot be checked.' } : { tone: 'good', title: vmaxGrid ? `Grid steady at ${Math.round(Math.min(...gv.map((x) => x.v)))} to ${Math.round(vmaxGrid)} V` : 'Grid readings normal', detail: `${fs.length ? `Frequency held between ${r1(Math.min(...fs), 2)} and ${r1(Math.max(...fs), 2)} Hz. ` : ''}Voltage stayed under the ${gWarn} V warning level, so the grid is not limiting your output.` };
   }
-  if (interruptions.length) {
-    const note = `FoxCloud also logged ${interruptions.length} fault${interruptions.length > 1 ? 's' : ''}: ${interruptions.slice(0, 2).map((e) => e.message || e.code).join(', ')}. A grid fault stops the inverter without any plant defect; an inverter code needs a look.`;
-    grid = grid.tone === 'good' ? { tone: 'issue', title: `${interruptions.length} fault${interruptions.length > 1 ? 's' : ''} logged`, detail: note } : { ...grid, tone: 'issue', detail: `${grid.detail} ${note}` };
+  if (faultsBy.Grid.length) {
+    const note = faultNote(faultsBy.Grid, 'A grid fault stops the inverter without any plant defect.');
+    grid = grid.tone === 'good' || grid.tone === 'info' ? { tone: 'issue', title: `${faultsBy.Grid.length} grid fault${faultsBy.Grid.length > 1 ? 's' : ''} logged`, detail: note, faults: true } : { ...grid, tone: 'issue', detail: `${grid.detail} ${note}`, faults: true };
   }
   out.push({ area: 'Grid', ...grid });
 
   // ---------------- Shading: the same sudden dip at the same clock time on several days
   // 'Not the grid' is only a finding when the grid voltage was actually recorded at that moment.
-  const shadeOnly = (list) => list.filter((e) => !e.linked && !e.outage && e.voltKnown);
+  const shadeOnly = (list) => list.filter((e) => !e.linked && !e.outage && (e.cls === 'cloud' || (e.cls === 'unknown' && e.voltKnown)));
   const todayDips = shadeOnly(allDips);
-  const others = [1, 2].map((n) => shadeOnly(dips(rows, begin - n * DAY, gWarn)).map((e) => e.ts + n * DAY));
+  const others = [1, 2].map((n) => shadeOnly(dips(rows, begin - n * DAY, gWarn, gMax, minDrop)).map((e) => e.ts + n * DAY));
   const repeats = todayDips.map((e) => ({ ...e, days: 1 + others.filter((list) => list.some((t) => Math.abs(t - e.ts) <= 20 * 60_000)).length })).filter((e) => e.days >= 2);
   const haveHistory = others.filter((_, i) => rows.some((r) => r.timestamp >= begin - (i + 1) * DAY && r.timestamp < begin - i * DAY)).length;
   let shade;
   if (repeats.length) {
     const top = [...repeats].sort((a, b) => b.days - a.days || b.size - a.size)[0];
-    shade = { tone: 'watch', title: `Repeating dip around ${hhmm(top.ts)}`, detail: `Output fell by ${r1(top.size, 1)} kW at about ${hhmm(top.ts)} on ${top.days} of the last ${haveHistory + 1} days. The grid voltage was normal at those moments, so grid trimming is ruled out. Clouds do not keep time, so look at the roof around then for a fixed shadow (tree, wall, tank, neighbour).` };
+    shade = { tone: 'watch', title: `Repeating dip around ${hhmm(top.ts)}`, detail: `Output fell by ${r1(top.size, 1)} kW at about ${hhmm(top.ts)} on ${top.days} of the last ${haveHistory + 1} days. ${top.cls === 'cloud' ? 'The string voltage stayed flat while its current fell, which is lost sunlight, not the inverter backing off.' : 'The grid voltage was below the warning level just before, so grid trimming is unlikely.'} Clouds do not keep time, so look at the roof around then for a fixed shadow (tree, wall, tank, neighbour).` };
   } else if (haveHistory >= 2) {
-    shade = { tone: 'good', title: 'No repeating shadow pattern', detail: `Sudden dips${todayDips.length ? ` (${todayDips.length} ${when})` : ''} that were not caused by the grid did not recur at the same time on previous days, which is what passing clouds look like. A fixed shadow would repeat daily.` };
+    shade = { tone: 'info', title: 'No repeating sudden dip', detail: `Sudden dips${todayDips.length ? ` (${todayDips.length} ${when})` : ''} that were not caused by the grid did not recur at the same time on previous days, which is what passing clouds look like. A fixed shadow would repeat daily.` };
   } else {
     shade = { tone: 'info', title: 'Need another day to check shading', detail: 'Shade shows up as the same dip at the same clock time on several days. At least two earlier days are needed to tell, and they are not loaded for this date.' };
   }
   out.push({ area: 'Shading', ...shade });
+  out.events = allDips;
   out.curtail = { count: allDips.length, linked: gridDips.length, lostKwh, peakV: gridDips.length ? Math.max(...gridDips.map((e) => e.volt)) : null };
   return out;
 }

@@ -15,7 +15,13 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
     const t = a.totals || {};
     const now = num(t.generationPower); const today = num(t.todayGeneration); const kwp = num(a.dcCapacityKwp);
     const online = (a.devices || []).some((d) => d.status === 1);
-    return { a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
+    const faults = num(t.faultCount) ?? 0;
+    const lu = String(a.devices?.[0]?.lastUpdateTime || '');
+    const lastTs = Date.parse(lu.replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(lu) ? '' : '+05:30'));
+    const stale = Number.isFinite(lastTs) && Date.now() - lastTs > 30 * 60_000;
+    const hourIst = new Date(Date.now() + 19_800_000).getUTCHours();
+    const flag = faults > 0 ? `${faults} fault${faults === 1 ? '' : 's'}` : hourIst >= 9 && hourIst < 16 && (!online || stale) ? 'No data in daylight' : null;
+    return { flag, a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
   });
   const totalNow = rows.reduce((s, r) => s + (r.now || 0), 0);
   const totalToday = rows.reduce((s, r) => s + (r.today || 0), 0);
@@ -31,11 +37,12 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
         <div key={label} className="pd-fleet-group">
           {rows.some((r) => r.a.canEdit === false) && <h3>{label}</h3>}
           <ul>
-            {list.map(({ a, now, today, kwp, online, share, yieldKwp }) => (
+            {list.map(({ a, now, today, kwp, online, share, yieldKwp, flag }) => (
               <li key={a.id}>
                 <button type="button" aria-pressed={a.id === selectedId} onClick={() => onSelect(a.id)}>
                   <span className="pd-fleet-name"><i data-on={online} aria-hidden="true" />{a.name}</span>
                   <strong>{fmt(now, 2)}<em>kW</em></strong>
+                  {flag && <span className="pd-flag">{flag}</span>}
                   <span className="pd-fbar"><i style={{ width: `${Math.max(2, share ?? 0)}%` }} /></span>
                   <span className="pd-fleet-foot"><b>{fmt(today, 1)}</b> kWh today{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} /kWp` : ''}</span>
                 </button>

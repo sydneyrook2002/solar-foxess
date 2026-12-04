@@ -1,5 +1,6 @@
 // Turns raw telemetry, weather model and cleaning stats into a short ranked list of findings.
 // Each finding carries a plain-language explanation (learn) so the page teaches as well as reports.
+import { clippedRun } from './electricalDiagnosis.js';
 import { MIN_AFTER_DAYS } from './soilingEvidence.js';
 const pct = (v) => `${Math.round(v)}%`;
 const kwh = (v) => `${v.toFixed(1)} kWh`;
@@ -116,7 +117,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
       body: `Before the wash on ${pw.date} it made ${pct(pw.beforePct)} of your per-kWp output day after day (steady within ±${pw.noisePct.toFixed(1)}%). Since then it is ${pct(pw.jumpPct)} higher against yours. That gap is consistent with the dust it removed.`,
       learn: {
         what: `Two plants close enough to share a sky should keep the same ratio from day to day. ${pw.plant} kept a steady ratio against yours for ${pw.beforeDays} days, then jumped by ${pct(pw.jumpPct)} after its wash. That jump is measured, not modelled.`,
-        why: 'No other change was logged for that plant besides the wash, so the jump is consistent with the energy dust was costing it. The two plants face different directions, which keeps the comparison approximate.',
+        why: 'No other change was logged for that plant besides the wash, so the jump is consistent with the energy dust was costing it. Roof direction and local sky can differ between the two plants, so the comparison is approximate.',
         action: pw.afterDays < 3 ? `Only ${pw.afterDays} day since the wash, so treat the number as preliminary. Wash yours and log it: your own before and after will confirm it.` : 'Wash yours and log it: your own before and after will confirm the gain.',
       },
     });
@@ -155,8 +156,8 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     const direction = siteFacing ? `Right now the array is set as: ${siteFacing}.` : 'The array direction is not set.';
     if (worst.vsExpectedPct < 85) {
       out.push({
-        key: 'tod', tone: 'watch', rank: 1, title: `${worst.label} produced only ${pct(worst.vsExpectedPct)} of expected`,
-        body: `${worst.label} (${worst.window}) delivered ${pct(worst.vsExpectedPct)} of what the model predicted, while ${best.label.toLowerCase()} reached ${pct(best.vsExpectedPct)}. A dip at one time of day usually means shade.`,
+        key: 'tod', tone: 'info', rank: 1, title: `${worst.label} produced only ${pct(worst.vsExpectedPct)} of expected`,
+        body: `${worst.label} (${worst.window}) delivered ${pct(worst.vsExpectedPct)} of what the model predicted, while ${best.label.toLowerCase()} reached ${pct(best.vsExpectedPct)}. One day is not proof: a dip that repeats at the same time on several days is what points to shade.`,
         learn: {
           what: `We split the day into morning, midday and afternoon and compared real output with the model in each part. ${worst.label} was the weak one: ${f2(worst.actualAvgKw)} kW real against ${f2(worst.expectedAvgKw)} kW expected.`,
           why: 'If it happens day after day at the same hours, something is blocking the sun then: a tree, a building, a water tank, or a neighbouring roof. Shade on even one panel can pull down a whole string, so the loss is bigger than the shaded area.',
@@ -213,10 +214,12 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
 
   const rated = Number(device?.detail?.capacity);
   const peak = rows?.length ? rows.filter((r) => (isToday || !date ? r.timestamp > Date.now() - 36 * 3_600_000 : r.timestamp >= Date.parse(`${date}T00:00:00+05:30`) && r.timestamp < Date.parse(`${date}T00:00:00+05:30`) + 86_400_000)).reduce((m, r) => Math.max(m, r.generationPower || 0), 0) : 0;
-  if (rated > 0 && peak >= rated * 0.95) {
+  const dayStart = date ? Date.parse(`${date}T00:00:00+05:30`) : null;
+  const clip = clippedRun(rows || [], dayStart ?? Date.now() - 24 * 3_600_000, (dayStart ?? Date.now() - 24 * 3_600_000) + 86_400_000, rated);
+  if (clip) {
     out.push({
       key: 'clip', tone: 'watch', rank: 3, title: 'Inverter reached its limit',
-      body: `Output touched ${peak.toFixed(2)} kW, the inverter's ${rated} kW rating. Extra sun above that is wasted.`,
+      body: `Output stayed flat near ${clip.peak.toFixed(2)} kW, the inverter's ${rated} kW rating, for ${clip.samples} readings in a row. Extra sun above that is wasted.`,
       learn: {
         what: 'An inverter can only push out its rated power. If the panels could give more, the inverter holds the output flat. That flat top is called clipping.',
         why: 'Occasional clipping on the sunniest hour is normal and cheap. Frequent clipping means the array is larger than the inverter suits.',
@@ -231,7 +234,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
   }
   if (isToday && Number(t.invTemp) >= 70) out.push({ key: 'temp', tone: 'watch', rank: 2, title: `Inverter running hot (${Math.round(t.invTemp)}°C)`, body: 'Sustained heat reduces output. Check ventilation and direct sun on the unit.',
     learn: { what: 'Inverters protect themselves by cutting power when they get too hot.', why: 'Heat usually comes from poor ventilation, direct afternoon sun on the casing, or dust on the cooling fins.', action: 'Give it shade and airflow. If it keeps happening, ask an installer to check the fan and fins.' } });
-  if (isToday && Number(t.rVolt) > (profile?.gridMax ?? 253) - 3) out.push({ key: 'volt', tone: 'issue', rank: 0, title: `Grid voltage high (${Math.round(t.rVolt)} V)`, body: 'The inverter may curtail or trip above its voltage limit.',
+  if (isToday && Number(t.rVolt) > (profile?.gridMax ?? 253) - 3) out.push({ key: 'volt', tone: 'watch', rank: 0, title: `Grid voltage high (${Math.round(t.rVolt)} V)`, body: 'The inverter may curtail or trip above its voltage limit.',
     learn: { what: `Your inverter must stay below the grid voltage limit (about ${profile?.gridMax ?? 253} V here). Above it, the inverter reduces power or switches off to protect the grid.`, why: 'High voltage at midday is common when many neighbours export at once.', action: 'If output drops while voltage is high, tell your electricity board; an installer can also adjust cable size or tap settings.' } });
   if (isToday && Number(t.faultCount) > 0) out.push({ key: 'fault', tone: 'issue', rank: 0, title: `${t.faultCount} active fault${t.faultCount > 1 ? 's' : ''}`, body: 'Open the inverter app for the fault code.',
     learn: { what: 'The inverter has reported a fault to FoxCloud.', why: 'Faults can be grid problems (voltage, frequency), insulation or hardware issues.', action: 'Note the fault code and time, then contact your installer if it repeats.' } });
@@ -244,10 +247,13 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
 
 const f2 = (v) => (v == null ? '–' : Number(v).toFixed(2));
 
-export function verdict(insights) {
+export function verdict(insights, diagnosis = []) {
+  // The header must agree with the 'Where to look' card, so the electrical diagnosis counts too.
+  const dTone = (diagnosis || []).some((d) => d.tone === 'issue') ? 'issue' : (diagnosis || []).some((d) => d.tone === 'watch') ? 'watch' : null;
+  if (dTone === 'issue') return { tone: 'issue', text: 'Needs attention' };
   // Nothing to judge is not the same as running well.
   if (!insights.some((i) => ['good', 'watch', 'issue'].includes(i.tone))) return { tone: 'info', text: 'Not enough data yet' };
   if (insights.some((i) => i.tone === 'issue')) return { tone: 'issue', text: 'Needs attention' };
-  if (insights.some((i) => i.tone === 'watch')) return { tone: 'watch', text: 'Worth a look' };
+  if (dTone === 'watch' || insights.some((i) => i.tone === 'watch')) return { tone: 'watch', text: 'Worth a look' };
   return { tone: 'good', text: 'Running well' };
 }

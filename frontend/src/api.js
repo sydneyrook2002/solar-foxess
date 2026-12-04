@@ -1,5 +1,6 @@
 const GET_CACHE = new Map(); // url -> { at, ttl, value } for finished responses
 const GET_FLIGHT = new Map(); // url -> promise for requests still running
+let generation = 0; // bumped by every write, so a read that started before it never refills the cache with old data
 
 async function rawFetchJson(url, options = {}) {
   const res = await fetch(url, { credentials: 'same-origin', ...options });
@@ -7,7 +8,8 @@ async function rawFetchJson(url, options = {}) {
     let message = `Request failed with status ${res.status}`;
     try {
       const err = await res.json();
-      if (err.detail) message = err.detail;
+      if (typeof err.detail === 'string' && err.detail) message = err.detail;
+      else if (Array.isArray(err.detail) && err.detail[0]?.msg) message = String(err.detail[0].msg);
     } catch {
       // ignore non-JSON error body
     }
@@ -26,16 +28,19 @@ async function rawFetchJson(url, options = {}) {
 function fetchJson(url, options = {}, ttl = 30_000) {
   const isGet = !options.method || options.method === 'GET';
   if (!isGet) {
+    generation += 1;
     GET_CACHE.clear();
+    GET_FLIGHT.clear();
     return rawFetchJson(url, options);
   }
   if (url.includes('refresh=true') || ttl === 0) return rawFetchJson(url, options);
   const hit = GET_CACHE.get(url);
   if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.value);
   if (GET_FLIGHT.has(url)) return GET_FLIGHT.get(url);
+  const started = generation;
   const pending = rawFetchJson(url, options)
-    .then((value) => { GET_CACHE.set(url, { at: Date.now(), ttl, value }); return value; })
-    .finally(() => GET_FLIGHT.delete(url));
+    .then((value) => { if (started === generation) GET_CACHE.set(url, { at: Date.now(), ttl, value }); return value; })
+    .finally(() => { if (GET_FLIGHT.get(url) === pending) GET_FLIGHT.delete(url); });
   GET_FLIGHT.set(url, pending);
   return pending;
 }
