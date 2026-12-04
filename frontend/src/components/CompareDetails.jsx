@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, CalendarRange, CheckCircle2, FlaskConical, MousePointerClick, Scale, SearchCheck, Sparkles, Sun, Table2, Trophy, Wrench,
 } from 'lucide-react';
@@ -135,10 +135,12 @@ export function Moment({ diag, colorOf, ts, onClear }) {
   const wf = diag.waveform || [];
   const idx = useMemo(() => { let best = -1; let d = Infinity; wf.forEach((w, i) => { const x = Math.abs(w.ts - ts); if (x < d) { d = x; best = i; } }); return best; }, [wf, ts]);
   const [faults, setFaults] = useState(null);
-  useEffect(() => { setFaults(null); }, [ts]);
+  const reqId = useRef(0);
+  useEffect(() => { reqId.current += 1; setFaults(null); }, [ts]);
   if (idx < 0) return null;
   const row = wf[idx];
   const check = async () => {
+    const mine = ++reqId.current;
     setFaults('loading');
     const day = new Date(row.ts + 19_800_000).toISOString().slice(0, 10);
     const out = await Promise.all(names.map(async (n) => {
@@ -146,7 +148,7 @@ export function Moment({ diag, colorOf, ts, onClear }) {
       if (!dev?.id || !dev?.deviceSN) return [];
       try { const r = await getDeviceFaults(dev.id, dev.deviceSN, day); return (r.events || []).filter((e) => Math.abs(e.timestamp - row.ts) <= 15 * 60_000).map((e) => ({ ...e, name: n })); } catch { return []; }
     }));
-    setFaults(out.flat());
+    if (mine === reqId.current) setFaults(out.flat());
   };
   return (
     <div className="pd-moment">

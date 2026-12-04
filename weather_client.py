@@ -23,6 +23,7 @@ _geo_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _wx_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _lock = Lock()
 _last_wx_error: str | None = None
+_backoff_until: float = 0.0
 
 GEO_TTL_SECONDS = 30 * 24 * 3600
 WEATHER_TTL_SECONDS = 30 * 60
@@ -189,6 +190,7 @@ def fetch_hourly_solar_weather(
     compass_facing_deg: float | None = None,
 ) -> dict[str, Any] | None:
     """Fetch hourly GHI, optional tilted GTI, direct/diffuse radiation, cloud cover, and temp (IST)."""
+    global _last_wx_error, _backoff_until
     if latitude is not None and longitude is not None:
         geo = {
             "name": location_label or "Pinned Roof",
@@ -219,6 +221,20 @@ def fetch_hourly_solar_weather(
         hit = _wx_cache.get(cache_key)
         if hit and now - hit[0] < WEATHER_TTL_SECONDS:
             return hit[1]
+    # Shared persistent cache: finished days never change, so they are fetched once for everyone.
+    try:
+        from storage import get_weather_cache, put_weather_cache
+    except Exception:  # pragma: no cover
+        get_weather_cache = put_weather_cache = None
+    stored = get_weather_cache(cache_key) if get_weather_cache else None
+    immutable = clamped_end < today_ist
+    if stored and (immutable or time.time() - stored[1] < WEATHER_TTL_SECONDS):
+        with _lock:
+            _wx_cache[cache_key] = (now, stored[0])
+        return stored[0]
+    if now < _backoff_until:
+        # The provider just refused us: do not hammer it, serve what we have (even if old).
+        return {**stored[0], "stale": True} if stored else None
 
     # Use forecast API for recent ~60 days (includes near-real-time hourly & 15-min radiation), archive for older dates
     use_archive = (today_ist - begin_date).days > 60
@@ -256,7 +272,6 @@ def fetch_hourly_solar_weather(
     else:
         attempts.append((params, False))
 
-    global _last_wx_error
     for req_params, req_tilted in attempts:
         try:
             raw = _http_get_json(endpoint, req_params, timeout=9.0)
@@ -391,4 +406,11 @@ def fetch_hourly_solar_weather(
     if payload is not None:
         with _lock:
             _wx_cache[cache_key] = (now, payload)
-    return payload
+        if put_weather_cache:
+            put_weather_cache(cache_key, payload)
+        return payload
+    if _last_wx_error and ("429" in _last_wx_error or "limit" in _last_wx_error.lower()):
+        _backoff_until = time.monotonic() + 600
+    if stored:
+        return {**stored[0], "stale": True}
+    return None

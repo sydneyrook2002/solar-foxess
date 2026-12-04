@@ -411,6 +411,13 @@ def _initialize_storage() -> None:
             )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS cleaning_logs_ws_idx ON cleaning_logs (workspace_id, account_id, cleaned_date)")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS weather_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                fetched_at BIGINT NOT NULL
+            )
+        """)
         if mode == "sqlite":
             conn.commit()
 
@@ -1429,3 +1436,39 @@ def restore_vault_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         finally:
             conn.close()
     return res
+
+
+# ---- Sunlight data cache shared by every plant, so a rate-limited weather API never blanks the dashboard ----
+def get_weather_cache(cache_key: str) -> tuple[dict[str, Any], int] | None:
+    try:
+        init_storage()
+        ph = _placeholder(get_storage_mode())
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT payload, fetched_at FROM weather_cache WHERE cache_key = {ph}", (cache_key,))
+            row = cur.fetchone()
+        if not row:
+            return None
+        payload = row["payload"] if isinstance(row, dict) or hasattr(row, "keys") else row[0]
+        fetched = row["fetched_at"] if isinstance(row, dict) or hasattr(row, "keys") else row[1]
+        return json.loads(payload), int(fetched)
+    except Exception:
+        return None
+
+
+def put_weather_cache(cache_key: str, payload: dict[str, Any]) -> None:
+    try:
+        init_storage()
+        mode = get_storage_mode()
+        ph = _placeholder(mode)
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute(f"DELETE FROM weather_cache WHERE cache_key = {ph}", (cache_key,))
+            cur.execute(
+                f"INSERT INTO weather_cache (cache_key, payload, fetched_at) VALUES ({ph}, {ph}, {ph})",
+                (cache_key, json.dumps(payload), int(time.time())),
+            )
+            if mode == "sqlite":
+                conn.commit()
+    except Exception:
+        pass

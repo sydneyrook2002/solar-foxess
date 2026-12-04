@@ -48,6 +48,7 @@ function useDashboard(account, device, date, peerIds) {
     let attempt = 0;
     let retryTimer = null;
     const load = async () => {
+      if (!alive) return;
       const [hist, wx, wxPrev, clean, faults] = await Promise.allSettled([
         getDeviceHistory(account.id, sn, { startDate: start, endDate: date, variables: VARS }),
         getAccountWeather(account.id, { startDate: date, endDate: date }).then(resolveWeatherWithFallback),
@@ -57,14 +58,16 @@ function useDashboard(account, device, date, peerIds) {
       ]);
       if (!alive) return;
       const failed = [['history', hist], ['weather', wx], ['cleaning', clean]].filter(([, r]) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value == null)).map(([k]) => k);
-      if (failed.length && attempt < 2) { attempt += 1; retryTimer = setTimeout(load, 3000 * attempt); }
+      if (failed.length && attempt < 2) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
       const ok = (r) => (r.status === 'fulfilled' ? r.value : null);
       const rows = ok(hist) ? historyRows(ok(hist).data) : [];
       const ref = isToday ? Date.now() : solarDateWindow(date).end;
       const match = analyzePlantPeriods(rows, ref);
       const weather = ok(wx);
       const previousWeather = ok(wxPrev);
-      const cl = ok(clean);
+      const rawCl = ok(clean);
+      // Never let days after the viewed date leak into averages, trends or wash evidence.
+      const cl = rawCl ? { ...rawCl, series: (rawCl.series || []).filter((r) => r.date <= date) } : null;
       setState({
         date, failed, rows, weather, previousWeather, match,
         pacing: compareWeatherPacing(match, weather, previousWeather),
@@ -130,7 +133,7 @@ const timeAxis = (t, begin) => {
 
 const zoom = (t, { slider = true } = {}) => [
   { type: 'inside', filterMode: 'none', zoomOnMouseWheel: true, moveOnMouseMove: true, moveOnMouseWheel: false },
-  ...(slider ? [{ type: 'slider', height: 16, bottom: 2, borderColor: 'transparent', backgroundColor: `${t.line}55`, fillerColor: `${t.accent}33`, handleSize: 14, textStyle: { color: t.muted, fontSize: 10 }, brushSelect: false }] : []),
+  ...(slider ? [{ type: 'slider', height: 24, bottom: 2, borderColor: 'transparent', backgroundColor: `${t.line}55`, fillerColor: `${t.accent}33`, handleSize: 22, textStyle: { color: t.muted, fontSize: 10 }, brushSelect: false }] : []),
 ];
 const washLines = (logs, t, fmt = (d) => d) => (logs || []).map((l) => ({ xAxis: fmt((l.cleanedDate || l.cleaned_date || '').slice(0, 10)), label: { formatter: 'Washed', color: '#38bdf8', fontSize: 10 }, lineStyle: { color: '#38bdf8', type: 'solid', width: 1.5 } }));
 
@@ -217,7 +220,9 @@ function integrate(rows, date) {
   }
   return kwh;
 }
-function Hero({ account, data, date, settings }) {
+function Hero({ account, data: loaded, date, settings }) {
+  // While another date loads, drop the previous day's rows so no stale figure is shown.
+  const data = loaded.ready ? loaded : { ...loaded, rows: [], weather: null, series: [], model: null };
   const t = account.totals || {};
   const isToday = date === todayStr();
   const w = data.weather;
@@ -420,7 +425,7 @@ function PowerCard({ data, date }) {
       {model && (
         <More label="Peak, drops, voltage, temperature" defaultOpen={false}><div className="pd-findings">
           {model.peakAC && <div><span><TrendingUp size={13} aria-hidden="true" />Peak output</span><b>{f(model.peakAC.value, 2)} kW</b><small>at {hhmm(model.peakAC.row.timestamp)}</small></div>}
-          {model.largestDrop && <div data-tone="watch"><span><TriangleAlert size={13} aria-hidden="true" />Largest sudden drop</span><b>{f(model.largestDrop.acDrop, 2)} kW</b><small>at {hhmm(model.largestDrop.row.timestamp)}{model.largestDrop.dcDrop != null && model.largestDrop.dcDrop < 0.15 ? ' · panels held, so the grid side dipped' : ' · panel input fell too, likely a passing cloud'}</small></div>}
+          {model.largestDrop && <div data-tone="watch"><span><TriangleAlert size={13} aria-hidden="true" />Largest sudden drop</span><b>{f(model.largestDrop.acDrop, 2)} kW</b><small>at {hhmm(model.largestDrop.row.timestamp)}{model.largestDrop.dcDrop == null ? ' · no panel reading to tell the cause' : model.largestDrop.dcDrop < 0.15 ? ' · panels held, so the grid side dipped' : ' · panel input fell too, which fits a passing cloud'}</small></div>}
           {model.grid && <div data-tone={model.grid.peak.value >= 245 ? 'watch' : undefined}><span><Zap size={13} aria-hidden="true" />Grid voltage peak</span><b>{f(model.grid.peak.value, 0)} V</b><small>{model.grid.count} readings at or above 245 V{model.grid.peak.value >= 245 ? ' · near the inverter limit' : ''}</small></div>}
           {model.peakTemperature && <div data-tone={model.peakTemperature.value >= 70 ? 'watch' : undefined}><span><Thermometer size={13} aria-hidden="true" />Inverter peak temp</span><b>{f(model.peakTemperature.value, 0)} °C</b><small>at {hhmm(model.peakTemperature.row.timestamp)}</small></div>}
         </div></More>
@@ -537,7 +542,7 @@ function ElectricalCard({ data, date, device, account, diagnosis }) {
   const { begin } = solarDateWindow(date);
   const dayRows = useMemo(() => (data.rows || []).filter((r) => r.timestamp >= begin && r.timestamp < begin + DAY), [data.rows, begin]);
   const latest = useMemo(() => dayRows.findLast((r) => nonnegative(r.generationPower) > 0.02) || dayRows.at(-1), [dayRows]);
-  const strings = [1, 2, 3].filter((n) => dayRows.some((r) => nonnegative(r[`pv${n}Volt`]) > 0));
+  const strings = [1, 2, 3, 4].filter((n) => dayRows.some((r) => nonnegative(r[`pv${n}Volt`]) > 0));
   const hasGrid = dayRows.some((r) => nonnegative(r.RVolt) > 0);
   const hasTemp = dayRows.some((r) => nonnegative(r.invTemperation) > 0);
   const tabs = [strings.length && ['pv', 'Solar strings'], hasGrid && ['grid', 'Grid'], hasTemp && ['temp', 'Temperature']].filter(Boolean);
@@ -820,11 +825,11 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   const model = useMemo(() => {
     if (!data.ready || !data.rows?.length) return null;
     const { begin, end } = solarDateWindow(date);
-    return analyzePlantWindow(data.rows, begin, end, 245, device?.hasBattery === false);
+    return analyzePlantWindow(data.rows, begin, end, profile?.gridWarn ?? 245, device?.hasBattery === false);
   }, [data.ready, data.rows, date, device]);
   const full = useMemo(() => ({ ...data, model }), [data, model]);
   const diagnosis = useMemo(() => (data.ready ? diagnoseElectrical({ rows: data.rows || [], begin: solarDateWindow(date).begin, device, account, weather: data.weather, faults: data.faults, profile }) : null), [data, date, device, account, profile]);
-  const insights = useMemo(() => (data.ready ? buildInsights({ account, flow, device, profile, diagnosis, isToday, ...data }) : null), [data, account, flow, profile, diagnosis, isToday]);
+  const insights = useMemo(() => (data.ready ? buildInsights({ account, flow, device, profile, diagnosis, isToday, date, ...data }) : null), [data, account, flow, profile, diagnosis, isToday]);
   const v = insights ? verdict(insights) : null;
   const partsVisible = !data.ready || (data.weather?.timeOfDay || []).filter((p) => p.vsExpectedPct != null && p.samples >= 12).length >= 2;
   const rowCount = 2 + (partsVisible ? 1 : 0) + (!data.ready || data.match ? 1 : 0);

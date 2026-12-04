@@ -175,6 +175,8 @@ export async function resolveWeatherWithFallback(serverWeather) {
 
   const expectedFull = effCap && fullDayIrrad > 0 ? Math.round(effCap * fullDayIrrad * EXPECTED_PR_FACTOR * 100) / 100 : null;
 
+  const expectedSoFar = effCap && soFarIrrad > 0 ? Math.round(effCap * soFarIrrad * EXPECTED_PR_FACTOR * 100) / 100 : null;
+
   const xs = [];
   const ys = [];
   for (const item of active) {
@@ -238,10 +240,10 @@ export async function resolveWeatherWithFallback(serverWeather) {
     meanCloudPct: clouds.length ? Math.round(clouds.reduce((a, b) => a + b, 0) / clouds.length) : null,
     meanTempC: temps.length ? Math.round((temps.reduce((a, b) => a + b, 0) / temps.length) * 10) / 10 : null,
     actualAcKwh,
-    expectedAcKwh: null,
+    expectedAcKwh: expectedSoFar,
     expectedFullDayAcKwh: expectedFull,
-    actualVsExpectedPct: null,
-    performanceRatioPct: null,
+    actualVsExpectedPct: expectedSoFar && actualAcKwh != null ? Math.round((actualAcKwh / expectedSoFar) * 1000) / 10 : null,
+    performanceRatioPct: effCap && soFarIrrad > 0 && actualAcKwh != null ? Math.round((actualAcKwh / (effCap * soFarIrrad)) * 1000) / 10 : null,
     solarCorrelationR: pearsonR(xs, ys),
     hourly: wxHours,
     expectedSeries,

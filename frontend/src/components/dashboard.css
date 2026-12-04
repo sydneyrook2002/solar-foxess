@@ -390,7 +390,7 @@
 @media (max-width: 640px) {
   .pd-insights summary p { display: none; }
   .pd-insights details[open] summary p { display: block; }
-  .pd-card-title p { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+  .pd-card-title p { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
   .pd-diag details > p { padding-left: 16px; }
 }
 
@@ -573,3 +573,9 @@
 .pd-fleet-group { display: grid; gap: 8px; }
 .pd-fleet-group h3 { margin: 0; font-size: .7rem; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--solar-muted); }
 .pd-fleet header .pd-collapse { width: 34px; height: 34px; flex: none; }
+
+@media (pointer: coarse) {
+  .pd-help, .pd-collapse, .pd-fleet header .pd-collapse { min-width: 40px; min-height: 40px; }
+  .pd-seg button { min-height: 40px; }
+  .pd-legend button { min-height: 40px; }
+}

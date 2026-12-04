@@ -41,7 +41,8 @@ export function peerWashEvidence({ ownName, plants, logs }) {
     const noise = ((sd(before) ?? 0) / mean(before)) * 100;
     out.push({ plant: log.plantName, date: washDate, beforePct: mean(before) * 100, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: Math.abs(jump) >= Math.max(3, 2.5 * noise) });
   }
-  return out.sort((a, b) => Math.abs(b.jumpPct) - Math.abs(a.jumpPct))[0] || null;
+  const byJump = (a, b) => Math.abs(b.jumpPct) - Math.abs(a.jumpPct);
+  return out.filter((o) => o.clear).sort(byJump)[0] || out.sort(byJump)[0] || null;
 }
 
 // Re-shape the tracker response into rows of {date, partial, own, peer:{name: stats}}.

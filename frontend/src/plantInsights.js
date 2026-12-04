@@ -3,9 +3,10 @@
 const pct = (v) => `${Math.round(v)}%`;
 const kwh = (v) => `${v.toFixed(1)} kWh`;
 
-const MODEL_NOTE = 'The "expected" value is not a guess: it is computed from satellite-measured sunlight at your exact location, on a panel tilted and facing the way you configured, scaled by your plant\'s own calibrated efficiency (its performance ratio).';
+const MODEL_NOTE_CAL = 'The "expected" value is computed from satellite-measured sunlight at your location, on a panel tilted and facing the way you configured, scaled by your plant\'s own fitted efficiency (its performance ratio).';
+const MODEL_NOTE_DEFAULT = 'The "expected" value is computed from satellite-measured sunlight at your location, on a panel tilted and facing the way you configured, scaled by a typical efficiency of 78%. It is a rough guide until your plant\'s own efficiency is fitted.';
 
-export function buildInsights({ isToday = true, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis }) {
+export function buildInsights({ isToday = true, date, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis }) {
   const noise = Math.max(5, Math.round(soil?.model?.noise ?? 8));
   const out = [];
   const t = account.totals || {};
@@ -16,7 +17,7 @@ export function buildInsights({ isToday = true, account, flow, weather, previous
     out.push({
       key: 'curtail', tone: cu.linked >= 6 || cu.lostKwh >= 0.5 ? 'issue' : 'watch', rank: 0,
       title: `High grid voltage cut your output ${cu.linked} times`,
-      body: `Sudden drops followed grid voltage peaks of up to ${Math.round(cu.peakV)} V. About ${cu.lostKwh.toFixed(1)} kWh lost in this window. It is the grid, not your panels.`,
+      body: `Sudden drops followed grid voltage peaks of up to ${Math.round(cu.peakV)} V. About ${cu.lostKwh.toFixed(1)} kWh lost in this window. It looks like the grid rather than your panels, since the drops followed voltage peaks.`,
       learn: {
         what: 'When the grid voltage at your connection rises above the safe limit, the inverter reduces its power for a few minutes until the voltage falls back. On the output curve this looks like sudden dips even in full sun.',
         why: 'Around midday many rooftop plants on the same feeder export at once and push the local voltage up. Plants on the same feeder, even on opposite roofs, drop at the same minutes. That is the sign it is the grid and not shade or dust.',
@@ -47,7 +48,7 @@ export function buildInsights({ isToday = true, account, flow, weather, previous
       title: inside ? 'In line with the sunlight model' : dev > 0 ? `${pct(dev)} above the sunlight model` : `${pct(-dev)} below the sunlight model`,
       body: `${kwh(weather.actualAcKwh)} ${isToday ? 'so far ' : ''}against ${kwh(weather.expectedAcKwh)} the model expects. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.`,
       learn: {
-        what: `The model turns satellite-measured sunlight at your location into expected energy, using your configured panel size, direction and tilt. Today it says ${kwh(weather.expectedAcKwh)}; the plant made ${kwh(weather.actualAcKwh)}. ${MODEL_NOTE}`,
+        what: `The model turns satellite-measured sunlight at your location into expected energy, using your configured panel size, direction and tilt. Today it says ${kwh(weather.expectedAcKwh)}; the plant made ${kwh(weather.actualAcKwh)}. ${weather?.calibration?.status && !['browser-fallback', 'default'].includes(weather.calibration.status) ? MODEL_NOTE_CAL : MODEL_NOTE_DEFAULT}`,
         why: inside ? `The difference is smaller than this plant's normal day-to-day swing (about ±${noise}%), so it carries no signal either way.`
           : dev > 0 ? 'Above the model usually means the model is conservative here: satellite sunlight is averaged over an area and an hour, and it misses short bright spells when sun breaks through cloud edges. It is not evidence of anything wrong.'
             : 'Well below the model can mean shade, dust, a limiting inverter or a fault, but it can also be a satellite timing error. Treat it as a prompt to look at the checks in Electrical health, not as proof.',
@@ -89,8 +90,8 @@ export function buildInsights({ isToday = true, account, flow, weather, previous
       title: ow.clear && ow.jumpPct >= 3 ? `Your wash on ${ow.date} lifted you about ${pct(ow.jumpPct)} against ${ow.peer}` : `No clear change yet since the ${ow.date} wash`,
       body: `Per kWp you made a steady share of ${ow.peer}'s output before the wash (within ±${ow.noisePct.toFixed(1)}% over ${ow.beforeDays} days). Over ${ow.afterDays} full day${ow.afterDays > 1 ? 's' : ''} since, it is ${ow.jumpPct >= 0 ? '+' : ''}${pct(ow.jumpPct)}.`,
       learn: {
-        what: `${ow.peer} sits under the same sky, so dividing your output by theirs cancels the weather. A measured jump after your wash is the energy dust was costing you.`,
-        why: ow.clear ? 'Nothing else changed for your plant except clean glass, so the jump is the wash.' : `The change is inside the normal day-to-day wobble (about ±${ow.noisePct.toFixed(1)}%).`,
+        what: `${ow.peer} sits under the same sky, so dividing your output by theirs cancels the weather. A measured jump after your wash is consistent with the energy dust was costing you.`,
+        why: ow.clear ? 'Nothing else changed for your plant except clean glass, so the jump most likely comes from the wash.' : `The change is inside the normal day-to-day wobble (about ±${ow.noisePct.toFixed(1)}%).`,
         action: ow.afterDays < 3 ? 'Check again in a few days: the figure firms up as more clear days arrive.' : 'No action needed.',
       },
     });
@@ -99,10 +100,10 @@ export function buildInsights({ isToday = true, account, flow, weather, previous
     out.push({
       key: 'wash', tone: pw.jumpPct >= 8 ? 'issue' : 'watch', rank: 0,
       title: `${pw.plant}'s wash lifted it ${pct(pw.jumpPct)} above yours`,
-      body: `Before the wash on ${pw.date} it made ${pct(pw.beforePct)} of your per-kWp output day after day (steady within ±${pw.noisePct.toFixed(1)}%). Since then it is ${pct(pw.jumpPct)} higher against yours. That gap is the dust it removed.`,
+      body: `Before the wash on ${pw.date} it made ${pct(pw.beforePct)} of your per-kWp output day after day (steady within ±${pw.noisePct.toFixed(1)}%). Since then it is ${pct(pw.jumpPct)} higher against yours. That gap is consistent with the dust it removed.`,
       learn: {
         what: `Two plants under the same sky should keep the same ratio from day to day. ${pw.plant} kept a steady ratio against yours for ${pw.beforeDays} days, then jumped by ${pct(pw.jumpPct)} after its wash. That jump is measured, not modelled.`,
-        why: 'Nothing else changed for that plant except clean glass, so the jump is the energy dust was costing it. Plants in the same area collect dust at a similar rate, so yours has probably lost a similar share. The two plants face different directions, which keeps the comparison approximate.',
+        why: 'Nothing else changed for that plant except clean glass, so the jump is consistent with the energy dust was costing it. The two plants face different directions, which keeps the comparison approximate.',
         action: pw.afterDays < 3 ? `Only ${pw.afterDays} day since the wash, so treat the number as preliminary. Wash yours and log it: your own before and after will confirm it.` : 'Wash yours and log it: your own before and after will confirm the gain.',
       },
     });
@@ -123,12 +124,12 @@ export function buildInsights({ isToday = true, account, flow, weather, previous
       key: 'panels', tone: t2, rank: t2 === 'issue' ? 0 : t2 === 'watch' ? 2 : 6,
       title: m.verdict === 'likely' ? 'Dust is likely costing you energy' : m.verdict === 'possible' ? 'Possible dust build-up, cannot confirm' : m.verdict === 'none' ? 'No sign of dust yet' : 'Too early to judge dust',
       body: m.verdict === 'insufficient' ? `Only ${m.days} usable days so far. Dust shows as a slow slide over weeks.`
-        : `Recent performance is ${pct(m.recent)} against ${pct(m.best)} on your best days, a ${pct(m.gap)}-point gap. This plant's daily figure swings about ±${pct(m.noise)} on its own.`,
+        : `Recent performance is ${pct(m.recent)} against ${pct(m.best)} on your best days, a ${Math.round(m.gap)}-point gap. This plant's daily figure swings about ±${Math.round(m.noise)}% on its own.`,
       learn: {
         what: 'Performance ratio (PR) is the energy your plant made divided by the energy the sunlight should have given it. Dust lowers it slowly, rain or a wash lifts it.',
-        why: m.verdict === 'none' ? `The recent gap (${pct(m.gap || 0)} points) is inside this plant's normal day-to-day swing (about ±${pct(m.noise || 0)}), so there is no evidence of dust. Absence of a signal is not proof of clean glass, because the sunlight model is only a rough baseline.`
+        why: m.verdict === 'none' ? `The recent gap (${Math.round(m.gap || 0)} points) is inside this plant's normal day-to-day swing (about ±${Math.round(m.noise || 0)}%), so there is no evidence of dust. Absence of a signal is not proof of clean glass, because the sunlight model is only a rough baseline.`
           : m.verdict === 'insufficient' ? 'We need roughly two weeks of clear and cloudy days to separate dust from weather noise.'
-            : `PR is ${pct(m.gap)} points under your best days, which is ${(m.gap / Math.max(m.noise, 1)).toFixed(1)} times this plant's normal swing. ${m.verdict === 'likely' ? 'That is large enough to suspect dust.' : 'That is suggestive but not conclusive, because the sunlight model is only a rough baseline.'}`,
+            : `PR is ${Math.round(m.gap)} points under your best days, which is ${(m.gap / Math.max(m.noise, 1)).toFixed(1)} times this plant's normal swing. ${m.verdict === 'likely' ? 'That is large enough to suspect dust.' : 'That is suggestive but not conclusive, because the sunlight model is only a rough baseline.'}`,
         action: m.verdict === 'likely' ? 'Wash the panels and log it. Your own before and after, and a neighbouring plant if you compare, will show the gain.' : 'The most reliable test is a wash: log it and watch the gap against a neighbouring plant. Panels in dry weather usually need washing every 3 to 4 weeks.',
       },
     });
@@ -183,7 +184,7 @@ export function buildInsights({ isToday = true, account, flow, weather, previous
     if (Math.abs(sum / profile.kwp - 1) > 0.05) out.push({ key: 'cap2', tone: 'watch', rank: 3, cta: 'site', title: 'Panel size does not add up', body: `${profile.panels} × ${profile.watts} W is ${sum.toFixed(2)} kWp but the plant is set to ${profile.kwp} kWp.`, learn: { what: 'Yield per kWp and expected output both scale with the array size.', why: 'If the two numbers disagree, every percentage in the app is off by the same amount.', action: 'Correct the panel count, wattage or capacity in plant settings.' } });
   }
   if (profile?.dcAcRatio && profile.kwp && profile.acKw) {
-    const o = profile.orientation?.(new Date(Date.now() + 19_800_000).toISOString().slice(0, 10));
+    const o = profile.orientation?.(date || new Date(Date.now() + 19_800_000).toISOString().slice(0, 10));
     const yr = profile.annualOrientationPct;
     out.push({
       key: 'site', tone: 'info', rank: 7,
@@ -198,7 +199,7 @@ export function buildInsights({ isToday = true, account, flow, weather, previous
   }
 
   const rated = Number(device?.detail?.capacity);
-  const peak = rows?.length ? rows.filter((r) => r.timestamp > Date.now() - 36 * 3_600_000).reduce((m, r) => Math.max(m, r.generationPower || 0), 0) : 0;
+  const peak = rows?.length ? rows.filter((r) => (isToday || !date ? r.timestamp > Date.now() - 36 * 3_600_000 : r.timestamp >= Date.parse(`${date}T00:00:00+05:30`) && r.timestamp < Date.parse(`${date}T00:00:00+05:30`) + 86_400_000)).reduce((m, r) => Math.max(m, r.generationPower || 0), 0) : 0;
   if (rated > 0 && peak >= rated * 0.95) {
     out.push({
       key: 'clip', tone: 'watch', rank: 3, title: 'Inverter reached its limit',
@@ -215,11 +216,11 @@ export function buildInsights({ isToday = true, account, flow, weather, previous
     out.push({ key: 'conv', tone: 'watch', rank: 2, title: `Inverter converting at ${pct(flow.efficiency)}`, body: 'DC to AC conversion is below the usual 94 to 98%. Check inverter temperature and ventilation.',
       learn: { what: 'The inverter turns the panels\' DC power into AC for your home. Some energy is always lost as heat.', why: 'Below about 94% the unit is losing more than normal, often because it is hot or running outside its best range.', action: 'Check airflow and direct sun on the inverter, and compare the inverter temperature trend.' } });
   }
-  if (Number(t.invTemp) >= 70) out.push({ key: 'temp', tone: 'watch', rank: 2, title: `Inverter running hot (${Math.round(t.invTemp)}°C)`, body: 'Sustained heat reduces output. Check ventilation and direct sun on the unit.',
+  if (isToday && Number(t.invTemp) >= 70) out.push({ key: 'temp', tone: 'watch', rank: 2, title: `Inverter running hot (${Math.round(t.invTemp)}°C)`, body: 'Sustained heat reduces output. Check ventilation and direct sun on the unit.',
     learn: { what: 'Inverters protect themselves by cutting power when they get too hot.', why: 'Heat usually comes from poor ventilation, direct afternoon sun on the casing, or dust on the cooling fins.', action: 'Give it shade and airflow. If it keeps happening, ask an installer to check the fan and fins.' } });
-  if (Number(t.rVolt) > (profile?.gridMax ?? 253) - 3) out.push({ key: 'volt', tone: 'issue', rank: 0, title: `Grid voltage high (${Math.round(t.rVolt)} V)`, body: 'The inverter may curtail or trip above its voltage limit.',
+  if (isToday && Number(t.rVolt) > (profile?.gridMax ?? 253) - 3) out.push({ key: 'volt', tone: 'issue', rank: 0, title: `Grid voltage high (${Math.round(t.rVolt)} V)`, body: 'The inverter may curtail or trip above its voltage limit.',
     learn: { what: `Your inverter must stay below the grid voltage limit (about ${profile?.gridMax ?? 253} V here). Above it, the inverter reduces power or switches off to protect the grid.`, why: 'High voltage at midday is common when many neighbours export at once.', action: 'If output drops while voltage is high, tell your electricity board; an installer can also adjust cable size or tap settings.' } });
-  if (Number(t.faultCount) > 0) out.push({ key: 'fault', tone: 'issue', rank: 0, title: `${t.faultCount} active fault${t.faultCount > 1 ? 's' : ''}`, body: 'Open the inverter app for the fault code.',
+  if (isToday && Number(t.faultCount) > 0) out.push({ key: 'fault', tone: 'issue', rank: 0, title: `${t.faultCount} active fault${t.faultCount > 1 ? 's' : ''}`, body: 'Open the inverter app for the fault code.',
     learn: { what: 'The inverter has reported a fault to FoxCloud.', why: 'Faults can be grid problems (voltage, frequency), insulation or hardware issues.', action: 'Note the fault code and time, then contact your installer if it repeats.' } });
   if (account.dcCapacitySource === 'foxcloud') out.push({ key: 'cap', tone: 'info', rank: 6, title: 'Panel size is unverified', body: 'Capacity comes from FoxCloud. Set the real panel count and wattage so yield and expected output are exact.', cta: 'site',
     learn: { what: 'Yield per kWp and expected output both depend on how many panels you have and their wattage.', why: 'FoxCloud\'s recorded capacity is whatever the installer typed in and is often rounded or wrong.', action: 'Enter panel count and wattage in plant settings.' } });

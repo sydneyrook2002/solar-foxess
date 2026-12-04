@@ -48,8 +48,10 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     panels = { tone: 'issue', title: `String PV${missing[0]} reported nothing ${when}`, detail: `PV${missing[0]} is assigned to panels but never produced a reading while PV${strings[0] ?? 1} did. Check that string's fuse, connectors and isolator.` };
   } else if (strings.length > 1) {
     const cur = strings.map((n) => mean(prod.map((r) => nonnegative(r[`pv${n}Current`])).filter((v) => v > 0.5)));
-    const hi = Math.max(...cur); const lo = Math.min(...cur);
-    panels = lo / hi < 0.85
+    const valid = cur.filter((v) => v != null);
+    const hi = Math.max(...valid); const lo = Math.min(...valid);
+    panels = valid.length < 2 ? { tone: 'good', title: 'Panels are delivering', detail: 'Only one string carried current, so strings cannot be compared.' }
+      : lo / hi < 0.85
       ? { tone: 'watch', title: `Strings are unbalanced (${Math.round((1 - lo / hi) * 100)}% apart)`, detail: `String ${strings[cur.indexOf(lo)]} averages ${r1(lo)} A against ${r1(hi)} A on the best string. Equal strings should match within about 10%: look for shade, dirt or a failing panel on the weak string.` }
       : { tone: 'good', title: 'Strings are balanced', detail: `${strings.length} strings carry matching current (within ${Math.round((1 - lo / hi) * 100)}%). One weak string would show here first.` };
   } else {
@@ -98,7 +100,7 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     grid = {
       tone: gridDips.length >= 6 || lostKwh >= 0.5 ? 'issue' : 'watch',
       title: `High grid voltage is cutting your output (${gridDips.length} times)`,
-      detail: `${gridDips.length} sudden drops ${when} came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). The inverter trims power to push voltage back down, so this is the grid, not your panels, and neighbours on the same feeder see it at the same minutes. Roughly ${r1(lostKwh, 1)} kWh lost ${when}. If it keeps happening, report it to the electricity board.`,
+      detail: `${gridDips.length} sudden drops ${when} came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). The inverter trims power to push voltage back down, so this looks like the grid rather than your panels, and neighbours on the same feeder see it at the same minutes. Roughly ${r1(lostKwh, 1)} kWh lost ${when}. If it keeps happening, report it to the electricity board.`,
     };
   } else if (high.length && eff.length) {
     const effHigh = mean(eff.filter((x) => x.v >= gWarn).map((x) => x.e));
@@ -112,7 +114,10 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
   } else {
     grid = { tone: 'good', title: vmaxGrid ? `Grid steady at ${Math.round(Math.min(...gv.map((x) => x.v)))} to ${Math.round(vmaxGrid)} V` : 'Grid readings normal', detail: `${fs.length ? `Frequency held between ${r1(Math.min(...fs), 2)} and ${r1(Math.max(...fs), 2)} Hz. ` : ''}Voltage stayed under the ${gWarn} V warning level, so the grid is not limiting your output.` };
   }
-  if (interruptions.length) grid = { tone: 'issue', title: `${interruptions.length} grid or inverter fault${interruptions.length > 1 ? 's' : ''} logged`, detail: `FoxCloud recorded: ${interruptions.slice(0, 2).map((e) => e.message || e.code).join(', ')}. While the grid is down an on-grid inverter must stop, so these are lost hours, not a plant defect.` };
+  if (interruptions.length) {
+    const note = `FoxCloud also logged ${interruptions.length} fault${interruptions.length > 1 ? 's' : ''}: ${interruptions.slice(0, 2).map((e) => e.message || e.code).join(', ')}. A grid fault stops the inverter without any plant defect; an inverter code needs a look.`;
+    grid = grid.tone === 'good' ? { tone: 'issue', title: `${interruptions.length} fault${interruptions.length > 1 ? 's' : ''} logged`, detail: note } : { ...grid, tone: 'issue', detail: `${grid.detail} ${note}` };
+  }
   out.push({ area: 'Grid', ...grid });
 
   // ---------------- Shading: the same sudden dip at the same clock time on several days
