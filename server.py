@@ -391,15 +391,17 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         except Exception:
             pass
 
-        try:
-            quota_key = f"quota:{acc.id}"
-            quota_resp = client.get_access_count() if force_refresh else _cached_foxess_read(quota_key, 120, client.get_access_count)
-            if force_refresh and quota_resp is not None:
-                _set_cached(quota_key, quota_resp)
-            if isinstance(quota_resp, dict):
-                account_data["apiQuota"] = quota_resp
-        except Exception:
-            pass
+    # Every linked plant's key has its own daily allowance, so the owner and the people comparing can all see it.
+    # Comparison keys are read less often so that looking never eats into someone else's allowance.
+    try:
+        quota_key = f"quota:{acc.id}"
+        quota_resp = client.get_access_count() if force_refresh else _cached_foxess_read(quota_key, 120 if acc.can_edit else 900, client.get_access_count)
+        if force_refresh and quota_resp is not None:
+            _set_cached(quota_key, quota_resp)
+        if isinstance(quota_resp, dict):
+            account_data["apiQuota"] = quota_resp
+    except Exception as exc:
+        account_data["apiQuotaError"] = str(exc)[:160]
 
     soc_values: list[float] = []
 

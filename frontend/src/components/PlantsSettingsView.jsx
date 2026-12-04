@@ -170,7 +170,15 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
     }
   };
 
+  // FoxESS counts a day from 00:00 UTC, which is 05:30 IST.
+  const resetsIn = (() => {
+    const now = new Date();
+    const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+    const mins = Math.max(1, Math.round((next - now.getTime()) / 60000));
+    return `${Math.floor(mins / 60)} h ${String(mins % 60).padStart(2, '0')} m`;
+  })();
   const quotaAccounts = accounts.filter((acc) => acc.apiQuota && Number(acc.apiQuota.total) > 0);
+  const noQuota = accounts.filter((acc) => !(acc.apiQuota && Number(acc.apiQuota.total) > 0));
   const totalQuotaRemaining = quotaAccounts.reduce((sum, acc) => sum + Number(acc.apiQuota.remaining ?? 0), 0);
   const totalQuotaLimit = quotaAccounts.reduce((sum, acc) => sum + Number(acc.apiQuota.total ?? 0), 0);
   const totalQuotaPct = totalQuotaLimit > 0 ? Math.round((totalQuotaRemaining / totalQuotaLimit) * 100) : null;
@@ -307,10 +315,10 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
           </div>
         </Card>
 
-        {quotaAccounts.length > 0 && (
+        {accounts.length > 0 && (
           <Card title="Data allowance" icon={Activity} span="2" phoneShut
-            subtitle={`${totalQuotaRemaining.toLocaleString('en-IN')} of ${totalQuotaLimit.toLocaleString('en-IN')} FoxESS calls left today (${totalQuotaPct}%)`}
-            help="FoxESS limits how many requests each API key can make per day. The allowance resets at 05:30 IST.">
+            subtitle={quotaAccounts.length ? `${totalQuotaRemaining.toLocaleString('en-IN')} of ${totalQuotaLimit.toLocaleString('en-IN')} FoxESS calls left today (${totalQuotaPct}%) · resets in ${resetsIn}` : 'Allowance not available right now'}
+            help="FoxESS limits how many requests each API key can make per day. The allowance resets at 05:30 IST. When a key runs out, its live readings pause and the last ones are shown. Each plant, yours or a comparison plant, has its own key and its own allowance.">
             <ul className="pd-quotas">
               {quotaAccounts.map((acc) => {
                 const total = Number(acc.apiQuota.total || 0);
@@ -318,12 +326,19 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
                 const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((remaining / total) * 100))) : 0;
                 return (
                   <li key={acc.id}>
-                    <div><strong>{acc.name}</strong><span>{pct}% left</span></div>
+                    <div><strong>{acc.name}{acc.canEdit === false && <em> · comparison</em>}</strong><span>{pct}% left</span></div>
                     <span className="pd-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`${acc.name} quota left`}><i style={{ width: `${pct}%`, background: pct >= 40 ? undefined : pct >= 15 ? '#f59e0b' : '#ef4444' }} /></span>
-                    <small>{remaining.toLocaleString('en-IN')} left · {(total - remaining).toLocaleString('en-IN')} used today</small>
+                    <small>{remaining.toLocaleString('en-IN')} left · {(total - remaining).toLocaleString('en-IN')} used today · resets 05:30 IST (in {resetsIn})</small>
+                    {pct < 15 && <small className="pd-quota-warn">{remaining === 0 ? `Used up. Live readings are paused until it resets in ${resetsIn} (05:30 IST); the last readings are shown.` : `Running low. At zero, live readings pause until it resets in ${resetsIn} (05:30 IST).`}</small>}
                   </li>
                 );
               })}
+              {noQuota.map((acc) => (
+                <li key={acc.id}>
+                  <div><strong>{acc.name}{acc.canEdit === false && <em> · comparison</em>}</strong><span>unavailable</span></div>
+                  <small>{acc.status === 'error' ? 'This plant could not be reached, so its allowance is unknown.' : 'FoxESS did not report an allowance for this key.'}</small>
+                </li>
+              ))}
             </ul>
             <button type="button" className="pd-btn" onClick={() => onDataChanged(true)}><RefreshCw size={14} aria-hidden="true" /> Refresh</button>
           </Card>

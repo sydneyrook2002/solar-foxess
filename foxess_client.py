@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import requests
 
 _RATE_LIMITS: dict[tuple[str, str], float] = {}
+QUOTA_PAUSE_SECONDS = 1800
 _FOXESS_HOSTS = {
     "https://www.foxesscloud.com",
     "https://open.foxesscloud.com",
@@ -116,6 +118,11 @@ class FoxESSClient:
             raise FoxESSError("FoxESS rate limit reached. Automatic retries are paused.")
         if errno not in (0, None):
             msg = payload.get("msg") or "Unknown FoxESS API error"
+            lowered = str(msg).lower()
+            if re.search(r"exceed|quota|daily|reached the limit|too many", lowered) and not re.search(r"frequen", lowered):
+                # The key's daily allowance is spent. Stop spending requests on it for a while: it resets at 05:30 IST.
+                _RATE_LIMITS[self._rate_limit_key] = time.time() + QUOTA_PAUSE_SECONDS
+                raise FoxESSError("This FoxESS key has used its daily allowance. Live readings pause and the last ones are shown until it resets at 05:30 IST.")
             if str(errno) in ("401", "40256", "40257", "41807", "41808"):
                 raise FoxESSError(
                     f"FoxESS rejected this API key (error {errno}: {msg}). Re-authenticate in Settings.",
