@@ -378,7 +378,6 @@
 .pd-more-body { margin-top: 14px; }
 .pd-collapse { margin-left: 4px; }
 @media (max-width: 640px) {
-  .pd-hero .pd-stats > div:nth-child(n+6):nth-child(-n+8) { display: none; }
   .pd-hero { padding-bottom: 18px; }
 }
 
@@ -543,3 +542,34 @@
 .pd-sunhead { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 0 0 8px; font-size: .8rem; }
 .pd-sunhead span { color: var(--solar-muted); }
 .pd-sunnow { color: var(--solar-accent); font-weight: 600; }
+
+/* fleet strip */
+.pd-fleet { display: grid; gap: 12px; margin-bottom: -8px; }
+.pd-fleet header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 14px; }
+.pd-fleet h2 { margin: 0; display: flex; align-items: center; gap: 6px; font-size: .95rem; font-weight: 650; }
+.pd-fleet h2 svg { color: var(--solar-accent); }
+.pd-fleet header p { margin: 0; font-size: .8rem; color: var(--solar-muted); }
+.pd-fleet header b { color: var(--solar-ink); font-weight: 600; }
+.pd-fleet ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.pd-fleet li button { width: 100%; display: grid; gap: 6px; text-align: left; padding: 14px 16px; border-radius: 20px; background: var(--solar-paper); border: 1px solid var(--solar-line); color: inherit; font: inherit; cursor: pointer; }
+.pd-fleet li button[aria-pressed="true"] { border-color: var(--solar-accent); box-shadow: 0 0 0 1px var(--solar-accent) inset; }
+.pd-fleet-name { display: flex; align-items: center; gap: 7px; font-size: .86rem; font-weight: 600; min-width: 0; }
+.pd-fleet-name i { width: 8px; height: 8px; border-radius: 50%; background: var(--solar-muted); flex: none; }
+.pd-fleet-name i[data-on="true"] { background: #34d399; box-shadow: 0 0 0 3px #34d39933; }
+.pd-fleet-name small { margin-left: auto; font-size: .65rem; font-weight: 450; color: var(--solar-muted); }
+.pd-fleet strong { font-size: 1.6rem; font-weight: 650; letter-spacing: -.03em; font-variant-numeric: tabular-nums; line-height: 1.05; }
+.pd-fleet strong em { margin-left: 4px; font-size: .45em; font-style: normal; font-weight: 450; color: var(--solar-muted); letter-spacing: 0; }
+.pd-fleet-foot { font-size: .74rem; color: var(--solar-muted); }
+.pd-fleet-foot b { color: var(--solar-ink); font-weight: 600; }
+@media (max-width: 640px) {
+  .pd-fleet ul { display: flex; overflow-x: auto; scroll-snap-type: x proximity; margin-inline: -4px; padding: 0 4px 6px; scrollbar-width: none; }
+  .pd-fleet li { flex: 0 0 62%; scroll-snap-align: start; }
+}
+
+.pd-fleet header { align-items: center; }
+.pd-fleet header h2 { margin-right: auto; }
+.pd-fleet header p { order: 3; flex-basis: 100%; }
+@media (min-width: 900px) { .pd-fleet header p { order: 0; flex-basis: auto; } .pd-fleet header h2 { margin-right: 0; } .pd-fleet header { justify-content: flex-start; gap: 14px; } .pd-fleet header p { margin-left: auto; } .pd-fleet .pd-collapse { order: 2; } }
+.pd-fleet-group { display: grid; gap: 8px; }
+.pd-fleet-group h3 { margin: 0; font-size: .7rem; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--solar-muted); }
+.pd-fleet header .pd-collapse { width: 34px; height: 34px; flex: none; }

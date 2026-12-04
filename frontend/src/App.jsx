@@ -307,7 +307,7 @@ export default function App() {
           ) : (
             <Suspense fallback={<PageSkeleton />}>
               {view === 'home' && (
-                <Overview settings={settings} accounts={accounts} selectedAccountId={selectedAccountId} onOpenSettings={() => openView('settings')} onOpenCompare={() => openView('compare')} />
+                <Overview settings={settings} accounts={accounts} selectedAccountId={selectedAccountId} onSelectAccount={handleSelectAccount} onOpenSettings={() => openView('settings')} onOpenCompare={() => openView('compare')} />
               )}
               {comparisonOpened && (
                 <div hidden={view !== 'compare'}>
