@@ -808,7 +808,12 @@ def health() -> dict[str, Any]:
         if RUNNING_ON_RENDER and (get_storage_mode() != "postgres" or not os.getenv("SESSION_SECRET", "").strip()):
             raise RuntimeError("Render requires DATABASE_URL and SESSION_SECRET.")
         check_storage()
-    except Exception:
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").error(
+            "Health check failed: %s: %s (storage=%s, render=%s, session_secret_set=%s, database_url_set=%s)",
+            type(exc).__name__, exc, get_storage_mode(), RUNNING_ON_RENDER,
+            bool(os.getenv("SESSION_SECRET", "").strip()), bool(os.getenv("DATABASE_URL", "").strip()),
+        )
         raise HTTPException(status_code=503, detail="Storage or deployment configuration is unavailable.") from None
     return {
         "status": "ok",
