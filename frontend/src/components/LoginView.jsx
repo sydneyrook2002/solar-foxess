@@ -1,15 +1,24 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Eye, EyeOff, Lock, LogIn, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { loginDashboardWithFoxess } from '../api';
 import { useTheme } from '../theme';
 
 const NO_KEY_HINT = 'No active FoxESS API key';
+const USER_KEY = 'solar.login.username';
+const readSavedUser = () => { try { return localStorage.getItem(USER_KEY) || ''; } catch { return ''; } };
 
 export default function LoginView({ onSuccess }) {
   const { isLight, toggle } = useTheme();
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState(readSavedUser);
   const [password, setPassword] = useState('');
   const [remember, setRemember] = useState(true);
+  // The browser's own password manager fills the password (never stored by this app in plain text).
+  useEffect(() => {
+    if (!navigator.credentials?.get || !window.PasswordCredential) return;
+    navigator.credentials.get({ password: true, mediation: 'optional' }).then((c) => {
+      if (c?.password) { setUsername((u) => u || c.id); setPassword((p) => p || c.password); }
+    }).catch(() => {});
+  }, []);
   const [showPw, setShowPw] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -22,6 +31,12 @@ export default function LoginView({ onSuccess }) {
     setError('');
     try {
       await loginDashboardWithFoxess(username.trim(), password, remember, allowCreate);
+      try {
+        if (remember) {
+          localStorage.setItem(USER_KEY, username.trim());
+          if (window.PasswordCredential && navigator.credentials?.store) await navigator.credentials.store(new window.PasswordCredential({ id: username.trim(), password, name: username.trim() }));
+        } else localStorage.removeItem(USER_KEY);
+      } catch { /* saving is a convenience only */ }
       await onSuccess();
     } catch (err) {
       const message = err.message || 'Sign in failed.';
@@ -107,7 +122,7 @@ export default function LoginView({ onSuccess }) {
                 checked={remember}
                 onChange={(e) => setRemember(e.target.checked)}
               />
-              <span>Keep me signed in (30-day auto-login)</span>
+              <span>Remember me: stay signed in for 30 days and keep my username (your browser offers to save the password)</span>
             </label>
 
             {needsKey && (
