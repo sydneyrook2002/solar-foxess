@@ -579,3 +579,6 @@
   .pd-seg button { min-height: 40px; }
   .pd-legend button { min-height: 40px; }
 }
+
+.pd-parts [data-live="true"] .pd-track i { background: var(--solar-muted); opacity: .55; }
+.pd-parts [data-live="true"] strong { color: var(--solar-muted); }

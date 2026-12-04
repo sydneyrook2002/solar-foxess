@@ -6,6 +6,15 @@ const kwh = (v) => `${v.toFixed(1)} kWh`;
 const MODEL_NOTE_CAL = 'The "expected" value is computed from satellite-measured sunlight at your location, on a panel tilted and facing the way you configured, scaled by your plant\'s own fitted efficiency (its performance ratio).';
 const MODEL_NOTE_DEFAULT = 'The "expected" value is computed from satellite-measured sunlight at your location, on a panel tilted and facing the way you configured, scaled by a typical efficiency of 78%. It is a rough guide until your plant\'s own efficiency is fitted.';
 
+// A part of the day (e.g. "14:30–18:30") is only judged once it has finished; before that it is just "so far".
+export function partStatus(p, isToday = true) {
+  if (!isToday) return 'done';
+  const m = /(\d+):(\d+)\D+(\d+):(\d+)/.exec(p?.window || '');
+  if (!m) return 'done';
+  const d = new Date(Date.now() + 19_800_000);
+  return d.getUTCHours() * 60 + d.getUTCMinutes() >= Number(m[3]) * 60 + Number(m[4]) ? 'done' : 'live';
+}
+
 export function buildInsights({ isToday = true, date, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis }) {
   const noise = Math.max(5, Math.round(soil?.model?.noise ?? 8));
   const out = [];
@@ -15,7 +24,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
   const cu = diagnosis?.curtail;
   if (cu && cu.linked >= 2) {
     out.push({
-      key: 'curtail', tone: cu.linked >= 6 || cu.lostKwh >= 0.5 ? 'issue' : 'watch', rank: 0,
+      key: 'curtail', tone: cu.peakV >= (profile?.gridMax ?? 253) - 2 && (cu.linked >= 6 || cu.lostKwh >= 0.5) ? 'issue' : 'watch', rank: cu.peakV >= (profile?.gridMax ?? 253) - 2 ? 0 : 1,
       title: `High grid voltage cut your output ${cu.linked} times`,
       body: `Sudden drops followed grid voltage peaks of up to ${Math.round(cu.peakV)} V. About ${cu.lostKwh.toFixed(1)} kWh lost in this window. It looks like the grid rather than your panels, since the drops followed voltage peaks.`,
       learn: {
@@ -135,7 +144,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     });
   }
 
-  const tod = !modelOk ? [] : weather?.timeOfDay?.filter((p) => p.vsExpectedPct != null && p.samples >= 12) || [];
+  const tod = !modelOk ? [] : weather?.timeOfDay?.filter((p) => p.vsExpectedPct != null && p.samples >= 12 && partStatus(p, isToday) === 'done') || [];
   if (tod.length >= 2) {
     const worst = [...tod].sort((a, b) => a.vsExpectedPct - b.vsExpectedPct)[0];
     const best = [...tod].sort((a, b) => b.vsExpectedPct - a.vsExpectedPct)[0];

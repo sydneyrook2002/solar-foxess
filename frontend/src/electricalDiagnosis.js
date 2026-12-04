@@ -18,7 +18,7 @@ function dips(rows, begin, gWarn) {
     if (drop >= 0.7 && pts[i].generationPower <= before * 0.6 && pts[i].timestamp - pts[i - 1].timestamp <= 600_000) {
       const volt = Math.max(nonnegative(pts[i - 1].RVolt) || 0, nonnegative(pts[i - 2].RVolt) || 0);
       const rv = nonnegative(pts[i].RVolt);
-      const ev = { ts: pts[i].timestamp, size: drop, volt, outage: rv != null && rv < 50, linked: volt >= gWarn - 3 };
+      const ev = { ts: pts[i].timestamp, size: drop, volt, outage: rv != null && rv < 50, linked: volt >= gWarn };
       const last = events.at(-1);
       if (last && pts[i].timestamp - last.ts < 30 * 60_000) { if (drop > last.size) Object.assign(last, ev); } else events.push(ev);
     }
@@ -98,7 +98,7 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
   if (gridDips.length >= 2) {
     const pk = Math.max(...gridDips.map((e) => e.volt));
     grid = {
-      tone: gridDips.length >= 6 || lostKwh >= 0.5 ? 'issue' : 'watch',
+      tone: pk >= gMax - 2 && (gridDips.length >= 6 || lostKwh >= 0.5) ? 'issue' : 'watch',
       title: `High grid voltage is cutting your output (${gridDips.length} times)`,
       detail: `${gridDips.length} sudden drops ${when} came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). The inverter trims power to push voltage back down, so this looks like the grid rather than your panels, and neighbours on the same feeder see it at the same minutes. Roughly ${r1(lostKwh, 1)} kWh lost ${when}. If it keeps happening, report it to the electricity board.`,
     };

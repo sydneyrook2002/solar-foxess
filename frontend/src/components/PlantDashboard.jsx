@@ -14,7 +14,7 @@ import { resolveWeatherWithFallback } from '../openMeteoFallback';
 import { analyzePlantPeriods, analyzePlantWindow, compareWeatherPacing } from '../plantAnalysis';
 import { historyRows, nonnegative } from '../diagnosticReadings';
 import { powerFlowReadings } from '../powerFlowReadings';
-import { buildInsights, verdict } from '../plantInsights';
+import { buildInsights, verdict, partStatus } from '../plantInsights';
 import { diagnoseElectrical } from '../electricalDiagnosis';
 import { siteProfile } from '../siteProfile';
 import { alignSeries, modelEvidence, ownWashEvidence, peerPace, peerWashEvidence, soilingTrend } from '../soilingEvidence';
@@ -376,7 +376,7 @@ function PowerCard({ data, date }) {
     };
   }, [rows, data.weather, begin]);
   const lastOf = (k) => (ser[k].length ? ser[k].at(-1)[1] : null);
-  const toggles = [['ac', 'AC output', 'var(--solar-accent)'], ['dc', 'Solar input', TEAL], ['exp', 'Expected from sunlight', 'var(--solar-muted)'], ['yest', 'Day before', VIOLET]].filter(([k]) => ser[k].length);
+  const toggles = [['ac', 'AC output', 'var(--solar-accent)'], ['dc', 'Solar input', TEAL], ['exp', date === todayStr() ? 'Expected (dotted = forecast)' : 'Expected from sunlight', 'var(--solar-muted)'], ['yest', 'Day before', VIOLET]].filter(([k]) => ser[k].length);
   const model = data.model;
   const caption = useMemo(() => {
     if (!ser.ac.length || !ser.exp.length) return null;
@@ -397,10 +397,17 @@ function PowerCard({ data, date }) {
       help="AC output is what the inverter delivers. Solar input is what the panels send to the inverter; the gap between them is conversion loss. Expected is what the sunlight at your location should produce. Day before overlays yesterday so you can spot a changed shape, such as a new dip at the same hour."
       aside={<div className="pd-legend">{toggles.map(([k, t, c]) => <button key={k} aria-pressed={show[k]} onClick={() => setShow((s) => ({ ...s, [k]: !s[k] }))}><i style={{ background: c }} />{t}{lastOf(k) != null && k !== 'yest' && k !== 'exp' ? <em>{f(lastOf(k), 2)} kW</em> : null}</button>)}</div>}>
       {!data.ready ? <Skeleton h={330} /> : !ser.ac.length ? (data.failed?.includes('history') ? <Retry what="power readings" onRetry={data.reload} /> : <Empty>No generation recorded for this day.</Empty>) : (
-        <Chart height={340} label="Power curve" deps={[ser, show, begin, model]} build={(t) => {
+        <Chart height={340} label="Power curve" deps={[ser, show, begin, model, date]} build={(t) => {
           const ax = axisTheme(t);
           const lines = [];
-          if (show.exp && ser.exp.length) lines.push({ name: 'Expected', type: 'line', data: ser.exp, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.6, color: t.muted, type: 'dashed' }, z: 1 });
+          if (show.exp && ser.exp.length) {
+            // Open-Meteo returns the whole day. Up to now it is the satellite-measured sunlight; after now it is only a forecast.
+            const cut = date === todayStr() ? Date.now() : Infinity;
+            const past = ser.exp.filter((p) => p[0] <= cut);
+            const future = cut === Infinity ? [] : ser.exp.filter((p) => p[0] >= (past.at(-1)?.[0] ?? cut));
+            lines.push({ name: 'Expected', type: 'line', data: past, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.6, color: t.muted, type: 'dashed' }, z: 1 });
+            if (future.length > 1) lines.push({ name: 'Forecast', type: 'line', data: future, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.2, color: t.muted, type: 'dotted', opacity: 0.45 }, z: 1 });
+          }
           if (show.yest && ser.yest.length) lines.push({ name: 'Day before', type: 'line', data: ser.yest, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.4, color: VIOLET, type: 'dashed' }, z: 1 });
           if (show.dc && ser.dc.length) lines.push({ name: 'Solar input', type: 'line', data: ser.dc, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.5, color: TEAL }, z: 2 });
           if (show.ac) {
@@ -459,7 +466,7 @@ function PacingCard({ data }) {
 }
 
 /* ----------------------------------------------------------- day parts */
-function PartsCard({ weather, loading }) {
+function PartsCard({ weather, loading, isToday = true }) {
   if (loading) return <Card title="Morning, midday, afternoon" icon={SunMedium}><Skeleton h={170} /></Card>;
   const list = (weather?.timeOfDay || []).filter((p) => p.vsExpectedPct != null && p.samples >= 12);
   if (list.length < 2) return null;
@@ -467,15 +474,15 @@ function PartsCard({ weather, loading }) {
     <Card title="Morning, midday, afternoon" icon={SunMedium} subtitle="Real output against the sunlight model" help="Each bar is real power divided by modelled power for that part of the day. 100% (the tick) means the plant matches the model. A bar far above 100% in the morning suggests the panels face more east than configured; far above in the afternoon suggests more west; a bar far below 100% usually means shade at those hours.">
       <div className="pd-parts">
         {list.map((p) => (
-          <div key={p.key} data-low={p.vsExpectedPct < 85}>
-            <div><span>{p.label}</span><small>{p.window}</small></div>
+          <div key={p.key} data-live={partStatus(p, isToday) === 'live'} data-low={partStatus(p, isToday) === 'done' && p.vsExpectedPct < 85}>
+            <div><span>{p.label}</span><small>{partStatus(p, isToday) === 'live' ? `${p.window} · so far` : p.window}</small></div>
             <div className="pd-track"><i style={{ width: `${Math.min(p.vsExpectedPct, 140) / 1.4}%` }} /><b style={{ left: `${100 / 1.4}%` }} /></div>
             <strong>{Math.round(p.vsExpectedPct)}%</strong>
             <small>{f(p.actualAvgKw, 2)} / {f(p.expectedAvgKw, 2)} kW</small>
           </div>
         ))}
       </div>
-      <p className="pd-foot">Actual against expected, the tick is 100%. A repeating shortfall at one time of day points to shade or array direction.</p>
+      <p className="pd-foot">Actual against expected, the tick is 100%.{list.some((p) => partStatus(p, isToday) === 'live') ? ' A part marked "so far" is still in progress: it is only judged once it ends, so it is never flagged yet.' : ''} A repeating shortfall at one time of day points to shade or array direction.</p>
     </Card>
   );
 }
@@ -845,7 +852,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
         <Section title="How the day compares" note="Against the sunlight model and the day before" />
         <div className="pd-row" data-count={rowCount}>
         <PacingCard data={data} />
-        <PartsCard weather={data.weather} loading={!data.ready} />
+        <PartsCard weather={data.weather} loading={!data.ready} isToday={isToday} />
         <WeatherCard isToday={isToday} weather={data.ready ? data.weather : undefined} failed={data.failed?.includes('weather')} onRetry={data.reload} />
         <EnergyCard account={account} device={device} date={date} />
         </div>
