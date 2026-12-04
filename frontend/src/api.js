@@ -1,4 +1,7 @@
-async function fetchJson(url, options = {}) {
+const GET_CACHE = new Map(); // url -> { at, ttl, value } for finished responses
+const GET_FLIGHT = new Map(); // url -> promise for requests still running
+
+async function rawFetchJson(url, options = {}) {
   const res = await fetch(url, { credentials: 'same-origin', ...options });
   if (!res.ok) {
     let message = `Request failed with status ${res.status}`;
@@ -16,6 +19,25 @@ async function fetchJson(url, options = {}) {
     throw err;
   }
   return res.json();
+}
+
+// GETs are shared while in flight and kept briefly, so switching day or page does not refetch the same data.
+// Any write clears everything. `ttl` is in milliseconds; 0 turns the memory off for that call.
+function fetchJson(url, options = {}, ttl = 30_000) {
+  const isGet = !options.method || options.method === 'GET';
+  if (!isGet) {
+    GET_CACHE.clear();
+    return rawFetchJson(url, options);
+  }
+  if (url.includes('refresh=true') || ttl === 0) return rawFetchJson(url, options);
+  const hit = GET_CACHE.get(url);
+  if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.value);
+  if (GET_FLIGHT.has(url)) return GET_FLIGHT.get(url);
+  const pending = rawFetchJson(url, options)
+    .then((value) => { GET_CACHE.set(url, { at: Date.now(), ttl, value }); return value; })
+    .finally(() => GET_FLIGHT.delete(url));
+  GET_FLIGHT.set(url, pending);
+  return pending;
 }
 
 function jsonRequest(url, method, body) {
@@ -114,7 +136,7 @@ export function getCleaningTracker({ accountIds = [], referenceId = '', days = 4
   for (const id of accountIds) params.append('account_ids', id);
   if (referenceId) params.set('reference_id', referenceId);
   if (refresh) params.set('refresh', 'true');
-  return fetchJson(`/api/cleaning?${params.toString()}`);
+  return fetchJson(`/api/cleaning?${params.toString()}`, {}, 300_000);
 }
 
 export function addCleaningLog({ accountId, cleanedDate, note = '' }) {

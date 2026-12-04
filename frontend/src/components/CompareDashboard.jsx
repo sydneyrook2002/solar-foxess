@@ -1,6 +1,7 @@
+import { isNearby } from '../geo';
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Activity, ArrowLeftRight, BarChart3, CalendarDays, Check, Download, Gauge, Medal, Plus, Settings2, Sparkles, Sunrise, TowerControl, TriangleAlert, Users, Zap,
+  Activity, ArrowLeftRight, BarChart3, CalendarDays, Check, Cloud, Download, Gauge, Medal, Plus, Settings2, Sparkles, Sunrise, TowerControl, TriangleAlert, Users, Zap,
 } from 'lucide-react';
 import { getDiagnostics, getExportUrl } from '../api';
 import { toSolarDatetimeInput } from '../solarTime';
@@ -91,17 +92,34 @@ function buildCompareInsights(diag) {
     const last = clusters.at(-1);
     if (last && e.ts - last.end <= 10 * 60_000) { last.end = e.ts; last.plants.add(e.plant); } else clusters.push({ end: e.ts, plants: new Set([e.plant]) });
   }
-  const shared = clusters.filter((k) => k.plants.size >= 2).length;
+  // Only plants a few km apart share a feeder and a sky. Elsewhere, matching dips are a pointer, not proof of the grid.
+  const plantPlace = (n) => diag.plants[n]?.siteMeta;
+  const closeSet = (set) => { const list = [...set]; return list.length >= 2 && list.every((x, i) => list.every((y, j) => i === j || isNearby(plantPlace(x), plantPlace(y)))); };
+  const sharedClusters = clusters.filter((k) => k.plants.size >= 2);
+  const shared = sharedClusters.filter((k) => closeSet(k.plants)).length;
+  const sharedFar = sharedClusters.length - shared;
   const peakV = Math.max(...names.map((n) => diag.plants[n].maxGridVolt || 0));
   if (shared >= 1) {
     out.push({
       key: 'shared', Icon: TowerControl, tone: shared >= 4 ? 'issue' : 'watch', rank: 0,
       title: `${shared} output dips hit several plants at the same minutes`,
-      body: `Grid voltage reached ${Math.round(peakV)} V (warning ${Math.round(diag.voltThreshold)} V). Plants on opposite roofs cannot share a shadow, so this is the grid trimming everyone's output.`,
+      body: `Grid voltage reached ${Math.round(peakV)} V (warning ${Math.round(diag.voltThreshold)} V). These plants are close enough to share a feeder, and opposite roofs cannot share a shadow, so this looks like the grid trimming their output.`,
       learn: {
         what: 'When the local grid voltage is too high, every inverter on the feeder reduces its power for a few minutes. On a chart it looks like a sudden dip in full sun.',
         why: 'Midday is when most rooftop plants export together, which pushes the voltage up. Matching dips across plants, whatever their direction, is the fingerprint.',
         action: 'Report the times to the electricity board. A single plant with a dip no neighbour has is the one to check for shade or a fault.',
+      },
+    });
+  }
+  if (sharedFar >= 1) {
+    out.push({
+      key: 'shared-far', Icon: Cloud, tone: 'info', rank: 4,
+      title: `${sharedFar} dip${sharedFar > 1 ? 's' : ''} at the same minutes in plants in different places`,
+      body: 'These plants are not close enough to share a feeder or a sky, so this is not proof of a grid problem.',
+      learn: {
+        what: 'Output fell at the same minutes at plants that are several kilometres apart.',
+        why: 'A broad cloud band, a regional grid event or a FoxCloud data gap can reach several places together. A local grid trim cannot, because each plant sits on its own feeder.',
+        action: 'Check each plant on its own page: its grid voltage and its own sunlight data say more than the match in time.',
       },
     });
   }
@@ -378,7 +396,7 @@ function Technical({ diag, colorOf }) {
               };
             }} />
           )}
-          <p className="pd-foot">Correlation near 1 means a plant rises and falls with the reference, as it should under the same sky. A low value means something local is shaping its output.</p>
+          <p className="pd-foot">Correlation near 1 means a plant rises and falls with the reference, as it should when plants are close enough to share a sky; plants in different places also differ with local cloud. A low value means something local is shaping its output.</p>
         </>
       )}
       {tab === 'fit' && (

@@ -1,3 +1,4 @@
+import { isNearby } from '../geo';
 import { useState } from 'react';
 import { ChevronDown, Zap } from 'lucide-react';
 import PlantDashboard from './PlantDashboard';
@@ -24,7 +25,7 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
       <header>
         <h2><Zap size={15} aria-hidden="true" /> All plants</h2>
         <button type="button" className="pd-help pd-collapse" aria-expanded={!shut} aria-label={shut ? 'Show all plants' : 'Hide all plants'} onClick={toggle}><ChevronDown size={16} strokeWidth={1.8} style={{ transform: shut ? 'none' : 'rotate(180deg)', transition: 'transform .2s' }} /></button>
-        <p>{rows.length} plants · <b>{fmt(totalNow, 2)} kW</b> now · <b>{fmt(totalToday, 1)} kWh</b> today{best && rows.length > 1 ? ` · best per kWp: ${best.a.name}` : ''}</p>
+        <p>{rows.length} plants · <b>{fmt(totalNow, 2)} kW</b> now · <b>{fmt(totalToday, 1)} kWh</b> today{best && rows.length > 1 ? ` · best per kWp: ${best.a.name}${rows.filter((r) => r.kwp).length < rows.length ? ` (of ${rows.filter((r) => r.kwp).length} sized)` : ''}` : ''}</p>
       </header>
       {!shut && [['Your plants', rows.filter((r) => r.a.canEdit !== false)], ['Comparison plants', rows.filter((r) => r.a.canEdit === false)]].filter(([, list]) => list.length).map(([label, list]) => (
         <div key={label} className="pd-fleet-group">
@@ -68,7 +69,7 @@ export default function Overview({ accounts, selectedAccountId, onSelectAccount,
       key={account.id}
       account={account}
       otherCount={others.length}
-      peerIds={others.map((a) => a.id)}
+      peerIds={others.filter((o) => isNearby(o, account)).map((o) => o.id)}
       settings={settings}
       onOpenSettings={onOpenSettings}
       onOpenCompare={others.length > 0 ? onOpenCompare : onOpenSettings}

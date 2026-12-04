@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Activity, CheckCircle2, KeyRound, LogIn, LogOut, MapPin, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2, TriangleAlert, Users, Zap } from 'lucide-react';
 import { Card } from './PlantDashboard';
 import './dashboard.css';
-import { createAccount, deleteAccount, testAccountConnection, updateAccount } from '../api';
+import { createAccount, deleteAccount, loginWithFoxess, testAccountConnection, updateAccount } from '../api';
 import SiteSetupEditor, { buildArraySpecSummary } from './SiteSetupEditor';
 
 export default function PlantsSettingsView({ accounts, onDataChanged, session, onLogout }) {
@@ -54,6 +54,25 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
       setPlantError(error.message);
     } finally {
       setSavingPlant(false);
+    }
+  };
+
+  // Checks the FoxCloud login without linking anything. It never creates a key, even if the box below is ticked.
+  const handleTestLogin = async () => {
+    if (testing || !foxUser.trim() || !foxPass) return;
+    setTesting(true);
+    setPlantError('');
+    setPlantSuccess('');
+    setTestResult(null);
+    try {
+      const r = await loginWithFoxess({ username: foxUser.trim(), password: foxPass, createIfMissing: false });
+      setTestResult({ deviceCount: r.deviceCount ?? 0, plant: r.plant || null, how: r.action === 'revealed' ? 'existing API key found and reused' : r.action });
+      setNeedsKey(false);
+    } catch (error) {
+      if (String(error.message).includes('No active FoxESS API key')) setNeedsKey(true);
+      setPlantError(error.message);
+    } finally {
+      setTesting(false);
     }
   };
 
@@ -167,7 +186,7 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
     const devices = acc.devices || [];
     const online = devices.filter((d) => d.status === 1).length;
     const owner = acc.canEdit !== false;
-    const gaps = owner ? gapsOf(acc) : [];
+    const gaps = gapsOf(acc);
     const detectedStrings = devices[0]?.metricMap
       ? Object.keys(devices[0].metricMap).filter((k) => /^pv\d+(Power|Volt|Current)$/.test(k) && Number(devices[0].metricMap[k]?.value) > 0).map((k) => k.match(/^pv\d+/)[0].toUpperCase()).filter((v, i, a) => a.indexOf(v) === i)
       : [];
@@ -175,8 +194,9 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
       return (
         <li className="pd-plant pd-plant-edit">
           <div className="pd-fields">
-            <label>Plant name<input type="text" value={editName} onChange={(e) => setEditName(e.target.value)} /></label>
-            <label>New API key (optional)<input type="password" value={editKey} onChange={(e) => setEditKey(e.target.value)} placeholder="Keep current key" autoComplete="off" /></label>
+            {owner && <label>Plant name<input type="text" value={editName} onChange={(e) => setEditName(e.target.value)} /></label>}
+            {owner && <label>New API key (optional)<input type="password" value={editKey} onChange={(e) => setEditKey(e.target.value)} placeholder="Keep current key" autoComplete="off" /></label>}
+            {!owner && <p className="pd-foot">These are your own notes about {acc.name}. They are used only for your comparisons and never change the owner's plant.</p>}
           </div>
           <SiteSetupEditor siteMeta={editSiteMeta} dcCapacityKwp={editDc} detectedStrings={detectedStrings} onChangeMeta={setEditSiteMeta} onChangeDc={setEditDc} defaultMapOpen />
           <div className="pd-actions">
@@ -197,10 +217,10 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
           <p>
             {[acc.siteMeta?.locationLabel || acc.plant?.city, acc.dcCapacityKwp && `${acc.dcCapacityKwp} kWp`, `${devices.length} inverter${devices.length === 1 ? '' : 's'}`, acc.error ? 'connection unavailable' : devices.length ? `${online} online` : 'none found'].filter(Boolean).join(' · ')}
           </p>
-          {gaps.length > 0 && <p className="pd-plant-gap"><TriangleAlert size={13} aria-hidden="true" /> Add {gaps.join(', ')} for sharper insights</p>}
+          {gaps.length > 0 && <p className="pd-plant-gap"><TriangleAlert size={13} aria-hidden="true" /> Add {gaps.join(', ')} for {owner ? 'sharper insights' : 'fairer comparisons'}</p>}
         </div>
         <div className="pd-plant-actions">
-          {owner && <button type="button" className="pd-btn" onClick={() => startEdit(acc)}><Pencil size={14} aria-hidden="true" /> {gaps.length ? 'Add details' : 'Edit'}</button>}
+          <button type="button" className="pd-btn" onClick={() => startEdit(acc)}><Pencil size={14} aria-hidden="true" /> {gaps.length ? 'Add details' : 'Edit'}</button>
           <button type="button" className="pd-btn danger" onClick={() => handleDelete(acc)} aria-label={`${owner ? 'Remove' : 'Unlink'} ${acc.name}`}><Trash2 size={14} aria-hidden="true" /><span>{owner ? 'Remove' : 'Unlink'}</span></button>
         </div>
       </li>
@@ -236,21 +256,27 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
           <div className="pd-addbox" id="connect-plant">
             <h3 className="pd-sub3"><Plus size={14} aria-hidden="true" /> Add a comparison plant</h3>
             <div className="pd-seg" role="group" aria-label="Connection method">
-              <button type="button" aria-selected={method === 'login'} disabled={savingPlant || testing} onClick={() => setMethod('login')}><LogIn size={14} aria-hidden="true" /> FoxCloud login</button>
-              <button type="button" aria-selected={method === 'key'} disabled={savingPlant || testing} onClick={() => setMethod('key')}><KeyRound size={14} aria-hidden="true" /> API key</button>
+              <button type="button" aria-selected={method === 'login'} disabled={savingPlant || testing} onClick={() => { setMethod('login'); setTestResult(null); setPlantError(''); }}><LogIn size={14} aria-hidden="true" /> FoxCloud login</button>
+              <button type="button" aria-selected={method === 'key'} disabled={savingPlant || testing} onClick={() => { setMethod('key'); setTestResult(null); setPlantError(''); }}><KeyRound size={14} aria-hidden="true" /> API key</button>
             </div>
             {method === 'login' ? (
               <form onSubmit={handleLinkWithLogin} className="pd-form">
                 <p className="pd-foot">Use the FoxCloud username and password of the plant to compare with. Its existing API key is reused, nothing on that account changes, access is read-only and the password is not stored.</p>
                 <div className="pd-fields">
-                  <label>FoxCloud username or email<input value={foxUser} maxLength={120} autoComplete="off" disabled={savingPlant} onChange={(e) => setFoxUser(e.target.value)} /></label>
-                  <label>Password<input type="password" value={foxPass} maxLength={200} autoComplete="new-password" disabled={savingPlant} onChange={(e) => setFoxPass(e.target.value)} /></label>
+                  <label>FoxCloud username or email<input value={foxUser} maxLength={120} autoComplete="off" disabled={savingPlant || testing} onChange={(e) => { setFoxUser(e.target.value); setTestResult(null); }} /></label>
+                  <label>Password<input type="password" value={foxPass} maxLength={200} autoComplete="new-password" disabled={savingPlant || testing} onChange={(e) => { setFoxPass(e.target.value); setTestResult(null); }} /></label>
                   <label>Label (optional)<input maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></label>
                 </div>
                 {needsKey && (
                   <label className="pd-check"><input type="checkbox" checked={allowCreateKey} onChange={(e) => setAllowCreateKey(e.target.checked)} /><span>This account has no API key yet. Create one (existing keys are never changed).</span></label>
                 )}
-                <div className="pd-actions"><button type="submit" className="pd-btn primary" disabled={savingPlant || foxUser.trim().length < 2 || !foxPass}><Plus size={14} aria-hidden="true" /> {savingPlant ? 'Linking…' : 'Link plant'}</button></div>
+                {method === 'login' && testResult && (
+                  <p className="pd-alert" data-tone="ok"><CheckCircle2 size={15} aria-hidden="true" /> Connected · {testResult.deviceCount} inverter{testResult.deviceCount === 1 ? '' : 's'}{testResult.plant?.capacityKwp ? ` · ${testResult.plant.capacityKwp} kWp` : ''}{testResult.plant?.city ? ` · ${testResult.plant.city}` : ''} · {testResult.how}. Nothing was linked yet.</p>
+                )}
+                <div className="pd-actions">
+                  <button type="button" className="pd-btn" onClick={handleTestLogin} disabled={testing || savingPlant || foxUser.trim().length < 2 || !foxPass}><Zap size={14} aria-hidden="true" /> {testing ? 'Testing…' : 'Test connection'}</button>
+                  <button type="submit" className="pd-btn primary" disabled={testing || savingPlant || foxUser.trim().length < 2 || !foxPass}><Plus size={14} aria-hidden="true" /> {savingPlant ? 'Linking…' : 'Link plant'}</button>
+                </div>
               </form>
             ) : (
               <form onSubmit={handleAddPlant} className="pd-form">

@@ -1,8 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { init, use } from 'echarts/core';
-import { BarChart, LineChart, ScatterChart } from 'echarts/charts';
-import { DataZoomComponent, GridComponent, MarkAreaComponent, MarkLineComponent, MarkPointComponent, TooltipComponent } from 'echarts/components';
-import { SVGRenderer } from 'echarts/renderers';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowRight, BatteryCharging, CalendarClock, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock, CloudSun, Compass, Cpu, Droplets, Gauge, Info,
   ArrowLeftRight, ArrowUpDown, RefreshCw, BadgeCheck, CalendarDays, History, Leaf, MapPin, Percent, PlugZap, Ruler, SlidersHorizontal, SunMedium, TowerControl, Users, Sparkles, Sun, Sunrise, Sunset, Thermometer, TrendingUp, TriangleAlert, Wallet, Wifi, Zap,
@@ -17,12 +13,11 @@ import { powerFlowReadings } from '../powerFlowReadings';
 import { buildInsights, verdict, partStatus } from '../plantInsights';
 import { diagnoseElectrical } from '../electricalDiagnosis';
 import { siteProfile } from '../siteProfile';
-import { alignSeries, modelEvidence, ownWashEvidence, peerPace, peerWashEvidence, soilingTrend } from '../soilingEvidence';
+import { MIN_AFTER_DAYS, alignSeries, modelEvidence, ownWashEvidence, peerPace, peerWashEvidence, soilingTrend } from '../soilingEvidence';
 import { shiftSolarDate, solarDateWindow, toSolarDatetimeInput } from '../solarTime';
 import { useTheme } from '../theme';
 import './dashboard.css';
 
-use([LineChart, BarChart, ScatterChart, GridComponent, TooltipComponent, MarkLineComponent, MarkPointComponent, MarkAreaComponent, DataZoomComponent, SVGRenderer]);
 
 const DAY = 86_400_000;
 const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
@@ -35,29 +30,41 @@ const TEAL = '#2dd4bf';
 const VIOLET = '#a78bfa';
 
 /* ------------------------------------------------------------------ data */
+// Wash facts worked out from the days up to the viewed date only, never from the server's 'as of today' summary.
+function washSummary(series, lastWash, date) {
+  const prs = series.filter((r) => !r.partial && r.weatherPrPct != null).slice(-5).map((r) => r.weatherPrPct).sort((a, b) => a - b);
+  const recentAvg = prs.length ? prs[Math.floor((prs.length - 1) / 2)] : null;
+  const days = lastWash ? Math.round((Date.parse(`${date}T12:00:00Z`) - Date.parse(`${lastWash}T12:00:00Z`)) / 86_400_000) : null;
+  return { recentAvg, lastWashDate: lastWash, daysSinceWash: days != null && days >= 0 ? days : null, washGainPct: null };
+}
+
+const NO_EXTRA = { cleaning: null, series: [], logs: [], allLogs: [], soil: {}, faults: [], extraFailed: [] };
+
 function useDashboard(account, device, date, peerIds) {
-  const [state, setState] = useState({ date: null });
+  const [core, setCore] = useState({ date: null });
+  const [extra, setExtra] = useState({ key: null });
   const [tick, setTick] = useState(0);
   const sn = device?.deviceSN;
+  const peerKey = peerIds.join(',');
+  const isToday = date === todayStr();
+
+  // Stage 1: what the first screen needs (power curve, weather). Shown as soon as it arrives.
   useEffect(() => {
     if (!sn) return undefined;
     let alive = true;
-    const isToday = date === todayStr();
-    const prev = shiftSolarDate(date, -1);
-    const start = shiftSolarDate(date, -2);
     let attempt = 0;
     let retryTimer = null;
+    const prev = shiftSolarDate(date, -1);
+    const start = shiftSolarDate(date, -2);
     const load = async () => {
       if (!alive) return;
-      const [hist, wx, wxPrev, clean, faults] = await Promise.allSettled([
+      const [hist, wx, wxPrev] = await Promise.allSettled([
         getDeviceHistory(account.id, sn, { startDate: start, endDate: date, variables: VARS }),
         getAccountWeather(account.id, { startDate: date, endDate: date }).then(resolveWeatherWithFallback),
         getAccountWeather(account.id, { startDate: prev, endDate: prev }).then(resolveWeatherWithFallback),
-        getCleaningTracker({ accountIds: [account.id, ...peerIds], days: 45 }),
-        getDeviceFaults(account.id, sn, date),
       ]);
       if (!alive) return;
-      const failed = [['history', hist], ['weather', wx], ['cleaning', clean]].filter(([, r]) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value == null)).map(([k]) => k);
+      const failed = [['history', hist], ['weather', wx]].filter(([, r]) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value == null)).map(([k]) => k);
       if (failed.length && attempt < 2) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
       const ok = (r) => (r.status === 'fulfilled' ? r.value : null);
       const rows = ok(hist) ? historyRows(ok(hist).data) : [];
@@ -65,61 +72,84 @@ function useDashboard(account, device, date, peerIds) {
       const match = analyzePlantPeriods(rows, ref);
       const weather = ok(wx);
       const previousWeather = ok(wxPrev);
+      setCore({ date, failed, rows, weather, previousWeather, match, pacing: compareWeatherPacing(match, weather, previousWeather) });
+    };
+    load();
+    const t = isToday ? setInterval(load, 300_000) : null;
+    return () => { alive = false; if (t) clearInterval(t); clearTimeout(retryTimer); };
+  }, [account.id, sn, date, tick]);
+
+  // Stage 2: slower context (45 days of cleaning history across plants, fault log). Fills in cards as it lands.
+  const extraKey = `${account.id}|${date}|${peerKey}|${tick}`;
+  useEffect(() => {
+    if (!sn) return undefined;
+    let alive = true;
+    let attempt = 0;
+    let retryTimer = null;
+    const load = async () => {
+      if (!alive) return;
+      const [clean, faults] = await Promise.allSettled([
+        getCleaningTracker({ accountIds: [account.id, ...peerIds], days: 45 }),
+        getDeviceFaults(account.id, sn, date),
+      ]);
+      if (!alive) return;
+      const extraFailed = clean.status === 'rejected' || (clean.status === 'fulfilled' && clean.value == null) ? ['cleaning'] : [];
+      if (extraFailed.length && attempt < 2) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
+      const ok = (r) => (r.status === 'fulfilled' ? r.value : null);
       const rawCl = ok(clean);
       // Never let days after the viewed date leak into averages, trends or wash evidence.
       const cl = rawCl ? { ...rawCl, series: (rawCl.series || []).filter((r) => r.date <= date) } : null;
-      setState({
-        date, failed, rows, weather, previousWeather, match,
-        pacing: compareWeatherPacing(match, weather, previousWeather),
-        cleaning: cl?.plantSummaries?.[account.name] || null,
-        series: (cl?.series || []).map((r) => ({ date: r.date, partial: r.isPartialDay, ...(r.plants?.[account.name] || {}) })),
-        logs: (cl?.logs || []).filter((l) => l.accountId === account.id),
-        allLogs: cl?.logs || [],
-        soil: (() => {
-          const own = (cl?.series || []).map((r) => ({ date: r.date, partial: r.isPartialDay, ...(r.plants?.[account.name] || {}) }));
-          return { model: modelEvidence(own, (cl?.logs || []).filter((l) => l.accountId === account.id).map((l) => (l.cleanedDate || '').slice(0, 10)).sort().at(-1) || null), trend: soilingTrend(own, (cl?.logs || []).filter((l) => l.accountId === account.id).map((l) => (l.cleanedDate || '').slice(0, 10)).sort().at(-1) || null), ownWash: peerIds.length ? ownWashEvidence({ ownName: account.name, plants: alignSeries(cl, account.name), logs: cl?.logs }) : null, peerWash: peerIds.length ? peerWashEvidence({ ownName: account.name, plants: alignSeries(cl, account.name), logs: cl?.logs }) : null, peerPace: peerIds.length ? peerPace({ ownName: account.name, plants: alignSeries(cl, account.name), logs: cl?.logs, today: date }) : [] };
-        })(),
+      const own = (cl?.series || []).map((r) => ({ date: r.date, partial: r.isPartialDay, ...(r.plants?.[account.name] || {}) }));
+      // A wash logged after the viewed day did not exist on that day.
+      const upTo = (l) => (l.cleanedDate || l.cleaned_date || '').slice(0, 10) <= date;
+      const allLogs = (cl?.logs || []).filter(upTo);
+      const myLogs = allLogs.filter((l) => l.accountId === account.id);
+      const lastWash = myLogs.map((l) => (l.cleanedDate || '').slice(0, 10)).sort().at(-1) || null;
+      const aligned = peerIds.length ? alignSeries(cl, account.name) : null;
+      setExtra({
+        key: extraKey, extraFailed,
+        cleaning: washSummary(own, lastWash, date),
+        series: own, logs: myLogs, allLogs,
+        soil: {
+          model: modelEvidence(own, lastWash), trend: soilingTrend(own, lastWash),
+          ownWash: aligned ? ownWashEvidence({ ownName: account.name, plants: aligned, logs: allLogs }) : null,
+          peerWash: aligned ? peerWashEvidence({ ownName: account.name, plants: aligned, logs: allLogs }) : null,
+          peerPace: aligned ? peerPace({ ownName: account.name, plants: aligned, logs: allLogs, today: date }) : [],
+        },
         faults: ok(faults)?.events || [],
       });
     };
     load();
-    const t = isToday ? setInterval(load, 300_000) : null;
-    return () => { alive = false; if (t) clearInterval(t); if (retryTimer) clearTimeout(retryTimer); };
-  }, [account.id, account.name, sn, date, tick, peerIds.join(',')]);
-  return { ...state, ready: state.date === date, reload: () => setTick((n) => n + 1) };
+    return () => { alive = false; clearTimeout(retryTimer); };
+  }, [extraKey, sn]);
+
+  const coreReady = core.date === date;
+  const extraReady = extra.key === extraKey;
+  const merged = extraReady ? extra : NO_EXTRA;
+  return {
+    ...(coreReady ? core : { date: core.date }), ...merged,
+    failed: [...(coreReady ? core.failed || [] : []), ...(extraReady ? extra.extraFailed || [] : [])],
+    ready: coreReady, extraReady, reload: () => setTick((n) => n + 1),
+  };
 }
 
 /* ----------------------------------------------------------- chart base */
-function Chart({ build, deps, height = 260, label, onTime }) {
-  const ref = useRef(null);
-  const onTimeRef = useRef(onTime);
-  onTimeRef.current = onTime;
-  const { isLight } = useTheme();
+const ChartCore = lazy(() => import('./ChartCore'));
+
+// Draws a chart only once it is near the screen, so a long page never starts every chart (or downloads the chart engine) up front.
+function Chart(props) {
+  const { height = 260 } = props;
+  const holder = useRef(null);
+  const [near, setNear] = useState(false);
   useEffect(() => {
-    if (!ref.current) return undefined;
-    const css = getComputedStyle(ref.current);
-    const theme = {
-      accent: css.getPropertyValue('--solar-accent').trim(), muted: css.getPropertyValue('--solar-muted').trim(),
-      line: css.getPropertyValue('--solar-line').trim(), ink: css.getPropertyValue('--solar-ink').trim(), paper: css.getPropertyValue('--solar-paper').trim(),
-    };
-    const chart = init(ref.current, null, { renderer: 'svg' });
-    const opt = build(theme);
-    opt.animation = false;
-    opt.tooltip = { confine: true, backgroundColor: theme.paper, borderColor: theme.line, textStyle: { color: theme.ink, fontSize: 12 }, ...opt.tooltip };
-    chart.setOption(opt);
-    if (onTimeRef.current) {
-      chart.getZr().on('click', (e) => {
-        const p = [e.offsetX, e.offsetY];
-        if (chart.containPixel('grid', p)) onTimeRef.current?.(chart.convertFromPixel('grid', p)[0]);
-      });
-      ref.current.style.cursor = 'crosshair';
-    }
-    const ro = new ResizeObserver(() => chart.resize());
-    ro.observe(ref.current);
-    return () => { ro.disconnect(); chart.dispose(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, isLight]);
-  return <div ref={ref} style={{ minHeight: height, flex: `1 1 ${height}px`, width: '100%' }} role="img" aria-label={label} />;
+    if (near || !holder.current) return undefined;
+    if (typeof IntersectionObserver === 'undefined') { setNear(true); return undefined; }
+    const io = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) { setNear(true); io.disconnect(); } }, { rootMargin: '400px 0px' });
+    io.observe(holder.current);
+    return () => io.disconnect();
+  }, [near]);
+  if (!near) return <div ref={holder} className="pd-skel pd-bone" style={{ minHeight: height, flex: `1 1 ${height}px`, width: '100%', borderRadius: 14 }} role="img" aria-label={props.label} />;
+  return <Suspense fallback={<div className="pd-skel pd-bone" style={{ minHeight: height, flex: `1 1 ${height}px`, width: '100%', borderRadius: 14 }} />}><ChartCore {...props} /></Suspense>;
 }
 const axisTheme = (t) => ({
   x: { axisLabel: { color: t.muted, fontSize: 11, hideOverlap: true }, axisLine: { lineStyle: { color: t.line } }, axisTick: { show: false }, splitLine: { show: false } },
@@ -220,40 +250,45 @@ function integrate(rows, date) {
   }
   return kwh;
 }
-function Hero({ account, data: loaded, date, settings }) {
+function Hero({ account, data: loaded, date, settings, sunset }) {
   // While another date loads, drop the previous day's rows so no stale figure is shown.
   const data = loaded.ready ? loaded : { ...loaded, rows: [], weather: null, series: [], model: null };
   const t = account.totals || {};
   const isToday = date === todayStr();
   const w = data.weather;
-  const energy = isToday ? num(t.todayGeneration) : data.rows?.length ? integrate(data.rows, date) : null;
-  const projected = isToday && w?.expectedFullDayAcKwh && w.actualVsExpectedPct ? Math.max(energy ?? 0, w.expectedFullDayAcKwh * w.actualVsExpectedPct / 100) : null;
+  const energy = isToday ? num(t.todayGeneration) : (data.series || []).find((r) => r.date === date)?.kwh ?? (data.rows?.length ? integrate(data.rows, date) : null);
   const peak = data.model?.peakAC;
   const day = (data.rows || []).filter((r) => r.timestamp >= solarDateWindow(date).begin && nonnegative(r.generationPower) > 0.02);
   const first = day[0]?.timestamp;
   const last = day.at(-1)?.timestamp;
+  // The inverter going idle at dusk is not 'offline', but the day is over: stop saying 'now' and 'on track'.
+  const live = isToday && (num(t.generationPower) ?? 0) > 0.02;
+  const pastSunset = sunset != null && Date.now() > sunset;
+  const finished = isToday && !live && (pastSunset || (last != null && Date.now() - last > 30 * 60_000));
+  const projected = isToday && !finished && !pastSunset && (w?.expectedAcKwh ?? 0) >= 1 && w?.expectedFullDayAcKwh && w.actualVsExpectedPct ? Math.max(energy ?? 0, w.expectedFullDayAcKwh * w.actualVsExpectedPct / 100) : null;
   const co2 = num(settings?.co2KgPerKwh);
-  const past = (data.series || []).filter((r) => !r.partial && r.kwh > 0).slice(-7).map((r) => r.kwh);
+  const past = (data.series || []).filter((r) => !r.partial && r.kwh > 0 && r.date < date).slice(-7).map((r) => r.kwh);
   const avg7 = past.length >= 3 ? past.reduce((a, b) => a + b, 0) / past.length : null;
-  const full = projected ?? (isToday ? null : energy);
+  const full = projected ?? (isToday && !finished ? null : energy);
   const vsAvg = avg7 && full != null ? (full / avg7 - 1) * 100 : null;
   const stats = [
-    ['Now', isToday ? f(t.generationPower, 2) : null, 'kW', Zap],
+    ['Now', isToday ? (live ? f(t.generationPower, 2) : 'Idle') : null, live ? 'kW' : '', Zap],
     ['Peak', peak ? f(peak.value, 2) : null, 'kW', Gauge],
     [isToday ? 'Yield today' : 'Yield', account.dcCapacityKwp && energy != null ? f(energy / account.dcCapacityKwp, 2) : null, 'kWh/kWp', Sun],
     ['PR', w?.performanceRatioPct != null ? f(w.performanceRatioPct, 0) : null, '%', Percent],
     ['vs 7-day avg', vsAvg != null ? `${vsAvg >= 0 ? '+' : ''}${f(vsAvg, 0)}` : null, '%', ArrowUpDown],
     ['CO₂ avoided', co2 && energy != null ? f(energy * co2, 1) : null, 'kg', Leaf],
-    ['Active', first ? `${hhmm(first)}–${isToday ? 'now' : hhmm(last)}` : null, '', Sunrise],
+    ['Active', first ? `${hhmm(first)}–${isToday && !finished ? 'now' : hhmm(last)}` : null, '', Sunrise],
     ['This month', isToday ? f(t.monthGeneration, 0) : null, 'kWh', CalendarDays],
     ['Lifetime', f(t.cumulativeGeneration, 0), 'kWh', History],
   ].filter((x) => x[1] != null);
-  const waiting = !data.ready ? ['Peak', 'PR', 'vs 7-day avg'].filter((l) => !stats.some((x) => x[0] === l)) : [];
+  const waiting = !data.ready || !data.extraReady ? ['Peak', 'PR', 'vs 7-day avg'].filter((l) => !stats.some((x) => x[0] === l)) : [];
   return (
     <Card className="pd-hero" span="2">
       <p className="pd-eyebrow">{isToday ? 'Generated today' : `Generated on ${date}`}</p>
       <p className="pd-big">{energy != null ? f(energy, 1) : '—'}<span>kWh</span></p>
       {projected && <p className="pd-proj">On track for about <b>{f(projected, 0)} kWh</b> by sunset</p>}
+      {finished && <p className="pd-proj">Done for today{w?.actualVsExpectedPct != null ? <>, <b>{f(w.actualVsExpectedPct, 0)}%</b> of the sunlight model</> : ''}</p>}
       <dl className="pd-stats">{waiting.map((l) => <div key={l}><dt>{l}</dt><dd><span className="pd-skel pd-bone" style={{ height: 22, width: 54 }} /></dd></div>)}{stats.map(([l, v, u, Icon]) => <div key={l} title={l === 'PR' ? 'Performance ratio: energy made vs what the sunlight should give' : undefined}><dt><Icon size={13} strokeWidth={1.7} aria-hidden="true" />{l}</dt><dd>{v}<small>{u}</small></dd></div>)}</dl>
     </Card>
   );
@@ -300,10 +335,10 @@ function FlowCard({ flow, device, account, profile, date }) {
         <div className="pd-pipe" data-on={live} aria-hidden="true"><i /></div>
         <div className="pd-stage" data-on={live}>
           <span className="pd-stage-ico"><TowerControl size={18} strokeWidth={1.7} aria-hidden="true" /></span>
-          <small>{hasLoad ? 'Home and grid' : 'To grid'}</small>
+          <small>{hasLoad ? 'Home and grid' : 'AC output'}</small>
           <strong>{f(hasLoad ? (flow.gridOut ?? flow.load ?? flow.ac) : flow.ac, 2) ?? '–'}<em>kW</em></strong>
-          {grid?.volts > 0 && <Bar v={Math.min(100, (grid.volts / (profile.gridMax || 253)) * 100)} tone={grid.volts >= (profile.gridWarn || 245) ? 'warn' : 'green'} />}
-          <p>{grid?.volts ? <><b>{f(grid.volts, 0)} V</b>{grid.frequency ? ` · ${f(grid.frequency, 1)} Hz` : ''}{grid.volts >= (profile.gridWarn || 245) ? ', high' : ', normal'}</> : ''}</p>
+          {grid?.volts > 0 && live && <Bar v={Math.min(100, (grid.volts / (profile.gridMax || 253)) * 100)} tone={grid.volts >= (profile.gridWarn || 245) ? 'warn' : 'green'} />}
+          <p>{grid?.volts ? <><b>{f(grid.volts, 0)} V</b>{grid.frequency ? ` · ${f(grid.frequency, 1)} Hz` : ''}{grid.volts >= (profile.gridWarn || 245) ? ', high' : ', normal'}{live || !isToday ? '' : ' · idle'}</> : ''}</p>
           <small className="pd-cap">{hasLoad ? 'Power reaching your home and the grid' : 'Power sent to the grid, and its voltage'}</small>
         </div>
       </div></div>
@@ -371,7 +406,7 @@ function PowerCard({ data, date }) {
     return {
       ac: pick('generationPower', begin, begin + DAY), dc: pick('pvPower', begin, begin + DAY),
       yest: pick('generationPower', begin - DAY, begin, DAY),
-      exp: (w?.expectedSeries?.length ? w.expectedSeries : w?.hourly || []).filter((r) => r.expectedKw != null)
+      exp: (w?.expectedSeries?.length ? w.expectedSeries : w?.hourly || []).filter((r) => r.expectedKw != null && (r.isoTime || r.isoHour))
         .map((r) => [isoMs(r.isoTime || r.isoHour) - (r.resolution === '15m' ? 450_000 : 1_800_000), r.expectedKw]).filter((p) => p[0] >= begin && p[0] < begin + DAY),
     };
   }, [rows, data.weather, begin]);
@@ -395,7 +430,7 @@ function PowerCard({ data, date }) {
   return (
     <Card title="Power through the day" icon={Zap} span="2" subtitle={caption || 'Drag the bar below the chart, or scroll and pinch, to zoom.'}
       help="AC output is what the inverter delivers. Solar input is what the panels send to the inverter; the gap between them is conversion loss. Expected is what the sunlight at your location should produce. Day before overlays yesterday so you can spot a changed shape, such as a new dip at the same hour."
-      aside={<div className="pd-legend">{toggles.map(([k, t, c]) => <button key={k} aria-pressed={show[k]} onClick={() => setShow((s) => ({ ...s, [k]: !s[k] }))}><i style={{ background: c }} />{t}{lastOf(k) != null && k !== 'yest' && k !== 'exp' ? <em>{f(lastOf(k), 2)} kW</em> : null}</button>)}</div>}>
+      aside={<div className="pd-legend">{toggles.map(([k, t, c]) => <button key={k} aria-pressed={show[k]} onClick={() => setShow((s) => ({ ...s, [k]: !s[k] }))}><i style={{ background: c }} />{t}{date === todayStr() && lastOf(k) != null && k !== 'yest' && k !== 'exp' ? <em>{f(lastOf(k), 2)} kW</em> : null}</button>)}</div>}>
       {!data.ready ? <Skeleton h={330} /> : !ser.ac.length ? (data.failed?.includes('history') ? <Retry what="power readings" onRetry={data.reload} /> : <Empty>No generation recorded for this day.</Empty>) : (
         <Chart height={340} label="Power curve" deps={[ser, show, begin, model, date]} build={(t) => {
           const ax = axisTheme(t);
@@ -488,7 +523,7 @@ function PartsCard({ weather, loading, isToday = true }) {
 }
 
 /* --------------------------------------------------------------- energy */
-function EnergyCard({ account, device, date }) {
+function EnergyCard({ account, device, date, dayKwh = null }) {
   const [dim, setDim] = useState('day');
   const [res, setRes] = useState(null);
   const [y, m, d] = date.split('-').map(Number);
@@ -514,7 +549,7 @@ function EnergyCard({ account, device, date }) {
     <Card title="Energy generated" icon={CalendarClock} subtitle="From the inverter's own energy report" help="Bars are the energy the inverter reports for each hour, day or month. The brightest bar is the best period and the dashed line is the average of the non-zero periods. Use Daily to see the month and Monthly to see the year." aside={<Segmented label="Energy range" value={dim} onChange={setDim} options={[['day', 'Hourly'], ['month', 'Daily'], ['year', 'Monthly']]} />}>
       {r === undefined ? <Skeleton h={220} /> : !values.some((v) => v != null) ? <Empty>No report data for this period yet.</Empty> : (
         <>
-          <p className="pd-kpi"><b>{f(total, 1)}</b> kWh{best != null && <small> · best {dim === 'day' ? `${labels[best]}:00` : labels[best]} with {f(values[best], 1)} kWh</small>}</p>
+          <p className="pd-kpi"><b>{f(dim === 'day' && dayKwh != null ? dayKwh : total, 1)}</b> kWh{best != null && <small> · best {dim === 'day' ? `${labels[best]}:00` : labels[best]} with {f(values[best], 1)} kWh</small>}{dim === 'day' && dayKwh != null && Math.abs(dayKwh - total) >= 0.3 && <small title="The hourly bars are rounded and run a little low; the day total comes from the inverter's daily counter."> · bars add to {f(total, 1)}</small>}</p>
           <Chart height={220} label="Energy bars" deps={[values, dim]} build={(t) => {
             const ax = axisTheme(t);
             return {
@@ -545,6 +580,7 @@ function Meter({ label, value, unit, min, max, warnAbove, digits = 1 }) {
   );
 }
 function ElectricalCard({ data, date, device, account, diagnosis }) {
+  const isToday = date === todayStr();
   const [tab, setTab] = useState('pv');
   const { begin } = solarDateWindow(date);
   const dayRows = useMemo(() => (data.rows || []).filter((r) => r.timestamp >= begin && r.timestamp < begin + DAY), [data.rows, begin]);
@@ -585,7 +621,7 @@ function ElectricalCard({ data, date, device, account, diagnosis }) {
         </ul>
       )}
       <More label="Show readings and history" defaultOpen={false}><div className="pd-tools"><Segmented label="Electrical group" value={active} onChange={setTab} options={tabs} /></div>
-      <h3 className="pd-sub3 pd-meters-title">Latest readings <small>bar shows where the value sits in its normal range</small></h3>
+      <h3 className="pd-sub3 pd-meters-title">{isToday ? 'Latest readings' : 'Readings at the end of this day'} <small>bar shows where the value sits in its normal range</small></h3>
       <div className="pd-meters">
         {active === 'pv' && strings.map((n) => (
           <div key={n} className="pd-group"><h3>String {n}</h3>
@@ -669,33 +705,35 @@ function SoilingCard({ account, data }) {
   const [note, setNote] = useState('');
   const [when, setWhen] = useState(todayStr());
   const [adding, setAdding] = useState(false);
-  if (!data.ready) return <Card title="Panel health and soiling" icon={Droplets} span="2"><Skeleton h={260} /></Card>;
+  if (!data.ready || !data.extraReady) return <Card title="Panel health and soiling" icon={Droplets} span="2"><Skeleton h={260} /></Card>;
   const s = data.cleaning;
   const series = (data.series || []).filter((r) => !r.partial);
-  const base = series.find((r) => r.expectedPrPct != null)?.expectedPrPct;
+  if (data.failed?.includes('cleaning') && !series.length) return <Card title="Panel health and soiling" icon={Droplets} span="2"><Retry what="daily history" onRetry={data.reload} /></Card>;
+  const baseVals = series.map((r) => r.expectedPrPct).filter((v) => v != null).sort((a, b) => a - b);
+  const base = baseVals.length ? baseVals[Math.floor((baseVals.length - 1) / 2)] : null;
   const low = series.filter((r) => r.kwh != null && r.expectedKwh && r.kwh / r.expectedKwh < 0.8).slice(-5).reverse();
   const m = data.soil?.model; const pw = data.soil?.peerWash;
   const ow = data.soil?.ownWash;
   const tr = data.soil?.trend;
-  const trendText = tr?.significant ? ` Output has been sliding about ${f(-tr.perDay, 1)} points a day over ${tr.days} clear days, so expect to be roughly 5 points down in about ${tr.daysTo5} days: a good time to wash.` : '';
-  const owDone = ow && !ow.pending;
+  const trendText = tr?.significant ? ` Output has been sliding about ${f(-tr.perDay, 1)} points a day over ${tr.days} clear days, so at this rate it would be roughly 5 points down about ${tr.daysTo5} days after the last clear day, so washing soon would help.` : '';
+  const owDone = ow && !ow.pending && ow.afterDays >= MIN_AFTER_DAYS;
   const washedEv = m?.verdict === 'washed' ? (owDone
     ? (ow.clear && ow.jumpPct >= 3
-      ? { tone: 'good', chip: 'Wash worked', text: `Since the wash on ${m.washDate}, output is ${Math.round(ow.jumpPct)}% above where it stood against ${ow.peer}, whose usual swing is only ±${ow.noisePct.toFixed(1)}%. That gain is the dust that came off.` }
+      ? { tone: 'good', chip: 'Wash worked', text: `Since the wash on ${m.washDate}, output is ${Math.round(ow.jumpPct)}% above where it stood against ${ow.peer}, whose usual swing is only ±${ow.noisePct.toFixed(1)}%. That gain is consistent with the dust that came off.` }
       : { tone: 'info', chip: 'No gain measured', text: `Since the wash on ${m.washDate}, output against ${ow.peer} is ${ow.jumpPct >= 0 ? '+' : ''}${Math.round(ow.jumpPct)}% (its usual swing is ±${ow.noisePct.toFixed(1)}%), over ${ow.afterDays} full day${ow.afterDays > 1 ? 's' : ''}. Washing changed nothing we can measure so far, so the earlier low reading was probably not dust. It likely came from the sunlight model, the roof direction setting or shade. A few more clear days will confirm.` })
-    : { tone: 'info', chip: 'Washed, measuring', text: `Washed on ${m.washDate}. We need one full day after the wash to measure its effect against a neighbouring plant, because part-days give a biased comparison. Check back tomorrow.` }) : null;
+    : { tone: 'info', chip: 'Washed, measuring', text: `Washed on ${m.washDate}. We need ${MIN_AFTER_DAYS} full days after the wash to measure its effect against a nearby plant${ow && !ow.pending ? ` (${ow.afterDays} so far)` : ''}, because one day is as much weather as dust. Check back in a couple of days.` }) : null;
   const ev = washedEv ? washedEv
-    : pw?.clear && pw.jumpPct >= 3 ? { tone: 'issue', chip: 'Dust likely', text: `${pw.plant} gained about ${Math.round(pw.jumpPct)}% against your plant after its wash on ${pw.date}. Nearby panels collect dust at a similar rate, so yours are probably losing a similar share.` }
+    : pw?.clear && pw.jumpPct >= 3 ? { tone: 'issue', chip: 'Dust likely', text: `${pw.plant} gained about ${Math.round(pw.jumpPct)}% against your plant after its wash on ${pw.date}. Dust may be building at a similar rate here, so yours are probably losing a similar share.` }
     : m?.verdict === 'likely' ? { tone: 'issue', chip: 'Dust likely', text: `Recent performance is ${Math.round(m.gap)} points below your best days since the last wash, well outside the usual swing of about ±${Math.round(m.noise)}.` }
     : m?.verdict === 'possible' ? { tone: 'watch', chip: 'Possible dust', text: `Performance is ${Math.round(m.gap)} points under your best days. That is above the normal swing of ±${Math.round(m.noise)} but the sunlight model alone cannot confirm dust.${trendText}` }
-    : m?.verdict === 'none' ? { tone: 'good', chip: 'No sign yet', text: `No measurable drop: recent performance is within the plant's normal swing of about ±${Math.round(m.noise)}. This is not proof the glass is clean, since the sunlight model is only a rough baseline.${trendText}` }
+    : m?.verdict === 'none' ? { tone: 'good', chip: 'No sign yet', text: `Recent performance is within the plant's normal swing of about ±${Math.round(m.noise)}. This is not proof the glass is clean, since the sunlight model is only a rough baseline.${trendText}` }
     : { tone: 'info', chip: 'Too early', text: 'Not enough clear days yet to judge dust. Dust shows as a slow slide over weeks.' };
   const tone = ev.tone;
   const logs = data.logs || [];
   const stats = s ? [
     ['Recent performance', s.recentAvg, '%', Gauge],
     ['Last washed', s.lastWashDate || 'not logged', '', Droplets], ['Days since wash', s.daysSinceWash, 'd', Clock],
-    ['Wash gain', owDone ? ow.jumpPct : (m?.days >= 3 ? s.washGainPct : null), '%', Sparkles],
+    ['Wash gain', owDone && ow.clear ? ow.jumpPct : null, '%', Sparkles],
     ['Trend', tr ? Math.round(tr.perDay * 10) / 10 : null, tr ? ' pts/day' : '', Gauge],
   ].filter((x) => x[1] != null) : [];
   const canEdit = account.canEdit !== false;
@@ -794,10 +832,10 @@ function DeviceCard({ account, device, profile, date }) {
     ['Rated output', d.capacity ? `${d.capacity} kW AC` : null, Zap],
     ['Panels', meta?.panelCount ? `${meta.panelCount} × ${meta.panelWatts} W = ${f((meta.panelCount * meta.panelWatts) / 1000, 2)} kWp` : account.dcCapacityKwp ? `${account.dcCapacityKwp} kWp (${account.dcCapacitySource === 'foxcloud' ? 'from FoxCloud' : 'configured'})` : null, Sun],
     ['Array direction', meta?.facingCardinal ? `${meta.facingCardinal}${meta.facingDeg != null ? ` ${Math.round(meta.facingDeg)}°` : ''}${meta.tiltDeg != null ? ` · tilt ${Math.round(meta.tiltDeg)}°` : ''}` : 'not set', Compass],
-    ['Connection', mod ? `${mod.signal != null ? `${mod.signal}% signal` : 'online'}${mod.softVersion ? ` · fw ${mod.softVersion}` : ''}` : device.status === 1 ? 'online' : 'offline', Wifi],
+    ['Connection', mod ? `${mod.signal != null ? `${mod.signal}% signal` : 'online'}${mod.softVersion ? ` · fw ${mod.softVersion}` : ''}` : device.status === 1 ? 'online' : sun && Date.now() > sun.sunset ? 'idle after sunset' : 'offline', Wifi],
     ['Last reading', device.lastUpdateTime ? device.lastUpdateTime.slice(0, 16).replace('T', ' ') + ' IST' : null, Clock],
     ['Installed', account.plant?.createDate ? account.plant.createDate.slice(0, 10) : null, CalendarClock],
-    ['Data allowance', q?.total ? `${q.remaining.toLocaleString('en-IN')} of ${q.total.toLocaleString('en-IN')} API calls left today` : null, Activity],
+    ['Data allowance', q?.total && q.remaining != null ? `${q.remaining.toLocaleString('en-IN')} of ${q.total.toLocaleString('en-IN')} API calls left today` : null, Activity],
     ['Sun', sun ? `${clock(sun.sunrise)} to ${clock(sun.sunset)} · ${f(sun.dayLengthH, 1)} h` : null, Sunrise],
     ['Array vs ideal', orient ? `${f(orient.relativePct, 0)}% on this day${profile.annualOrientationPct ? ` · about ${f(profile.annualOrientationPct, 0)}% over a year` : ''}` : null, Compass],
     ['Array vs inverter', profile.dcAcRatio ? `${f(profile.dcAcRatio * 100, 0)}% (${f(profile.kwp, 2)} kWp on ${f(profile.acKw, 0)} kW)` : null, Gauge],
@@ -836,7 +874,9 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   }, [data.ready, data.rows, date, device]);
   const full = useMemo(() => ({ ...data, model }), [data, model]);
   const diagnosis = useMemo(() => (data.ready ? diagnoseElectrical({ rows: data.rows || [], begin: solarDateWindow(date).begin, device, account, weather: data.weather, faults: data.faults, profile }) : null), [data, date, device, account, profile]);
-  const insights = useMemo(() => (data.ready ? buildInsights({ account, flow, device, profile, diagnosis, isToday, date, ...data }) : null), [data, account, flow, profile, diagnosis, isToday]);
+  const sunNow = profile.sun?.(date);
+  const inProgress = isToday && !(sunNow && Date.now() > sunNow.sunset);
+  const insights = useMemo(() => (data.ready && data.extraReady ? buildInsights({ account, flow, device, profile, diagnosis, isToday: inProgress, date, ...data }) : null), [inProgress, data, account, flow, profile, diagnosis, isToday]);
   const v = insights ? verdict(insights) : null;
   const partsVisible = !data.ready || (data.weather?.timeOfDay || []).filter((p) => p.vsExpectedPct != null && p.samples >= 12).length >= 2;
   const rowCount = 2 + (partsVisible ? 1 : 0) + (!data.ready || data.match ? 1 : 0);
@@ -845,7 +885,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
     <div className="pd">
       <Header account={account} date={date} setDate={setDate} v={v} />
       <div className="pd-grid">
-        <Hero account={account} data={full} date={date} settings={settings} />
+        <Hero account={account} data={full} date={date} settings={settings} sunset={profile.sun?.(date)?.sunset} />
         <FlowCard flow={flow} device={device} account={account} profile={profile} date={date} />
         <InsightsCard items={insights} onOpenSettings={onOpenSettings} />
         <PowerCard data={full} date={date} />
@@ -853,8 +893,8 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
         <div className="pd-row" data-count={rowCount}>
         <PacingCard data={data} />
         <PartsCard weather={data.weather} loading={!data.ready} isToday={isToday} />
-        <WeatherCard isToday={isToday} weather={data.ready ? data.weather : undefined} failed={data.failed?.includes('weather')} onRetry={data.reload} />
-        <EnergyCard account={account} device={device} date={date} />
+        <WeatherCard isToday={inProgress} weather={data.ready ? data.weather : undefined} failed={data.failed?.includes('weather')} onRetry={data.reload} />
+        <EnergyCard account={account} device={device} date={date} dayKwh={(data.series || []).find((r) => r.date === date)?.kwh ?? null} />
         </div>
         <Section title="Health checks" note="Panels, inverter, grid, shade and dust" />
         <ElectricalCard data={data} date={date} device={device} account={account} diagnosis={diagnosis} />

@@ -143,7 +143,7 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
         self.assertNotIn(("POST", "/open-api-hub/api-keys"), calls)
 
     def test_foxess_login_endpoint_and_add_account_never_store_password(self):
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"SOLAR_LOCAL_PREVIEW": "true"}, clear=True):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True):
             db_path = Path(root) / "solar.db"
             with (
                 patch.object(storage, "SQLITE_PATH", db_path),
@@ -185,10 +185,21 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                     self.assertTrue(api.started)
                     base = f"http://{host}:{port}"
 
+                    login = Request(
+                        f"{base}/api/auth/foxess",
+                        data=json.dumps({"username": "pugal@site.test", "password": "secret-fox-password"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(login, timeout=10) as lr:
+                        cookie = lr.headers.get("Set-Cookie", "").split(";")[0]
+                    self.assertTrue(cookie)
+                    auth = {"Content-Type": "application/json", "Cookie": cookie}
+
                     req1 = Request(
                         f"{base}/api/accounts/foxess-login",
                         data=json.dumps({"username": "pugal@site.test", "password": "secret-fox-password"}).encode(),
-                        headers={"Content-Type": "application/json"},
+                        headers=auth,
                         method="POST",
                     )
                     with urlopen(req1, timeout=10) as r1:
@@ -200,12 +211,12 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                     req2 = Request(
                         f"{base}/api/accounts",
                         data=json.dumps({"name": "Pugal Home", "foxessUsername": "pugal@site.test", "foxessPassword": "secret-fox-password"}).encode(),
-                        headers={"Content-Type": "application/json"},
+                        headers=auth,
                         method="POST",
                     )
                     with urlopen(req2, timeout=10) as r2:
                         created = json.load(r2)
-                    self.assertEqual(created["name"], "Pugal Home")
+                    self.assertTrue(created["name"])  # the sign-in already created this plant, so its existing name is kept
                     stored_raw = db_path.read_bytes()
                     self.assertNotIn(b"secret-fox-password", stored_raw)
                 finally:
@@ -579,10 +590,17 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                     thiru_accs = json.load(thiru_client.open(f"{base}/api/accounts", timeout=10))["accounts"]
                     self.assertEqual([a["name"] for a in thiru_accs], ["Thiru Roof", "Pugal Roof"])
 
-                    # Viewer cannot edit Pugal or log a wash on Pugal (403 Forbidden)
+                    # Viewer cannot change Pugal's key or log a wash on Pugal (403 Forbidden)
                     with self.assertRaises(HTTPError) as e_put:
-                        thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"dcCapacityKwp": 9.9}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10)
+                        thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"apiKey": "attacker-key-123"}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10)
                     self.assertEqual(e_put.exception.code, 403)
+
+                    # A viewer may record their own kWp for the plant: visible to them only, the owner's record is untouched
+                    mine = json.load(thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"dcCapacityKwp": 9.9}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10))
+                    self.assertEqual(mine["dcCapacityKwp"], 9.9)
+                    owner_view = next(a for a in json.load(pugal_client.open(f"{base}/api/accounts", timeout=10))["accounts"] if a["id"] == pugal_id)
+                    self.assertNotEqual(owner_view["dcCapacityKwp"], 9.9)
+                    thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"clearDcCapacity": True}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10)
 
                     today_s = datetime.now(server.SOLAR_TIMEZONE).date().isoformat()
                     with self.assertRaises(HTTPError) as e_clean:

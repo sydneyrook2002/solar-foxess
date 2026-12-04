@@ -1,0 +1,38 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "solar-backend-auth",
+      "runtimeExecutable": "D:/Solar/.venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "uvicorn",
+        "server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8002"
+      ],
+      "port": 8002
+    },
+    {
+      "name": "solar-frontend-auth",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "D:/Solar/frontend",
+        "run",
+        "dev",
+        "--",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "5175"
+      ],
+      "port": 5175,
+      "env": {
+        "SOLAR_API_TARGET": "http://127.0.0.1:8002"
+      }
+    }
+  ]
+}

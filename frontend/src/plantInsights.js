@@ -1,5 +1,6 @@
 // Turns raw telemetry, weather model and cleaning stats into a short ranked list of findings.
 // Each finding carries a plain-language explanation (learn) so the page teaches as well as reports.
+import { MIN_AFTER_DAYS } from './soilingEvidence.js';
 const pct = (v) => `${Math.round(v)}%`;
 const kwh = (v) => `${v.toFixed(1)} kWh`;
 
@@ -51,13 +52,15 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     const v = weather.actualVsExpectedPct;
     const dev = v - 100;
     const inside = Math.abs(dev) <= noise;
-    const tone = dev >= -noise ? 'good' : dev >= -(noise + 12) ? 'watch' : 'issue';
+    const fitted = weather.calibration?.status === 'fitted';
+    // Only a plant-fitted baseline can justify an 'issue'; the default 78% factor is too rough for that.
+    const tone = dev >= -noise ? 'good' : dev >= -(noise + 12) || !fitted ? 'watch' : 'issue';
     out.push({
       key: 'sky', tone, rank: tone === 'issue' ? 0 : 5,
       title: inside ? 'In line with the sunlight model' : dev > 0 ? `${pct(dev)} above the sunlight model` : `${pct(-dev)} below the sunlight model`,
       body: `${kwh(weather.actualAcKwh)} ${isToday ? 'so far ' : ''}against ${kwh(weather.expectedAcKwh)} the model expects. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.`,
       learn: {
-        what: `The model turns satellite-measured sunlight at your location into expected energy, using your configured panel size, direction and tilt. Today it says ${kwh(weather.expectedAcKwh)}; the plant made ${kwh(weather.actualAcKwh)}. ${weather?.calibration?.status && !['browser-fallback', 'default'].includes(weather.calibration.status) ? MODEL_NOTE_CAL : MODEL_NOTE_DEFAULT}`,
+        what: `The model turns satellite-measured sunlight at your location into expected energy, using your configured panel size, direction and tilt. ${isToday ? 'So far it says' : 'It says'} ${kwh(weather.expectedAcKwh)}; the plant made ${kwh(weather.actualAcKwh)}. ${weather?.calibration?.status && !['browser-fallback', 'default'].includes(weather.calibration.status) ? MODEL_NOTE_CAL : MODEL_NOTE_DEFAULT}`,
         why: inside ? `The difference is smaller than this plant's normal day-to-day swing (about ±${noise}%), so it carries no signal either way.`
           : dev > 0 ? 'Above the model usually means the model is conservative here: satellite sunlight is averaged over an area and an hour, and it misses short bright spells when sun breaks through cloud edges. It is not evidence of anything wrong.'
             : 'Well below the model can mean shade, dust, a limiting inverter or a fault, but it can also be a satellite timing error. Treat it as a prompt to look at the checks in Electrical health, not as proof.',
@@ -66,7 +69,8 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     });
   }
 
-  if (pacing && pacing.yesterdayKwh > 0.2 && pacing.yesterdayExpected > 0.1) {
+  // Both days need real sunlight behind them: a ratio of two tiny numbers swings wildly.
+  if (pacing && pacing.yesterdayKwh > 0.2 && pacing.yesterdayExpected >= 1 && pacing.todayExpected >= 1) {
     const raw = (pacing.todayKwh / pacing.yesterdayKwh - 1) * 100;
     const weatherEffect = (pacing.todayExpected / pacing.yesterdayExpected - 1) * 100;
     const adjusted = ((pacing.todayKwh / pacing.todayExpected) / (pacing.yesterdayKwh / pacing.yesterdayExpected) - 1) * 100;
@@ -90,29 +94,29 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     out.push({
       key: 'ownwash', tone: 'info', rank: 3,
       title: `Washed on ${ow.date}: waiting for one full day to measure the gain`,
-      body: `We compare whole days against ${ow.peer}, because part of today is still ahead and the two plants face different ways. Check back tomorrow.`,
-      learn: { what: `${ow.peer} sits under the same sky, so dividing your output by theirs cancels the weather. Before the wash your share was steady within ±${ow.noisePct.toFixed(1)}% over ${ow.beforeDays} days.`, why: 'Roofs facing different directions make their energy at different hours, so a half-finished day would give a wrong ratio. A full day is fair.', action: 'No action needed.' },
+      body: `We compare whole days against ${ow.peer}, because part-days mix up the two plants' different sun angles.${isToday ? ' Check back tomorrow.' : ''}`,
+      learn: { what: `${ow.peer} is close enough to share the same sky, so dividing your output by theirs cancels the weather. Before the wash your share was steady within ±${ow.noisePct.toFixed(1)}% over ${ow.beforeDays} days.`, why: 'Roofs facing different directions make their energy at different hours, so a half-finished day would give a wrong ratio. A full day is fair.', action: 'No action needed.' },
     });
   } else if (ow) {
     out.push({
       key: 'ownwash', tone: ow.clear && ow.jumpPct >= 3 ? 'good' : 'info', rank: 1,
-      title: ow.clear && ow.jumpPct >= 3 ? `Your wash on ${ow.date} lifted you about ${pct(ow.jumpPct)} against ${ow.peer}` : `No clear change yet since the ${ow.date} wash`,
+      title: ow.clear && ow.jumpPct >= 3 ? `Your wash on ${ow.date} lifted you about ${pct(ow.jumpPct)} against ${ow.peer}` : ow.afterDays < MIN_AFTER_DAYS ? `Washed on ${ow.date}: ${ow.afterDays} of ${MIN_AFTER_DAYS} full days measured` : `No clear change yet since the ${ow.date} wash`,
       body: `Per kWp you made a steady share of ${ow.peer}'s output before the wash (within ±${ow.noisePct.toFixed(1)}% over ${ow.beforeDays} days). Over ${ow.afterDays} full day${ow.afterDays > 1 ? 's' : ''} since, it is ${ow.jumpPct >= 0 ? '+' : ''}${pct(ow.jumpPct)}.`,
       learn: {
-        what: `${ow.peer} sits under the same sky, so dividing your output by theirs cancels the weather. A measured jump after your wash is consistent with the energy dust was costing you.`,
-        why: ow.clear ? 'Nothing else changed for your plant except clean glass, so the jump most likely comes from the wash.' : `The change is inside the normal day-to-day wobble (about ±${ow.noisePct.toFixed(1)}%).`,
+        what: `${ow.peer} is close enough to share the same sky, so dividing your output by theirs cancels the weather. A measured jump after your wash is consistent with the energy dust was costing you.`,
+        why: ow.clear ? 'No other change was logged for your plant besides the wash, so the jump most likely comes from it.' : `The change is inside the normal day-to-day wobble (about ±${ow.noisePct.toFixed(1)}%).`,
         action: ow.afterDays < 3 ? 'Check again in a few days: the figure firms up as more clear days arrive.' : 'No action needed.',
       },
     });
   }
   if (pw && pw.clear && pw.jumpPct >= 3) {
     out.push({
-      key: 'wash', tone: pw.jumpPct >= 8 ? 'issue' : 'watch', rank: 0,
+      key: 'wash', tone: 'watch', rank: 1,
       title: `${pw.plant}'s wash lifted it ${pct(pw.jumpPct)} above yours`,
       body: `Before the wash on ${pw.date} it made ${pct(pw.beforePct)} of your per-kWp output day after day (steady within ±${pw.noisePct.toFixed(1)}%). Since then it is ${pct(pw.jumpPct)} higher against yours. That gap is consistent with the dust it removed.`,
       learn: {
-        what: `Two plants under the same sky should keep the same ratio from day to day. ${pw.plant} kept a steady ratio against yours for ${pw.beforeDays} days, then jumped by ${pct(pw.jumpPct)} after its wash. That jump is measured, not modelled.`,
-        why: 'Nothing else changed for that plant except clean glass, so the jump is consistent with the energy dust was costing it. The two plants face different directions, which keeps the comparison approximate.',
+        what: `Two plants close enough to share a sky should keep the same ratio from day to day. ${pw.plant} kept a steady ratio against yours for ${pw.beforeDays} days, then jumped by ${pct(pw.jumpPct)} after its wash. That jump is measured, not modelled.`,
+        why: 'No other change was logged for that plant besides the wash, so the jump is consistent with the energy dust was costing it. The two plants face different directions, which keeps the comparison approximate.',
         action: pw.afterDays < 3 ? `Only ${pw.afterDays} day since the wash, so treat the number as preliminary. Wash yours and log it: your own before and after will confirm it.` : 'Wash yours and log it: your own before and after will confirm the gain.',
       },
     });
@@ -120,7 +124,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     out.push({
       key: 'panels', tone: 'good', rank: 6,
       title: `Washed on ${m.washDate}, too early to judge dust`,
-      body: m.lift != null ? `Performance since the wash is ${pct(m.after)} against ${pct(m.before)} in the 10 days before (${m.days} day${m.days === 1 ? '' : 's'} of data).` : 'Only partial-day data since the wash so far.',
+      body: m.lift != null ? `Performance since the wash is ${pct(m.after)} against ${pct(m.before)} in the 10 days before (${m.days} day${m.days === 1 ? '' : 's'} of data).` : `Only partial-day data since the wash${isToday ? ' so far' : ''}.`,
       learn: {
         what: 'Performance ratio (PR) is energy made divided by the energy the sunlight should give. A wash resets dust to zero, so judging starts from the wash date.',
         why: 'Dust needs a couple of weeks to build up again. If output still looks low right after a wash, the cause is not dust: look at the Electrical health checks and the plant direction and tilt settings.',
@@ -159,10 +163,10 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
           action: 'Look at the roof at that hour for shadows. If a shadow is the cause, trimming or moving the object recovers the energy. If nothing shades the array, check the configured direction and tilt in plant settings.',
         },
       });
-    } else if (best.vsExpectedPct - worst.vsExpectedPct > 30) {
+    } else if (best.vsExpectedPct - worst.vsExpectedPct > 40) {
       out.push({
         key: 'tod', tone: 'watch', rank: 4, title: `${best.label} runs ${pct(best.vsExpectedPct - 100)} above the model, ${worst.label.toLowerCase()} does not`,
-        body: `${best.label} produced ${pct(best.vsExpectedPct)} of the model's estimate while ${worst.label.toLowerCase()} produced ${pct(worst.vsExpectedPct)}. The real panel direction probably differs from what is configured.`,
+        body: `${best.label} produced ${pct(best.vsExpectedPct)} of the model's estimate while ${worst.label.toLowerCase()} produced ${pct(worst.vsExpectedPct)}. One day is not proof, but the real panel direction may differ from what is configured.`,
         cta: 'site',
         learn: {
           what: `The model predicts how much power the panels give in each part of the day from the sun's position and the direction and tilt you configured. ${direction} In the ${best.label.toLowerCase()} (${best.window}) the plant made ${f2(best.actualAvgKw)} kW against ${f2(best.expectedAvgKw)} kW predicted, and in the ${worst.label.toLowerCase()} ${f2(worst.actualAvgKw)} against ${f2(worst.expectedAvgKw)}.`,
@@ -180,9 +184,9 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     out.push({
       key: 'peer', tone: tone === 'watch' && dev > 0 ? 'good' : tone, rank: pp.clear && dev < 0 ? 0 : 5,
       title: !pp.clear ? `Tracking ${pp.plant} as usual` : dev < 0 ? `${pct(-dev)} behind ${pp.plant} compared with normal` : `${pct(dev)} ahead of ${pp.plant} compared with normal`,
-      body: `Per kWp you normally make ${pct(pp.usualPct)} of ${pp.plant}'s output (steady within ±${pp.noisePct.toFixed(1)}% over ${pp.days} days). On ${pp.date} that ratio ${pp.clear ? (dev < 0 ? 'slipped' : 'rose') : 'held'}.`,
+      body: `Per kWp you normally make ${pct(pp.usualPct)} of ${pp.plant}'s output (steady within ±${pp.noisePct.toFixed(1)}% over ${pp.days} days). Over the last ${pp.recentDays || 3} days that ratio ${pp.clear ? (dev < 0 ? 'slipped' : 'rose') : 'held'}.`,
       learn: {
-        what: `Both plants sit under the same sky, so cloud and sunshine cancel out when you divide one by the other. This is a measured comparison with no weather model involved. Your usual ratio to ${pp.plant} is ${pct(pp.usualPct)}.`,
+        what: `Both plants are close enough to share a sky, so cloud and sunshine cancel out when you divide one by the other. This is a measured comparison with no weather model involved. Your usual ratio to ${pp.plant} is ${pct(pp.usualPct)}.`,
         why: pp.clear ? (dev < 0 ? 'When your share drops while theirs holds, something changed on your side: dust, a new shadow, a string or the inverter. It could also be a short outage that hit only one of you.' : 'A rise usually means they lost output (dust, shade, outage) or you just cleaned.') : `The change is inside the normal day-to-day wobble (about ±${pp.noisePct.toFixed(1)}%), so nothing stands out.`,
         action: pp.clear && dev < 0 ? 'Check the diagnosis in Electrical health, then look at the panels and inverter.' : 'No action needed.',
       },
@@ -221,7 +225,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     });
   }
 
-  if (flow?.efficiency != null && flow.pv > 0.3 && flow.efficiency < 90) {
+  if (isToday && flow?.efficiency != null && flow.pv > 2 && flow.efficiency < 90) {
     out.push({ key: 'conv', tone: 'watch', rank: 2, title: `Inverter converting at ${pct(flow.efficiency)}`, body: 'DC to AC conversion is below the usual 94 to 98%. Check inverter temperature and ventilation.',
       learn: { what: 'The inverter turns the panels\' DC power into AC for your home. Some energy is always lost as heat.', why: 'Below about 94% the unit is losing more than normal, often because it is hot or running outside its best range.', action: 'Check airflow and direct sun on the inverter, and compare the inverter temperature trend.' } });
   }
@@ -241,6 +245,8 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
 const f2 = (v) => (v == null ? '–' : Number(v).toFixed(2));
 
 export function verdict(insights) {
+  // Nothing to judge is not the same as running well.
+  if (!insights.some((i) => ['good', 'watch', 'issue'].includes(i.tone))) return { tone: 'info', text: 'Not enough data yet' };
   if (insights.some((i) => i.tone === 'issue')) return { tone: 'issue', text: 'Needs attention' };
   if (insights.some((i) => i.tone === 'watch')) return { tone: 'watch', text: 'Worth a look' };
   return { tone: 'good', text: 'Running well' };

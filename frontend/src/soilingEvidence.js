@@ -4,6 +4,10 @@ const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
 const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null; };
 const sd = (a) => { const m = mean(a); return a.length > 2 ? Math.sqrt(mean(a.map((x) => (x - m) ** 2))) : null; };
 
+// A wash can only be judged after this many complete days: one day is weather noise as much as dust.
+export const MIN_AFTER_DAYS = 3;
+const quantile = (a, q) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor((s.length - 1) * q))] : null; };
+
 export function modelEvidence(series, washDate) {
   let days = series.filter((r) => !r.partial && r.weatherPrPct != null && r.weatherPrPct > 20);
   if (washDate) {
@@ -16,13 +20,14 @@ export function modelEvidence(series, washDate) {
     }
     days = post;
   }
-  if (days.length < (washDate ? 7 : 10)) return { verdict: 'insufficient', days: days.length };
+  if (days.length < (washDate ? 8 : 12)) return { verdict: 'insufficient', days: days.length };
   const prs = days.map((r) => r.weatherPrPct);
   const recent = median(prs.slice(-5));
-  const best = median([...prs.slice(-30)].sort((a, b) => b - a).slice(0, 5));
+  // The upper quartile of the window, not the top few days: picking the very best days makes every plant look like it has a gap.
+  const best = quantile(prs.slice(-30), 0.75);
   const noise = sd(prs.slice(-14)) ?? 6;
   const gap = best - recent;
-  const verdict = gap >= 8 && gap >= 2 * noise ? 'likely' : gap >= 5 && gap >= 1 * noise ? 'possible' : 'none';
+  const verdict = gap >= 8 && gap >= 2.5 * noise ? 'likely' : gap >= 5 && gap >= 1.5 * noise ? 'possible' : 'none';
   return { verdict, recent, best, gap, noise, days: days.length };
 }
 
@@ -39,7 +44,7 @@ export function peerWashEvidence({ ownName, plants, logs }) {
     if (before.length < 5 || !after.length) continue;
     const jump = (mean(after) / mean(before) - 1) * 100;
     const noise = ((sd(before) ?? 0) / mean(before)) * 100;
-    out.push({ plant: log.plantName, date: washDate, beforePct: mean(before) * 100, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: Math.abs(jump) >= Math.max(3, 2.5 * noise) });
+    out.push({ plant: log.plantName, date: washDate, beforePct: mean(before) * 100, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: after.length >= MIN_AFTER_DAYS && Math.abs(jump) >= Math.max(3, 2.5 * noise) });
   }
   const byJump = (a, b) => Math.abs(b.jumpPct) - Math.abs(a.jumpPct);
   return out.filter((o) => o.clear).sort(byJump)[0] || out.sort(byJump)[0] || null;
@@ -63,15 +68,15 @@ export function peerPace({ ownName, plants, logs, today }) {
     const washed = (logs || []).some((l) => l.plantName === name && (l.cleanedDate || '').slice(0, 10) >= new Date(Date.parse(`${today}T12:00:00Z`) - 14 * 86_400_000).toISOString().slice(0, 10));
     if (washed) continue;
     const rows = plants.filter((r) => !r.partial && r.own?.specificYield > 0.3 && r.peer[name]?.specificYield > 0.3);
-    if (rows.length < 8) continue;
+    if (rows.length < 10) continue;
     const ratios = rows.map((r) => r.peer[name].specificYield / r.own.specificYield);
-    const recent = ratios.slice(-2); const base = ratios.slice(-12, -2);
-    if (base.length < 6) continue;
+    const recent = ratios.slice(-3); const base = ratios.slice(-13, -3);
+    if (base.length < 7) continue;
     const bm = median(base); const noise = ((sd(base) ?? 0) / bm) * 100;
     // own plant relative to the peer: > 0 means we are doing better than usual
     const devPct = (bm / mean(recent) - 1) * 100;
     if (noise > 10) continue;
-    out.push({ plant: name, devPct, noisePct: noise, usualPct: (1 / bm) * 100, days: base.length, date: rows.at(-1).date, clear: Math.abs(devPct) >= Math.max(4, 2.5 * noise) });
+    out.push({ plant: name, devPct, noisePct: noise, usualPct: (1 / bm) * 100, days: base.length, recentDays: recent.length, date: rows.at(-1).date, clear: Math.abs(devPct) >= Math.max(4, 2.5 * noise) });
   }
   return out.sort((a, b) => (b.clear - a.clear) || (a.noisePct - b.noisePct));
 }
@@ -93,7 +98,7 @@ export function ownWashEvidence({ ownName, plants, logs }) {
       if (noise > 10) continue;
       if (!after.length) { out.push({ peer: name, date: washDate, pending: true, noisePct: noise, beforeDays: before.length, afterDays: 0, clear: false, jumpPct: 0 }); continue; }
       const jump = (mean(after) / mean(before) - 1) * 100;
-      out.push({ peer: name, date: washDate, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: Math.abs(jump) >= Math.max(3, 2.5 * noise) });
+      out.push({ peer: name, date: washDate, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: after.length >= MIN_AFTER_DAYS && Math.abs(jump) >= Math.max(3, 2.5 * noise) });
     }
   }
   return out.sort((a, b) => a.noisePct - b.noisePct)[0] || null;

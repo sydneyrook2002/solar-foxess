@@ -55,4 +55,3 @@ Sign-in is FoxCloud only. Users sign in with the FoxCloud username and password 
 
 To compare against another plant, open **Plants → Add a comparison plant** and use either that plant's FoxCloud login (its existing API key is reused) or an Open API key it shared. Comparison plants are read-only.
 
-For local previews with an isolated database, `SOLAR_LOCAL_PREVIEW=true` skips the sign-in requirement outside Render.

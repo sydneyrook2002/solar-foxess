@@ -64,6 +64,7 @@ from storage import (
     restore_vault_snapshot,
     update_account_primary_sn,
     update_settings,
+    set_link_overrides,
     update_stored_account,
     upsert_foxess_workspace_login,
     workspace_account_count,
@@ -143,7 +144,7 @@ def _verify_session_token(token: str | None):
 
 
 def _auth_required() -> bool:
-    return RUNNING_ON_RENDER or os.getenv("SOLAR_LOCAL_PREVIEW", "").lower() != "true"
+    return True
 
 
 def _current_session_user(request: Request):
@@ -247,6 +248,18 @@ def _clear_cache() -> None:
         for key in list(_cache):
             if key[0] == workspace_id.get():
                 del _cache[key]
+
+
+def _run_in_pool(fn, items, workers: int) -> list[Any]:
+    """Run fn over items side by side. Each task gets a copy of the request context, so it still sees the signed-in workspace."""
+    import contextvars
+
+    items = list(items)
+    if not items:
+        return []
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, fn, item) for item in items]
+        return [f.result() for f in futures]
 
 
 def _clear_all_caches() -> None:
@@ -996,7 +1009,16 @@ def add_account(payload: AccountPayload, request: Request) -> dict[str, Any]:
 def edit_account(account_id: str, payload: AccountUpdatePayload, request: Request) -> dict[str, Any]:
     previous = get_account_or_404(account_id)
     if not previous.can_edit:
-        raise HTTPException(status_code=403, detail="Comparison plants are read-only. Only the plant owner can edit its setup.")
+        # A viewer may record their own details for the plant (used for their comparisons) but cannot change the owner's record.
+        if payload.apiKey or payload.baseUrl or payload.foxessUsername:
+            raise HTTPException(status_code=403, detail="Comparison plants are read-only. Only the plant owner can change its key or region.")
+        set_link_overrides(
+            account_id,
+            site_meta=None if payload.clearSiteMeta else payload.siteMeta,
+            dc_capacity_kwp=None if payload.clearDcCapacity else payload.dcCapacityKwp,
+        )
+        _clear_all_caches()
+        return _serialize_account_summary(get_account_or_404(account_id))
     api_key = (payload.apiKey or "").strip() or None
     base_url = payload.baseUrl or previous.base_url
     if not api_key and payload.foxessUsername and payload.foxessPassword:
@@ -1210,16 +1232,11 @@ def get_device_history(
 
 
 def _fleet_weather_fallback(acc_list: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, float | None, float | None, str | None]:
-    """Find best fleet location fallback from any pinned plant coordinates or FoxESS plant address."""
-    for a in acc_list:
-        prof = resolve_site_profile(a.get("siteMeta"), a.get("arraySpec"))
-        if prof.get("latitude") is not None and prof.get("longitude") is not None:
-            return a.get("plant"), prof["latitude"], prof["longitude"], prof.get("locationLabel")
-    wx_plant = next(
-        (a.get("plant") for a in acc_list if isinstance(a.get("plant"), dict) and (a["plant"].get("city") or a["plant"].get("address"))),
-        None,
-    )
-    return wx_plant, None, None, None
+    """Plants are in different places, so a plant without its own location gets no sunlight data.
+
+    It used to borrow the first pinned plant's coordinates, which gave other plants the wrong sky.
+    """
+    return None, None, None, None
 
 
 def _plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profile: dict):
@@ -1647,6 +1664,15 @@ def get_cleaning_tracker(
     days: int = Query(45, ge=7, le=90),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
+    # The whole answer is kept for two minutes (and cleared whenever a wash is logged or a plant changes).
+    key = repr(("cleaning-response", tuple(sorted(account_ids or [])), reference_id, days))
+    cached = _get_cached(key, force_refresh=refresh, ttl=120)
+    if cached is not None:
+        return cached
+    return _set_cached(key, _cleaning_payload(account_ids, reference_id, days, refresh))
+
+
+def _cleaning_payload(account_ids: list[str] | None, reference_id: str | None, days: int, refresh: bool) -> dict[str, Any]:
     overview = get_overview(refresh=False)
     acc_list = overview.get("accounts", [])
     if account_ids:
@@ -1666,6 +1692,7 @@ def get_cleaning_tracker(
     daily_by_plant: dict[str, dict[str, float]] = {}
     plant_capacities: dict[str, float | None] = {}
     cfg_by_label: dict[str, tuple[Any, dict[str, Any]]] = {}
+    monthly_jobs: list[tuple[Any, ...]] = []
     for acc_snap in acc_list:
         acc_id = acc_snap["id"]
         label = acc_snap["name"]
@@ -1680,8 +1707,14 @@ def get_cleaning_tracker(
             continue
         acc_cfg = get_account_or_404(acc_id)
         cfg_by_label[label] = (acc_cfg, acc_snap)
-        for y, m in months_needed:
-            daily_by_plant[label].update(_fetch_monthly_daily_kwh(acc_cfg, sn, y, m, refresh=refresh))
+        monthly_jobs.extend((label, acc_cfg, sn, y, m) for y, m in months_needed)
+
+    def _month(job):
+        job_label, job_cfg, job_sn, jy, jm = job
+        return job_label, _fetch_monthly_daily_kwh(job_cfg, job_sn, jy, jm, refresh=refresh)
+
+    for job_label, month_data in _run_in_pool(_month, monthly_jobs, 8):
+        daily_by_plant[job_label].update(month_data)
 
     # Fetch Open-Meteo irradiance over the cleaning window so cloudy days aren't misread as dust/soiling
     all_dates = sorted({
@@ -1735,6 +1768,7 @@ def get_cleaning_tracker(
 
     # Inspect FoxESS fault history for any past low-output anomaly days (<65% of Open-Meteo sky expected or fleet ref)
     faults_by_plant_day: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    fault_jobs: list[tuple[Any, ...]] = []
     today_iso = today_date.isoformat()
     ref_label = next(iter(daily_by_plant.keys()), None)
     for label, (acc_cfg, acc_snap) in cfg_by_label.items():
@@ -1766,30 +1800,36 @@ def get_cleaning_tracker(
             ref_kwh = daily_by_plant.get(ref_label or "", {}).get(d_s)
             if (exp_kwh and exp_kwh >= 3.0 and kwh < exp_kwh * 0.65) or (ref_kwh and ref_kwh >= 5.0 and label != ref_label and kwh < ref_kwh * 0.55):
                 flagged_days.append(d_s)
-        for d_s in flagged_days[-4:]:
-            fc_key = f"fault-hist-clean:{acc_cfg.id}:{sn}:{d_s}"
-            evs = _get_cached(fc_key, ttl=86400, force_refresh=refresh)
-            if evs is None:
-                try:
-                    raw_faults = FoxESSClient(api_key=acc_cfg.api_key, base_url=acc_cfg.base_url).get_fault_history(sn, d_s)
-                    recs = raw_faults.get("faults") if isinstance(raw_faults, dict) else []
-                    evs = []
-                    seen_codes: set[str] = set()
-                    for item in recs or []:
-                        if not isinstance(item, dict):
-                            continue
-                        code = str(item.get("faultCode") or "").strip()
-                        msg = str(item.get("faultMessage") or "Inverter fault").strip()
-                        key_cm = f"{code}:{msg}"
-                        if key_cm in seen_codes:
-                            continue
-                        seen_codes.add(key_cm)
-                        evs.append({"code": code, "message": msg})
-                except Exception:
-                    evs = []
-                _set_cached(fc_key, evs)
-            if evs:
-                faults_by_plant_day.setdefault(label, {})[d_s] = evs
+        fault_jobs.extend((label, acc_cfg, sn, d_s) for d_s in flagged_days[-4:])
+
+    def _fault_day(job):
+        job_label, job_cfg, job_sn, job_day = job
+        fc_key = f"fault-hist-clean:{job_cfg.id}:{job_sn}:{job_day}"
+        evs = _get_cached(fc_key, ttl=86400, force_refresh=refresh)
+        if evs is None:
+            try:
+                raw_faults = FoxESSClient(api_key=job_cfg.api_key, base_url=job_cfg.base_url).get_fault_history(job_sn, job_day)
+                recs = raw_faults.get("faults") if isinstance(raw_faults, dict) else []
+                evs = []
+                seen_codes: set[str] = set()
+                for item in recs or []:
+                    if not isinstance(item, dict):
+                        continue
+                    code = str(item.get("faultCode") or "").strip()
+                    msg = str(item.get("faultMessage") or "Inverter fault").strip()
+                    key_cm = f"{code}:{msg}"
+                    if key_cm in seen_codes:
+                        continue
+                    seen_codes.add(key_cm)
+                    evs.append({"code": code, "message": msg})
+            except Exception:
+                evs = []
+            _set_cached(fc_key, evs)
+        return job_label, job_day, evs
+
+    for job_label, job_day, evs in _run_in_pool(_fault_day, fault_jobs, 8):
+        if evs:
+            faults_by_plant_day.setdefault(job_label, {})[job_day] = evs
 
     ref_name = name_by_id.get(reference_id or "") or next(iter(name_by_id.values()), None)
     raw_logs = list_cleaning_logs()
@@ -1905,6 +1945,7 @@ def _build_diagnostics_payload(
 
     plant_histories: dict[str, list[dict[str, Any]]] = {}
     plant_meta: dict[str, dict[str, Any]] = {}
+    history_jobs: list[tuple[Any, ...]] = []
 
     for acc_snap in acc_list:
         acc_id = acc_snap["id"]
@@ -1946,22 +1987,33 @@ def _build_diagnostics_payload(
 
         history_key = repr(("diagnostic-history", acc_id, sn, begin_ms, end_ms // 60_000))
         history = _get_cached(history_key, force_refresh=refresh)
-        try:
-            if history is None:
-                acc_cfg = get_account_or_404(acc_id)
-                client = FoxESSClient(api_key=acc_cfg.api_key, base_url=acc_cfg.base_url)
-                res = client.get_history_data(
-                    sn=sn,
-                    variables=diagnostic_variables(metric_map),
-                    begin_ms=begin_ms,
-                    end_ms=end_ms,
-                )
-                history = res[0].get("datas", []) if isinstance(res, list) and res else []
-                _set_cached(history_key, history)
+        if history is not None:
             plant_histories[acc_name] = history
+        else:
+            history_jobs.append((acc_id, acc_name, sn, metric_map, history_key))
+
+    # One FoxESS call per plant, run side by side instead of one after another.
+    def _fetch_history(job):
+        job_id, job_name, job_sn, job_metrics, job_key = job
+        try:
+            acc_cfg = get_account_or_404(job_id)
+            client = FoxESSClient(api_key=acc_cfg.api_key, base_url=acc_cfg.base_url)
+            res = client.get_history_data(
+                sn=job_sn,
+                variables=diagnostic_variables(job_metrics),
+                begin_ms=begin_ms,
+                end_ms=end_ms,
+            )
+            data = res[0].get("datas", []) if isinstance(res, list) and res else []
+            _set_cached(job_key, data)
+            return job_name, data, False
         except Exception:
-            plant_histories[acc_name] = []
-            plant_meta[acc_name]["historyUnavailable"] = True
+            return job_name, [], True
+
+    for job_name, data, failed in _run_in_pool(_fetch_history, history_jobs, 6):
+        plant_histories[job_name] = data
+        if failed:
+            plant_meta[job_name]["historyUnavailable"] = True
 
     fb_plant, fb_lat, fb_lon, fb_label = _fleet_weather_fallback(acc_list)
     plant_weather_map: dict[str, dict[str, Any]] = {}

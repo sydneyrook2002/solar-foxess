@@ -365,6 +365,17 @@ def _initialize_storage() -> None:
             )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS user_plant_links_acc_idx ON user_plant_links (account_id)")
+        # A viewer's own notes about a comparison plant (location, tilt, facing, kWp). They never change the owner's record.
+        if mode == "postgres":
+            cur.execute("ALTER TABLE user_plant_links ADD COLUMN IF NOT EXISTS site_meta_override TEXT")
+            cur.execute("ALTER TABLE user_plant_links ADD COLUMN IF NOT EXISTS dc_override DOUBLE PRECISION")
+        else:
+            cur.execute("PRAGMA table_info(user_plant_links)")
+            lcols = {r["name"] for r in cur.fetchall()}
+            if "site_meta_override" not in lcols:
+                cur.execute("ALTER TABLE user_plant_links ADD COLUMN site_meta_override TEXT")
+            if "dc_override" not in lcols:
+                cur.execute("ALTER TABLE user_plant_links ADD COLUMN dc_override REAL")
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -697,7 +708,8 @@ def list_stored_accounts() -> list[StoredAccount]:
             f"""
             SELECT a.id, a.name, a.api_key, a.base_url, a.dc_capacity_kwp, a.sort_order,
                    a.array_spec, a.site_meta, a.workspace_id AS owner_workspace_id, a.primary_sn,
-                   l.role AS link_role, l.alias_name, l.is_primary, l.sort_order AS link_order
+                   l.role AS link_role, l.alias_name, l.is_primary, l.sort_order AS link_order,
+                   l.site_meta_override, l.dc_override
             FROM accounts a
             JOIN user_plant_links l ON l.account_id = a.id
             WHERE l.workspace_id = {ph}
@@ -709,16 +721,23 @@ def list_stored_accounts() -> list[StoredAccount]:
         rows = cur.fetchall()
         if mode == "sqlite":
             conn.commit()
+        def _viewer_meta(r):
+            base = normalize_site_meta(r["site_meta"])
+            if r["owner_workspace_id"] == scope:
+                return base
+            mine = normalize_site_meta(r["site_meta_override"])
+            return {**(base or {}), **mine} if mine else base
+
         return [
             StoredAccount(
                 id=r["id"],
                 name=(r["alias_name"] or r["name"]) if r["owner_workspace_id"] != scope else r["name"],
                 api_key=r["api_key"],
                 base_url=r["base_url"],
-                dc_capacity_kwp=r["dc_capacity_kwp"],
+                dc_capacity_kwp=(r["dc_override"] if r["owner_workspace_id"] != scope and r["dc_override"] else r["dc_capacity_kwp"]),
                 sort_order=int(r["link_order"] or r["sort_order"] or 0),
                 array_spec=r["array_spec"],
-                site_meta=normalize_site_meta(r["site_meta"]),
+                site_meta=_viewer_meta(r),
                 owner_workspace_id=r["owner_workspace_id"],
                 primary_sn=r["primary_sn"],
                 access_role="owner" if r["owner_workspace_id"] == scope else (r["link_role"] or "viewer"),
@@ -728,6 +747,23 @@ def list_stored_accounts() -> list[StoredAccount]:
         ]
     finally:
         conn.close()
+
+
+def set_link_overrides(account_id: str, *, site_meta: dict[str, Any] | None, dc_capacity_kwp: float | None) -> bool:
+    """Save this user's own details for a plant they only view. Passing None clears that override."""
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    meta = normalize_site_meta(site_meta)
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            f"UPDATE user_plant_links SET site_meta_override = {ph}, dc_override = {ph} WHERE workspace_id = {ph} AND account_id = {ph}",
+            (json.dumps(meta) if meta else None, dc_capacity_kwp, workspace_id.get(), account_id),
+        )
+        changed = cur.rowcount > 0
+        conn.commit()
+        return changed
 
 
 def update_account_primary_sn(account_id: str, primary_sn: str | None) -> None:
