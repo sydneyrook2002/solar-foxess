@@ -20,8 +20,16 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
     const lastTs = Date.parse(lu.replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(lu) ? '' : '+05:30'));
     const stale = Number.isFinite(lastTs) && Date.now() - lastTs > 30 * 60_000;
     const hourIst = new Date(Date.now() + 19_800_000).getUTCHours();
-    const flag = faults > 0 ? `${faults} fault${faults === 1 ? '' : 's'}` : hourIst >= 9 && hourIst < 16 && (!online || stale) ? 'No data in daylight' : !kwp ? 'Needs details' : null;
-    return { flag, a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
+    // What the readings alone can honestly say. It is a status, not a performance score: judging output needs the
+    // plant's own sky, which the Compare and plant pages do.
+    const daylight = hourIst >= 9 && hourIst < 16;
+    const status = faults > 0 ? { tone: 'bad', label: `${faults} fault${faults === 1 ? '' : 's'}` }
+      : daylight && (!online || stale) ? { tone: 'warn', label: 'No data in daylight' }
+      : now != null && now > 0.02 ? { tone: 'good', label: 'Producing' }
+      : daylight && (today ?? 0) < 0.05 ? { tone: 'warn', label: 'Not producing in daylight' }
+      : { tone: 'idle', label: today != null && today > 0.05 ? 'Done for now' : 'Idle' };
+    const flag = !kwp ? 'Needs details' : null;
+    return { status, flag, a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
   });
   const totalNow = rows.reduce((s, r) => s + (r.now || 0), 0);
   const totalToday = rows.reduce((s, r) => s + (r.today || 0), 0);
@@ -36,12 +44,13 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
         <div key={label} className="pd-fleet-group">
           {rows.some((r) => r.a.canEdit === false) && <h3>{label}</h3>}
           <ul>
-            {list.map(({ a, now, today, kwp, online, share, yieldKwp, flag }) => (
+            {list.map(({ a, now, today, kwp, online, share, yieldKwp, flag, status }) => (
               <li key={a.id}>
                 <button type="button" aria-pressed={a.id === selectedId} onClick={() => onSelect(a.id)}>
                   <span className="pd-fleet-name"><i data-on={online} aria-hidden="true" />{a.name}</span>
                   {now != null && now > 0.02 ? <strong>{fmt(now, 2)}<em>kW</em></strong> : <strong>{fmt(today, 1)}<em>kWh today</em></strong>}
-                  {flag && <span className="pd-flag">{flag}</span>}
+                  <span className="pd-fleet-status" data-tone={status.tone}>{status.label}</span>
+                  {flag && <span className="pd-flag" data-soft>{flag}</span>}
                   {share != null && <span className="pd-fbar"><i style={{ width: `${Math.max(2, share)}%` }} /></span>}
                   <span className="pd-fleet-foot">{now != null && now > 0.02 ? <><b>{fmt(today, 1)}</b> kWh today</> : 'Idle'}{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} kWh/kWp` : ''}</span>
                 </button>

@@ -65,6 +65,7 @@ from storage import (
     restore_vault_snapshot,
     update_account_primary_sn,
     update_settings,
+    contribute_plant_details,
     set_link_overrides,
     update_stored_account,
     upsert_foxess_workspace_login,
@@ -294,6 +295,8 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         "dcCapacityKwp": acc.dc_capacity_kwp,
         "arraySpec": acc.array_spec,
         "siteMeta": acc.site_meta,
+        "siteSource": getattr(acc, "site_source", None),
+        "dcSource": getattr(acc, "dc_source", None),
         "keyPreview": acc.key_preview,
         "accessRole": acc.access_role,
         "canEdit": acc.can_edit,
@@ -846,6 +849,8 @@ def _serialize_account_summary(acc: AccountConfig) -> dict[str, Any]:
         "dcCapacityKwp": acc.dc_capacity_kwp,
         "arraySpec": acc.array_spec,
         "siteMeta": acc.site_meta,
+        "siteSource": getattr(acc, "site_source", None),
+        "dcSource": getattr(acc, "dc_source", None),
         "keyPreview": acc.key_preview,
         "accessRole": acc.access_role,
         "canEdit": acc.can_edit,
@@ -1014,13 +1019,15 @@ def edit_account(account_id: str, payload: AccountUpdatePayload, request: Reques
         # A viewer may record their own details for the plant (used for their comparisons) but cannot change the owner's record.
         if payload.apiKey or payload.baseUrl or payload.foxessUsername:
             raise HTTPException(status_code=403, detail="Comparison plants are read-only. Only the plant owner can change its key or region.")
-        set_link_overrides(
+        saved = contribute_plant_details(
             account_id,
-            site_meta=None if payload.clearSiteMeta else payload.siteMeta,
-            dc_capacity_kwp=None if payload.clearDcCapacity else payload.dcCapacityKwp,
+            site_meta=payload.siteMeta,
+            dc_capacity_kwp=payload.dcCapacityKwp,
+            clear_site_meta=bool(payload.clearSiteMeta),
+            clear_dc=bool(payload.clearDcCapacity),
         )
         _clear_all_caches()
-        return _serialize_account_summary(get_account_or_404(account_id))
+        return {**_serialize_account_summary(get_account_or_404(account_id)), "detailsSaved": saved}
     api_key = (payload.apiKey or "").strip() or None
     base_url = payload.baseUrl or previous.base_url
     if not api_key and payload.foxessUsername and payload.foxessPassword:

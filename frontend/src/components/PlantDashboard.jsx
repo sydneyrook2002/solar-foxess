@@ -235,6 +235,7 @@ function Header({ account, date, setDate, v }) {
           <MapPin size={13} aria-hidden="true" />{meta?.locationLabel || 'Location not set'}
           {account.dcCapacityKwp ? ` · ${account.dcCapacityKwp} kWp` : ''}
           {meta?.facingCardinal ? ` · faces ${meta.facingCardinal}` : ''}
+          {(account.siteSource === 'community' || account.dcSource === 'community') && <small className="pd-unverified" title="Details came from another user of this app, not the plant's owner. They may be wrong."> · details from another user, unverified</small>}
         </p>
       </div>
       <div className="pd-datebar">

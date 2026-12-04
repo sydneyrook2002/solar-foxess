@@ -601,6 +601,12 @@
 .pd-drill > div { padding: 10px 12px; border-radius: 12px; background: var(--solar-paper); }
 .pd-checks ul { margin: 4px 0 0; padding-left: 18px; color: var(--solar-muted); } .pd-checks li { margin: 3px 0; }
 
+.pd-unverified { color: #b45309; font-weight: 500; }
+.pd-fleet-status { justify-self: start; padding: 2px 8px; border-radius: 999px; font-size: .7rem; font-weight: 600; color: var(--solar-muted); background: color-mix(in srgb, var(--solar-muted) 14%, transparent); }
+.pd-fleet-status[data-tone="good"] { color: #059669; background: color-mix(in srgb, #10b981 16%, transparent); }
+.pd-fleet-status[data-tone="warn"] { color: #b45309; background: color-mix(in srgb, #f59e0b 18%, transparent); }
+.pd-fleet-status[data-tone="bad"] { color: #b91c1c; background: color-mix(in srgb, #dc2626 14%, transparent); }
+.pd-flag[data-soft] { color: var(--solar-muted); background: color-mix(in srgb, var(--solar-muted) 14%, transparent); }
 .pd-flag { justify-self: start; padding: 2px 8px; border-radius: 999px; font-size: .7rem; font-weight: 600; color: #b91c1c; background: color-mix(in srgb, #dc2626 14%, transparent); }
 
 .pd-evidence { padding: 0 !important; background: none !important; }

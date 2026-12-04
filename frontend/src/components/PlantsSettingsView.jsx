@@ -132,7 +132,7 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
     try {
       const dcTrim = editDc.trim();
       const specSummary = buildArraySpecSummary(editSiteMeta);
-      await updateAccount(accId, {
+      const saved = await updateAccount(accId, {
         name: editName.trim() || undefined,
         apiKey: editKey.trim() || undefined,
         dcCapacityKwp: dcTrim ? Number(dcTrim) : null,
@@ -143,7 +143,9 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
         clearSiteMeta: !editSiteMeta,
       });
       setEditingId(null);
-      setPlantSuccess('Plant updated.');
+      setPlantSuccess(saved?.detailsSaved === 'shared' ? 'Saved. These details are now shared with everyone comparing this plant, marked as unverified.'
+        : saved?.detailsSaved === 'locked' ? 'Saved for you only. Another user updated the shared details in the last 24 hours.'
+        : saved?.detailsSaved === 'private' ? 'Saved for you only. The plant owner has already entered these details.' : 'Plant updated.');
       await onDataChanged(true);
     } catch (err) {
       setPlantError(err.message);

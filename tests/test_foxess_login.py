@@ -595,11 +595,14 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                         thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"apiKey": "attacker-key-123"}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10)
                     self.assertEqual(e_put.exception.code, 403)
 
-                    # A viewer may record their own kWp for the plant: visible to them only, the owner's record is untouched
+                    # The owner has not entered a kWp, so a viewer's value is shared as unverified community data;
+                    # the owner's own record (the real field) is untouched and would override it.
                     mine = json.load(thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"dcCapacityKwp": 9.9}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10))
                     self.assertEqual(mine["dcCapacityKwp"], 9.9)
+                    self.assertEqual(mine["detailsSaved"], "shared")
                     owner_view = next(a for a in json.load(pugal_client.open(f"{base}/api/accounts", timeout=10))["accounts"] if a["id"] == pugal_id)
-                    self.assertNotEqual(owner_view["dcCapacityKwp"], 9.9)
+                    self.assertEqual(owner_view["dcCapacityKwp"], 9.9)
+                    self.assertEqual(owner_view["dcSource"], "community")
                     thiru_client.open(Request(f"{base}/api/accounts/{pugal_id}", data=json.dumps({"clearDcCapacity": True}).encode(), headers={"Content-Type": "application/json"}, method="PUT"), timeout=10)
 
                     today_s = datetime.now(server.SOLAR_TIMEZONE).date().isoformat()

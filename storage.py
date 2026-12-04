@@ -14,7 +14,7 @@ import uuid
 from contextvars import ContextVar
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -64,6 +64,9 @@ class StoredAccount:
     primary_sn: str | None = None
     access_role: str = "owner"
     is_primary: bool = False
+    # Where the shown details came from: 'owner', 'community' (another user), 'mine' (private to this user) or None.
+    site_source: str | None = None
+    dc_source: str | None = None
 
     @property
     def can_edit(self) -> bool:
@@ -346,6 +349,20 @@ def _initialize_storage() -> None:
                 cur.execute("ALTER TABLE accounts ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'owner'")
             if "primary_sn" not in cols:
                 cur.execute("ALTER TABLE accounts ADD COLUMN primary_sn TEXT")
+        # Details any linked user may contribute for a plant nobody (or not the owner) has described. The owner's own
+        # fields always win; these only fill gaps and are labelled as unverified.
+        for col, typ in (("community_site_meta", "TEXT"), ("community_dc", "DOUBLE PRECISION" if mode == "postgres" else "REAL"),
+                         ("community_by", "TEXT"), ("community_at", "TEXT")):
+            if mode == "postgres":
+                cur.execute(f"ALTER TABLE accounts ADD COLUMN IF NOT EXISTS {col} {typ}")
+            else:
+                cur.execute("PRAGMA table_info(accounts)")
+                if col not in {r["name"] for r in cur.fetchall()}:
+                    cur.execute(f"ALTER TABLE accounts ADD COLUMN {col} {typ}")
+        cur.execute("""CREATE TABLE IF NOT EXISTS plant_details_history (
+            id TEXT PRIMARY KEY, account_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
+            site_meta TEXT, dc_kwp DOUBLE PRECISION, created_at TEXT NOT NULL
+        )""")
         cur.execute("CREATE INDEX IF NOT EXISTS accounts_workspace_idx ON accounts (workspace_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS accounts_primary_sn_idx ON accounts (primary_sn)")
         cur.execute("""CREATE TABLE IF NOT EXISTS plant_share_invites (
@@ -716,7 +733,8 @@ def list_stored_accounts() -> list[StoredAccount]:
             SELECT a.id, a.name, a.api_key, a.base_url, a.dc_capacity_kwp, a.sort_order,
                    a.array_spec, a.site_meta, a.workspace_id AS owner_workspace_id, a.primary_sn,
                    l.role AS link_role, l.alias_name, l.is_primary, l.sort_order AS link_order,
-                   l.site_meta_override, l.dc_override
+                   l.site_meta_override, l.dc_override,
+                   a.community_site_meta, a.community_dc
             FROM accounts a
             JOIN user_plant_links l ON l.account_id = a.id
             WHERE l.workspace_id = {ph}
@@ -728,23 +746,35 @@ def list_stored_accounts() -> list[StoredAccount]:
         rows = cur.fetchall()
         if mode == "sqlite":
             conn.commit()
-        def _viewer_meta(r):
-            base = normalize_site_meta(r["site_meta"])
-            if r["owner_workspace_id"] == scope:
-                return base
-            mine = normalize_site_meta(r["site_meta_override"])
-            return {**(base or {}), **mine} if mine else base
+        def _details(r):
+            """Effective (site meta, kWp, site source, kWp source): this user's own > the owner's > other users'."""
+            owner_meta = normalize_site_meta(r["site_meta"])
+            shared_meta = normalize_site_meta(r["community_site_meta"])
+            meta = {**(shared_meta or {}), **(owner_meta or {})} or None
+            site_src = "owner" if owner_meta else "community" if shared_meta else None
+            dc = r["dc_capacity_kwp"] or r["community_dc"] or None
+            dc_src = "owner" if r["dc_capacity_kwp"] else "community" if r["community_dc"] else None
+            if r["owner_workspace_id"] != scope:
+                mine = normalize_site_meta(r["site_meta_override"])
+                if mine:
+                    meta, site_src = {**(meta or {}), **mine}, "mine"
+                if r["dc_override"]:
+                    dc, dc_src = r["dc_override"], "mine"
+            return meta, dc, site_src, dc_src
 
+        details = {r["id"]: _details(r) for r in rows}
         return [
             StoredAccount(
                 id=r["id"],
                 name=(r["alias_name"] or r["name"]) if r["owner_workspace_id"] != scope else r["name"],
                 api_key=r["api_key"],
                 base_url=r["base_url"],
-                dc_capacity_kwp=(r["dc_override"] if r["owner_workspace_id"] != scope and r["dc_override"] else r["dc_capacity_kwp"]),
+                dc_capacity_kwp=details[r["id"]][1],
                 sort_order=int(r["link_order"] or r["sort_order"] or 0),
                 array_spec=r["array_spec"],
-                site_meta=_viewer_meta(r),
+                site_meta=details[r["id"]][0],
+                site_source=details[r["id"]][2],
+                dc_source=details[r["id"]][3],
                 owner_workspace_id=r["owner_workspace_id"],
                 primary_sn=r["primary_sn"],
                 access_role="owner" if r["owner_workspace_id"] == scope else (r["link_role"] or "viewer"),
@@ -771,6 +801,96 @@ def set_link_overrides(account_id: str, *, site_meta: dict[str, Any] | None, dc_
         changed = cur.rowcount > 0
         conn.commit()
         return changed
+
+
+COMMUNITY_LOCK_HOURS = 24
+
+
+def contribute_plant_details(
+    account_id: str,
+    *,
+    site_meta: dict[str, Any] | None,
+    dc_capacity_kwp: float | None,
+    clear_site_meta: bool = False,
+    clear_dc: bool = False,
+) -> str | None:
+    """A linked (non-owner) user describes a plant.
+
+    A field the owner has not filled in goes to the shared record, so every user comparing that inverter benefits,
+    labelled as coming from another user. A field the owner already filled in, or one edited by someone else in the
+    last day, is saved as this user's private override instead. Returns 'shared', 'private', 'locked' (private
+    because of the daily limit) or None when the plant is not linked to this user.
+    """
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    scope = workspace_id.get()
+    new_meta = None if clear_site_meta else normalize_site_meta(site_meta)
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            f"""SELECT a.site_meta, a.dc_capacity_kwp, a.community_site_meta, a.community_dc, a.community_by, a.community_at,
+                       a.workspace_id AS owner_ws, l.site_meta_override, l.dc_override
+                FROM accounts a JOIN user_plant_links l ON l.account_id = a.id
+                WHERE a.id = {ph} AND l.workspace_id = {ph}""",
+            (account_id, scope),
+        )
+        row = cur.fetchone()
+        if not row or row["owner_ws"] == scope:
+            return None
+        locked = False
+        if row["community_by"] and row["community_by"] != scope and row["community_at"]:
+            try:
+                age = datetime.now(timezone.utc) - datetime.fromisoformat(row["community_at"])
+                locked = age < timedelta(hours=COMMUNITY_LOCK_HOURS)
+            except ValueError:
+                locked = False
+        owner_has_site = bool(normalize_site_meta(row["site_meta"]))
+        owner_has_dc = bool(row["dc_capacity_kwp"])
+        share_site = not owner_has_site and not locked
+        share_dc = not owner_has_dc and not locked
+
+        c_meta, c_dc = row["community_site_meta"], row["community_dc"]
+        o_meta, o_dc = row["site_meta_override"], row["dc_override"]
+        wrote_shared = False
+        if clear_site_meta:
+            o_meta = None
+            if row["community_by"] == scope:
+                c_meta, wrote_shared = None, True
+        elif new_meta is not None:
+            if share_site:
+                c_meta, o_meta, wrote_shared = json.dumps(new_meta, separators=(",", ":")), None, True
+            else:
+                # Keep only what differs from the owner's record, so later changes by the owner still show through.
+                owner_meta = normalize_site_meta(row["site_meta"]) or {}
+                diff = {k: v for k, v in new_meta.items() if owner_meta.get(k) != v}
+                o_meta = json.dumps(diff, separators=(",", ":")) if diff else None
+        if clear_dc:
+            o_dc = None
+            if row["community_by"] == scope:
+                c_dc, wrote_shared = None, True
+        elif dc_capacity_kwp is not None:
+            if share_dc:
+                c_dc, o_dc, wrote_shared = dc_capacity_kwp, None, True
+            else:
+                o_dc = None if owner_has_dc and abs(dc_capacity_kwp - float(row["dc_capacity_kwp"])) < 1e-9 else dc_capacity_kwp
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if wrote_shared:
+            cur.execute(
+                f"UPDATE accounts SET community_site_meta = {ph}, community_dc = {ph}, community_by = {ph}, community_at = {ph} WHERE id = {ph}",
+                (c_meta, c_dc, scope, now_iso, account_id),
+            )
+            cur.execute(
+                f"INSERT INTO plant_details_history (id, account_id, workspace_id, site_meta, dc_kwp, created_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
+                (f"pdh-{uuid.uuid4().hex[:10]}", account_id, scope, c_meta, c_dc, now_iso),
+            )
+        cur.execute(
+            f"UPDATE user_plant_links SET site_meta_override = {ph}, dc_override = {ph} WHERE workspace_id = {ph} AND account_id = {ph}",
+            (o_meta, o_dc, scope, account_id),
+        )
+        conn.commit()
+    return "shared" if wrote_shared else "locked" if locked else "private"
 
 
 def update_account_primary_sn(account_id: str, primary_sn: str | None) -> None:
