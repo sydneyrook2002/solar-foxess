@@ -1306,11 +1306,12 @@ def _period_end(dimension: str, year: int, month: int | None, day: int | None) -
 
 
 def _report_raw(acc: AccountConfig, sn: str, dimension: str, year: int, month: int | None, day: int | None, variables: list[str] | None = None) -> Any:
-    """An energy report (day, month or year). A finished period is read from the database for good; the running one for half an hour."""
+    """An energy report (day, month or year). A finished period is read from the database for good; the running one briefly."""
     store_key = f"rep:{dimension}:{year}-{month or 0}-{day or 0}"
     var = ",".join(variables or ["default"])
     hit = get_history_day(sn, store_key, [var]).get(var)
-    if hit and (hit[1] >= _period_end(dimension, year, month, day) + 86_400 or time.time() - hit[1] < 1800):
+    running_fresh = CACHE_TTL_SECONDS if dimension == "day" else 900  # today's figure must not lag; a running month or year can
+    if hit and (hit[1] >= _period_end(dimension, year, month, day) + 86_400 or time.time() - hit[1] < running_fresh):
         return hit[0]["res"]
     client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
     res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
