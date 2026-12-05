@@ -33,22 +33,30 @@ function useDiagnostics({ ids, reference, period, custom, guide, active, version
   const [res, setRes] = useState({ key: null });
   const [tick, setTick] = useState(0);
   const [start, end] = useMemo(() => rangeFor(period, custom), [period, custom, version, tick]);
-  const key = JSON.stringify([ids, reference, period, custom, guide, tick, version]);
+  // A range that ended more than an hour ago cannot change, so a new overview reading must not re-fetch it.
+  const live = end >= toSolarDatetimeInput(new Date(Date.now() - 3_600_000));
+  const baseKey = JSON.stringify([ids, reference, period, custom, guide]);
+  const key = JSON.stringify([baseKey, tick, live ? version : 0]);
   useEffect(() => {
     if (!active || !(start < end)) return undefined;
     let alive = true; let attempt = 0; let timer;
     const run = () => getDiagnostics({ startDate: start, endDate: end, referenceId: reference, accountIds: ids, voltThreshold: guide })
-      .then((diag) => alive && setRes({ key, diag }))
+      .then((diag) => alive && setRes({ key, baseKey, diag }))
       .catch((err) => {
         if (!alive) return;
-        if (attempt < 2) { attempt += 1; timer = setTimeout(run, 3000 * attempt); } else setRes({ key, error: err?.message || 'Comparison request failed.' });
+        if (attempt < 2) { attempt += 1; timer = setTimeout(run, 3000 * attempt); } else setRes((cur) => ({ key, baseKey, diag: cur.baseKey === baseKey ? cur.diag : null, error: err?.message || 'Comparison request failed.' }));
       });
     run();
     return () => { alive = false; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, active]);
   const done = res.key === key;
-  return { diag: done ? res.diag : null, error: done ? res.error : null, loading: !done, reload: () => setTick((n) => n + 1), start, end, valid: start < end };
+  // Same plants and period, newer reading: keep showing the last answer (dimmed) while the new one loads.
+  const sameInputs = res.baseKey === baseKey;
+  return {
+    diag: done || sameInputs ? res.diag : null, error: done ? res.error : null, loading: !done && !(sameInputs && res.diag),
+    refreshing: !done && sameInputs && !!res.diag, reload: () => setTick((n) => n + 1), start, end, valid: start < end,
+  };
 }
 
 const CATEGORY = {
@@ -455,7 +463,7 @@ export default function CompareDashboard({ accounts, active = true, dataVersion,
     if (ids.includes(id) && ids.length <= 2) return;
     setSelection(ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]);
   };
-  const { diag, error, loading, reload, start, end, valid } = useDiagnostics({ ids, reference, period, custom, guide, active, version: dataVersion });
+  const { diag, error, loading, refreshing, reload, start, end, valid } = useDiagnostics({ ids, reference, period, custom, guide, active, version: dataVersion });
   const colorOf = useMemo(() => {
     const order = accounts.map((a) => a.name);
     return (n) => COLORS[Math.max(0, order.indexOf(n)) % COLORS.length];
@@ -517,7 +525,7 @@ export default function CompareDashboard({ accounts, active = true, dataVersion,
               <Card span="2"><Skeleton h={34} /><Skeleton h={300} /></Card>
             </div>
           ) : (
-            <div className="pd-grid">
+            <div className="pd-grid" data-refreshing={refreshing ? '' : undefined} aria-busy={refreshing || undefined}>
               <Leaderboard diag={diag} colorOf={colorOf} onOpenSettings={onOpenSettings} onOpenPlant={onSelectAccount ? (name) => { const a = accounts.find((x) => x.name === name); if (a) onSelectAccount(a.id); } : null} />
               <InsightsCard items={insights} onOpenSettings={onOpenSettings} title="What the comparison says" subtitle="Tap a finding to see the evidence and what to do."
                 help="Each finding combines the matched energy, the time of day, the electrical readings and what is known about each roof. Where a plant's direction or size is unknown, the app says so instead of guessing a cause." />

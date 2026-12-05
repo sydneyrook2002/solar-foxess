@@ -707,6 +707,7 @@
 .pd[data-stale-sun] .pd-wx:hover { opacity: .85; }
 /* Saved copy from the last visit: dimmed until fresh data replaces it, then it brightens. */
 .pd-grid { transition: opacity .35s ease, filter .35s ease; }
+.pd-grid[data-refreshing] { opacity: .55; filter: saturate(.7); transition: opacity .2s; }
 .pd[data-saved] .pd-grid { opacity: .55; filter: saturate(.6); }
 .pd-saved, .solar-saved { margin: 0 0 10px; font-size: .78rem; color: var(--solar-muted); }
 .solar-main { transition: opacity .35s ease, filter .35s ease; }

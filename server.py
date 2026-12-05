@@ -178,6 +178,15 @@ def _current_session_user(request: Request):
     return None
 
 
+# When a signed-in person last used the app, per workspace. Health pings and rejected requests do not count.
+_workspace_activity: dict[str, float] = {}
+WARM_WHILE_ACTIVE_SECONDS = 15 * 60
+
+
+def _touch_activity(ws: str) -> None:
+    _workspace_activity[ws] = time.monotonic()
+
+
 @app.middleware("http")
 async def require_dashboard_auth(request: Request, call_next):
     path = request.url.path
@@ -195,6 +204,7 @@ async def require_dashboard_auth(request: Request, call_next):
         return JSONResponse({"detail": "Not found."}, status_code=404, headers={"Cache-Control": "no-store"})
 
     if not await run_in_threadpool(_auth_required):
+        _touch_activity(workspace_id.get())
         return await call_next(request)
 
     user = await run_in_threadpool(_current_session_user, request)
@@ -204,6 +214,7 @@ async def require_dashboard_auth(request: Request, call_next):
             status_code=401,
             headers={"Cache-Control": "no-store"},
         )
+    _touch_activity(user["id"])
     scope = workspace_id.set(user["id"])
     try:
         if user["id"] != OWNER_WORKSPACE and path in {"/api/config/vault", "/api/config/restore-vault"}:
@@ -268,12 +279,21 @@ def _set_cached(key: str, data: Any) -> Any:
 
 
 _swr_inflight: set[tuple[Any, str]] = set()
+# Everything asked for recently, so a background warmer can keep it fresh and the next visitor never waits on FoxESS or Open-Meteo.
+_swr_registry: dict[tuple[Any, str], dict[str, Any]] = {}
 
 
-def _swr(key: str, fresh: int, stale: int, compute, *, force: bool = False, cacheable=lambda r: True):
+def _swr(key: str, fresh: int, stale: int, compute, *, force: bool = False, cacheable=lambda r: True, warm: int | None = None):
     """Stale-while-revalidate: an answer younger than `fresh` seconds is served as is; one up to `stale` seconds old
     is served at once while a background refresh runs; anything older (or a forced refresh) is computed now."""
     scoped_key = (workspace_id.get(), key)
+    with _cache_lock:
+        _swr_registry[scoped_key] = {
+            "ws": scoped_key[0], "key": key, "compute": compute, "cacheable": cacheable,
+            "warm": warm or int(stale * 0.8), "seen": time.monotonic(),
+        }
+        while len(_swr_registry) > 200:
+            _swr_registry.pop(next(iter(_swr_registry)))
     if not force:
         with _cache_lock:
             entry = _cache.get(scoped_key)
@@ -303,6 +323,55 @@ def _swr(key: str, fresh: int, stale: int, compute, *, force: bool = False, cach
     if cacheable(result):
         _set_cached(key, result)
     return result
+
+
+def _warm_once() -> None:
+    now = time.monotonic()
+    ist_hour = datetime.now(SOLAR_TIMEZONE).hour
+    night = not (5 <= ist_hour < 20)  # nothing changes overnight, so keep quiet and spare the free API limits
+    for scoped_key, e in list(_swr_registry.items()):
+        if now - e["seen"] > 6 * 3600:
+            _swr_registry.pop(scoped_key, None)
+            continue
+        with _cache_lock:
+            entry = _cache.get(scoped_key)
+            busy = scoped_key in _swr_inflight
+        age = now - entry[0] if entry else None
+        # Nobody is looking: spend no FoxESS or Open-Meteo calls at all.
+        if now - _workspace_activity.get(e["ws"], -1e9) > WARM_WHILE_ACTIVE_SECONDS:
+            continue
+        if busy or (age is not None and age < e["warm"] * (6 if night else 1)):
+            continue
+        with _cache_lock:
+            _swr_inflight.add(scoped_key)
+        token = workspace_id.set(e["ws"])
+        try:
+            result = e["compute"]()
+            if e["cacheable"](result):
+                _set_cached(e["key"], result)
+        except Exception:  # noqa: BLE001
+            logging.getLogger("uvicorn.error").exception("warmer failed for %s", e["key"])
+        finally:
+            workspace_id.reset(token)
+            with _cache_lock:
+                _swr_inflight.discard(scoped_key)
+
+
+def _warmer_loop() -> None:
+    time.sleep(3)
+    while True:
+        try:
+            _warm_once()
+        except Exception:  # noqa: BLE001
+            logging.getLogger("uvicorn.error").exception("warmer loop error")
+        time.sleep(30)
+
+
+@app.on_event("startup")
+def _start_warmer() -> None:
+    # On Render (it sets RENDER) or when asked for with SOLAR_WARMER=1; never inside tests, which start the app with a cleared environment.
+    if os.environ.get("SOLAR_WARMER") == "1" or (os.environ.get("RENDER") and os.environ.get("SOLAR_WARMER") != "0"):
+        Thread(target=_warmer_loop, daemon=True, name="cache-warmer").start()
 
 
 def _clear_cache() -> None:
@@ -1202,18 +1271,34 @@ def post_restore_vault(payload: VaultRestorePayload) -> dict[str, Any]:
     return res
 
 
+def _overview_any_age() -> dict[str, Any]:
+    """The plant list (names, devices, sizes, locations) of the last overview, however old.
+
+    History, comparison and cleaning work only need that structure, not the live reading, so they must not make
+    FoxESS calls just because the two-minute live reading expired.
+    """
+    with _cache_lock:
+        entry = _cache.get((workspace_id.get(), "overview"))
+    return entry[1] if entry is not None else get_overview(refresh=False)
+
+
+def _live_ttl() -> int:
+    """How long a live reading stays fresh: 2 minutes in daylight, 30 minutes after dark, when nothing is changing."""
+    return LIVE_CACHE_SECONDS if 5 <= datetime.now(SOLAR_TIMEZONE).hour < 20 else 1800
+
+
 @app.get("/api/overview")
 def get_overview(refresh: bool = Query(False)) -> dict[str, Any]:
     if refresh:
         return _overview_compute(True)
     # A reading up to 10 minutes old is shown at once and refreshed behind the scenes; the page labels the reading time.
     # _overview_compute stores its own result, so the wrapper does not.
-    return _swr("overview", LIVE_CACHE_SECONDS, 600, lambda: _overview_compute(False), cacheable=lambda r: False)
+    return _swr("overview", _live_ttl(), max(600, _live_ttl() * 4), lambda: _overview_compute(False), cacheable=lambda r: False, warm=LIVE_CACHE_SECONDS - 10)
 
 
 def _overview_compute(refresh: bool) -> dict[str, Any]:
     with _overview_lock():
-        cached = _get_cached("overview", ttl=30 if refresh else LIVE_CACHE_SECONDS)
+        cached = _get_cached("overview", ttl=30 if refresh else _live_ttl())
         if cached is not None:
             return {**cached, "cached": True}
 
@@ -1359,7 +1444,7 @@ def _report_raw(acc: AccountConfig, sn: str, dimension: str, year: int, month: i
     var = ",".join(variables or ["default"])
     hit = get_history_day(sn, store_key, [var]).get(var)
     running_fresh = CACHE_TTL_SECONDS if dimension == "day" else 900  # today's figure must not lag; a running month or year can
-    if hit and (hit[1] >= _period_end(dimension, year, month, day) + 86_400 or time.time() - hit[1] < running_fresh):
+    if hit and (hit[1] >= _period_end(dimension, year, month, day) + 3600 or time.time() - hit[1] < running_fresh):
         return hit[0]["res"]
     client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
     res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
@@ -1416,6 +1501,30 @@ def get_device_history(
         begin_ms = int(begin_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
         end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
         cache_key = f"history:{account_id}:{sn}:range:{begin_ms}:{end_ms // 60_000}:{','.join(var_list)}"
+        today_start_ms = int(datetime.now(SOLAR_TIMEZONE).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+        if end_ms <= today_start_ms:
+            # A custom time range inside finished days is cut from the stored whole days, so it never calls FoxESS again.
+            cached = _get_cached(cache_key)
+            if cached is not None:
+                return cached
+            day_list = [(begin_dt.date() + timedelta(days=i)).isoformat() for i in range((end_dt.date() - begin_dt.date()).days + 1)]
+            try:
+                per_day = _run_in_pool(lambda d: _history_day_series(acc, sn, d, var_list), day_list, 3)
+            except FoxESSError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            merged: dict[str, dict[str, Any]] = {}
+            for series_map in per_day:
+                for v, series in series_map.items():
+                    slot = merged.setdefault(v, {**{k: val for k, val in series.items() if k != "data"}, "data": []})
+                    for pt in series.get("data", []):
+                        try:
+                            ts = int(datetime.strptime(str(pt["time"])[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+                        except (KeyError, ValueError):
+                            continue
+                        if begin_ms <= ts <= end_ms:
+                            slot["data"].append(pt)
+            data = [{"deviceSN": sn, "datas": [merged[v] for v in var_list if v in merged]}]
+            return _set_cached(cache_key, {"hours": hours, "begin": begin_ms, "end": end_ms, "data": data})
     else:
         end_ms = int(time.time() * 1000)
         begin_ms = end_ms - hours * 3600 * 1000
@@ -1521,7 +1630,9 @@ def get_account_weather(
 
 def _account_weather_compute(account_id: str, hours: int, start_date: str | None, end_date: str | None, refresh: bool) -> dict[str, Any]:
     acc = get_account_or_404(account_id)
-    overview = get_overview(refresh=False)
+    # A finished day needs no live reading, so it must not trigger FoxESS calls; only a window that includes today does.
+    includes_today = not start_date or (end_date or start_date) >= datetime.now(SOLAR_TIMEZONE).date().isoformat()
+    overview = get_overview(refresh=False) if includes_today else _overview_any_age()
     acc_list = overview.get("accounts", [])
     acc_snap = next((a for a in acc_list if a["id"] == account_id), None)
     if not acc_snap:
@@ -1705,7 +1816,7 @@ def compare_history(
     if cached is not None:
         return cached
 
-    overview = get_overview(refresh=False)
+    overview = _overview_any_age()
     end_ms = int(time.time() * 1000)
     begin_ms = end_ms - hours * 3600 * 1000
 
@@ -1771,7 +1882,7 @@ def compare_report(
     if cached is not None:
         return cached
 
-    overview = get_overview(refresh=False)
+    overview = _overview_any_age()
     by_slot: dict[int, dict[str, Any]] = {}
     account_names: list[str] = []
 
@@ -1821,7 +1932,7 @@ def compare_monthly_drift(
     if cached is not None:
         return cached
 
-    overview = get_overview(refresh=False)
+    overview = _overview_any_age()
     acc_list = overview.get("accounts", [])
     if account_ids:
         wanted = set(account_ids)
@@ -1991,7 +2102,7 @@ def get_sunlight_check(days: int = Query(30, ge=7, le=60), refresh: bool = Query
 
 def _sunlight_check_payload(days: int) -> dict[str, Any]:
     from statistics import median as _med
-    accounts = get_overview(refresh=False).get("accounts", [])
+    accounts = _overview_any_age().get("accounts", [])
     sites: dict[tuple[float, float], list[str]] = {}
     for a in accounts:
         m = a.get("siteMeta") or {}
@@ -2058,7 +2169,7 @@ def get_cleaning_tracker(
 
 
 def _cleaning_payload(account_ids: list[str] | None, reference_id: str | None, days: int, refresh: bool) -> dict[str, Any]:
-    overview = get_overview(refresh=False)
+    overview = _overview_any_age()
     acc_list = overview.get("accounts", [])
     if account_ids:
         wanted = set(account_ids)

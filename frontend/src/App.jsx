@@ -21,11 +21,12 @@ const Overview = lazy(() => import('./components/Overview'));
 const ComparisonView = lazy(() => import('./components/ComparisonView'));
 const PlantsSettingsView = lazy(() => import('./components/PlantsSettingsView'));
 
+import { isDaylightIST } from './solarTime';
 const REFRESH_INTERVAL = 3 * 60_000; // FoxESS reports every 5 minutes
 const STALE_AFTER = 2 * 60_000; // coming back to the tab after this long refreshes at once
 
 export default function App() {
-  const [view, setView] = useState('home');
+  const [view, setView] = useState(() => { const v = localStorage.getItem('solar-view-v1'); return ['home', 'compare', 'cleaning', 'settings'].includes(v) ? v : 'home'; });
   const [comparisonOpened, setComparisonOpened] = useState(false);
   const [theme, setTheme] = useState(() => localStorage.getItem('solar-theme-v2') === 'light' ? 'light' : 'dark');
   const [session, setSession] = useState(null);
@@ -36,7 +37,8 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [backgroundError, setBackgroundError] = useState('');
-  const [selectedAccountId, setSelectedAccountId] = useState('');
+  // Remembered across refreshes so reloading the page stays on the plant you were looking at.
+  const [selectedAccountId, setSelectedAccountId] = useState(() => localStorage.getItem('solar-plant-v1') || '');
   const [globalTime, setGlobalTime] = useState(() => ({
     preset: 'today',
     focusDate: toSolarDatetimeInput(new Date()).slice(0, 10),
@@ -148,7 +150,9 @@ export default function App() {
   useEffect(() => {
     refreshSessionAndLoad();
     const refreshVisible = () => {
-      if (!document.hidden && Date.now() - lastRequest.current >= STALE_AFTER) {
+      // After dark nothing changes, so the timer stops re-fetching (a long-idle tab still refreshes when you return to it).
+      const needed = isDaylightIST() ? STALE_AFTER : 30 * 60_000;
+      if (!document.hidden && Date.now() - lastRequest.current >= needed) {
         setSession((cur) => {
           if (!cur?.authRequired || cur?.authenticated) loadData(false, true);
           return cur;
@@ -201,6 +205,7 @@ export default function App() {
   const handleSelectAccount = (accountId) => {
     if (accountId !== selectedAccountId) window.scrollTo(0, 0);
     setSelectedAccountId(accountId);
+    try { localStorage.setItem('solar-plant-v1', accountId); } catch { /* storage may be blocked */ }
     openView('account');
   };
 
@@ -208,6 +213,7 @@ export default function App() {
     const next = rawNext === 'account' ? 'home' : rawNext;
     if (next === 'compare') setComparisonOpened(true);
     setView(next);
+    try { localStorage.setItem('solar-view-v1', next); } catch { /* storage may be blocked */ }
     if (view !== next) {
       if (window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search);
       window.scrollTo(0, 0);

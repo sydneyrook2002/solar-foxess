@@ -1,6 +1,6 @@
 import { plantConfidence } from '../confidence.js';
 import { getSnap, putSnap } from '../snapshot.js';
-import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowRight, BatteryCharging, CalendarClock, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock, CloudSun, Compass, Cpu, Droplets, Gauge, Info,
   ArrowLeftRight, ArrowUpDown, RefreshCw, BadgeCheck, CalendarDays, History, Leaf, MapPin, Percent, PlugZap, Ruler, SlidersHorizontal, SunMedium, TowerControl, Users, Sparkles, Sun, Sunrise, Sunset, Thermometer, TrendingUp, TriangleAlert, Wallet, Wifi, Zap, SlidersHorizontal as SetupIcon, CircleCheck,
@@ -17,7 +17,7 @@ import { diagnoseElectrical } from '../electricalDiagnosis';
 import { buildIssues, CHECKS, EVENT_LABEL, voltageVsExport, dataQuality, lossBreakdown } from '../issues';
 import { siteProfile } from '../siteProfile';
 import { EARLY_AFTER_DAYS, MIN_AFTER_DAYS, alignSeries, fleetGap, modelEvidence, ownWashEvidence, peerPace, peerWashEvidence, soilingTrend } from '../soilingEvidence';
-import { shiftSolarDate, solarDateWindow, toSolarDatetimeInput } from '../solarTime';
+import { isDaylightIST, shiftSolarDate, solarDateWindow, toSolarDatetimeInput } from '../solarTime';
 import { useTheme } from '../theme';
 import './dashboard.css';
 
@@ -94,7 +94,8 @@ function useDashboard(account, device, date, peerIds) {
       if (!failed.length) putSnap(snapKey, raw);
     };
     load();
-    const t = isToday ? setInterval(load, 300_000) : null;
+    // Only while the sun is up and the tab is visible; a finished day never changes.
+    const t = isToday ? setInterval(() => { if (isDaylightIST() && !document.hidden) load(); }, 300_000) : null;
     return () => { alive = false; if (t) clearInterval(t); clearTimeout(retryTimer); };
   }, [account.id, sn, date, tick, siteKey]);
 
@@ -138,10 +139,11 @@ function useDashboard(account, device, date, peerIds) {
     getSnap(snapKey).then((snap) => { if (alive && !fresh && snap?.data) { cachedShown = true; build(snap.data.cl, snap.data.faults || [], [], snap.at); } });
     const load = async () => {
       if (!alive) return;
-      const [clean, faults, sunC] = await Promise.allSettled([
+      // The sunlight check is a side note: it must never hold up the page, so it is not awaited with the rest.
+      const sunP = getSunlightCheck().catch(() => null);
+      const [clean, faults] = await Promise.allSettled([
         getCleaningTracker({ accountIds: [account.id, ...peerIds], days: 45 }),
         getDeviceFaults(account.id, sn, date),
-        getSunlightCheck(),
       ]);
       if (!alive) return;
       const extraFailed = clean.status === 'rejected' || (clean.status === 'fulfilled' && clean.value == null) ? ['cleaning'] : [];
@@ -151,8 +153,9 @@ function useDashboard(account, device, date, peerIds) {
       if (willRetry && cachedShown) return;
       fresh = true;
       const faultList = ok(faults)?.events || [];
-      build(ok(clean), faultList, extraFailed, null, ok(sunC));
+      build(ok(clean), faultList, extraFailed, null, null);
       if (!extraFailed.length) putSnap(snapKey, { cl: ok(clean), faults: faultList });
+      sunP.then((sun) => { if (alive && sun) build(ok(clean), faultList, extraFailed, null, sun); });
     };
     load();
     return () => { alive = false; clearTimeout(retryTimer); };
@@ -1433,7 +1436,9 @@ function DeviceCard({ account, device, profile, date }) {
 /* --------------------------------------------------------------- page */
 export default function PlantDashboard({ account, onOpenCompare, onOpenSettings, otherCount, settings, peerIds = [], peers = [], openRefs = [] }) {
   const device = account.devices?.[0];
-  const [date, setDate] = useState(todayStr());
+  // A refresh keeps the day being viewed (per browser tab); a new tab or a new day starts on today.
+  const [date, setDateRaw] = useState(() => { const d = sessionStorage.getItem('solar-date-v1'); return d && /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= todayStr() ? d : todayStr(); });
+  const setDate = useCallback((d) => { setDateRaw(d); try { sessionStorage.setItem('solar-date-v1', d); } catch { /* storage may be blocked */ } }, []);
   const data = useDashboard(account, device, date, peerIds);
   const isToday = date === todayStr();
   const peakRow = useMemo(() => {

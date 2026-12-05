@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from contextvars import ContextVar
@@ -263,21 +264,92 @@ def get_storage_mode() -> str:
     return "sqlite"
 
 
+_pool: list[tuple[Any, float]] = []
+_pool_lock = threading.Lock()
+_POOL_MAX_IDLE = 8
+_POOL_TRUST_SECONDS = 20.0  # an idle connection older than this is tested before use (the server may have dropped it)
+
+
+class _PooledConnection:
+    """A Postgres connection that goes back to the pool on close() instead of being torn down.
+
+    Opening a connection to a hosted database costs a full network and TLS handshake, which was most of every request's time.
+    """
+
+    def __init__(self, conn: Any) -> None:
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_released", False)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._conn, name, value)
+
+    def __enter__(self) -> Any:
+        return self._conn.__enter__()
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._conn.__exit__(*exc)
+
+    def close(self) -> None:
+        if self._released:
+            return
+        object.__setattr__(self, "_released", True)
+        conn = self._conn
+        try:
+            if conn.closed or conn.broken:
+                return
+            if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+                conn.rollback()
+            conn.autocommit = True
+            with _pool_lock:
+                if len(_pool) < _POOL_MAX_IDLE:
+                    _pool.append((conn, time.monotonic()))
+                    return
+            conn.close()
+        except Exception:  # noqa: BLE001
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _open_postgres() -> Any:
+    for attempt in range(2):
+        try:
+            return psycopg.connect(
+                _normalized_db_url(),
+                autocommit=True,
+                row_factory=dict_row,
+                connect_timeout=10,
+                prepare_threshold=None,
+            )
+        except psycopg.OperationalError:
+            if attempt == 1:
+                raise
+            time.sleep(0.4)
+
+
 def _connect():
     if get_storage_mode() == "postgres":
-        for attempt in range(2):
+        while True:
+            with _pool_lock:
+                item = _pool.pop() if _pool else None
+            if item is None:
+                return _PooledConnection(_open_postgres())
+            conn, since = item
             try:
-                return psycopg.connect(
-                    _normalized_db_url(),
-                    autocommit=True,
-                    row_factory=dict_row,
-                    connect_timeout=10,
-                    prepare_threshold=None,
-                )
-            except psycopg.OperationalError:
-                if attempt == 1:
-                    raise
-                time.sleep(0.4)
+                if conn.closed or conn.broken:
+                    continue
+                if time.monotonic() - since > _POOL_TRUST_SECONDS:
+                    conn.execute("SELECT 1")
+                return _PooledConnection(conn)
+            except Exception:  # noqa: BLE001 - dropped by the server: discard and try the next one
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(SQLITE_PATH))
     conn.row_factory = sqlite3.Row
@@ -1823,3 +1895,15 @@ def put_weather_cache_many(items: dict[str, dict[str, Any]]) -> None:
                 conn.commit()
     except Exception:
         pass
+
+
+def list_workspace_ids() -> list[str]:
+    """Every workspace that has plants, so background work can warm each one."""
+    try:
+        init_storage()
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT DISTINCT workspace_id FROM accounts")
+            return [r["workspace_id"] if isinstance(r, dict) or hasattr(r, "keys") else r[0] for r in cur.fetchall()]
+    except Exception:
+        return []

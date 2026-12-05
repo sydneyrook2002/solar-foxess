@@ -64,3 +64,10 @@ export function historyLine(rows, readValue) {
     return [point];
   });
 }
+
+// Between 05:00 and 20:00 IST the inverters can still be making power. Outside it the day is over and nothing changes, so
+// the app should not keep re-fetching.
+export function isDaylightIST(now = Date.now()) {
+  const h = new Date(now + INDIA_OFFSET_MS).getUTCHours();
+  return h >= 5 && h < 20;
+}
