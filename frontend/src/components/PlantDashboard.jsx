@@ -586,8 +586,9 @@ function PowerCard({ data, date, profile = {} }) {
         .map((r) => [modelMs(r), r.expectedKw]).filter((p) => p[0] >= begin && p[0] < begin + DAY),
     };
   }, [rows, data.weather, begin]);
+  const staleSun = !!data.weather?.stale;
   const lastOf = (k) => (ser[k].length ? ser[k].at(-1)[1] : null);
-  const toggles = [['ac', 'AC output', 'var(--solar-accent)'], ['dc', 'Solar input', TEAL], ['exp', date === todayStr() ? 'Expected from sunlight' : 'Expected from sunlight', 'var(--solar-muted)'], ['yest', 'Day before', VIOLET]].filter(([k]) => ser[k].length);
+  const toggles = [['ac', 'AC output', 'var(--solar-accent)'], ['dc', 'Solar input', TEAL], ['exp', data.weather?.stale ? 'Expected from sunlight (old data)' : 'Expected from sunlight', 'var(--solar-muted)'], ['yest', 'Day before', VIOLET]].filter(([k]) => ser[k].length);
   const model = data.model;
   const caption = useMemo(() => {
     if (!ser.ac.length || !ser.exp.length) return null;
@@ -601,14 +602,14 @@ function PowerCard({ data, date, profile = {} }) {
     }
     if (!compared) return null;
     const share = Math.round((above / compared) * 100);
-    return `Output matched or beat the sunlight model for ${share}% of the day${firstGap ? `; the first clear shortfall is at ${hhmm(firstGap)}` : ''}. Drag the bar below the chart or scroll to zoom into any hour.`;
-  }, [ser]);
+    return `Output matched or beat the sunlight model for ${share}% of the day${firstGap ? `; the first clear shortfall is at ${hhmm(firstGap)}` : ''}. Drag the bar below the chart or scroll to zoom into any hour.${data.weather?.stale ? ' The sunlight data is old, so treat this comparison with care.' : ''}`;
+  }, [ser, data.weather?.stale]);
   return (
     <Card title="Power through the day" icon={Zap} span="2" subtitle={caption || 'Drag the bar below the chart, or scroll and pinch, to zoom.'}
       help="AC output is what the inverter delivers. Solar input is what the panels send to the inverter; the gap between them is conversion loss. Expected is what the sunlight at your location should produce: the dashed line uses sunlight already measured by satellite this day, and the faint dotted line is Open-Meteo's forecast for the hours still to come, so the whole day can be drawn. Day before overlays yesterday so you can spot a changed shape, such as a new dip at the same hour."
       aside={<div className="pd-legend">{toggles.map(([k, t, c]) => <button key={k} aria-pressed={show[k]} onClick={() => setShow((s) => ({ ...s, [k]: !s[k] }))}><i style={{ background: c }} />{t}{date === todayStr() && lastOf(k) != null && k !== 'yest' && k !== 'exp' ? <em>{f(lastOf(k), 2)} kW</em> : null}</button>)}</div>}>
       {!data.ready ? <Skeleton h={330} /> : !ser.ac.length ? (data.failed?.includes('history') ? <Retry what="power readings" onRetry={data.reload} /> : <Empty>No generation recorded for this day.</Empty>) : (
-        <Chart height={340} label="Power curve" deps={[ser, show, begin, model, date]} build={(t) => {
+        <Chart height={340} label="Power curve" deps={[ser, show, begin, model, date, staleSun]} build={(t) => {
           const ax = axisTheme(t);
           const lines = [];
           if (show.exp && ser.exp.length) {
@@ -616,8 +617,8 @@ function PowerCard({ data, date, profile = {} }) {
             const cut = date === todayStr() ? Date.now() : Infinity;
             const past = ser.exp.filter((p) => p[0] <= cut);
             const future = cut === Infinity ? [] : ser.exp.filter((p) => p[0] >= (past.at(-1)?.[0] ?? cut));
-            lines.push({ name: 'Expected', type: 'line', data: past, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.6, color: t.muted, type: 'dashed' }, z: 1 });
-            if (future.length > 1) lines.push({ name: 'Forecast', type: 'line', data: future, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.2, color: t.muted, type: 'dotted', opacity: 0.45 }, z: 1 });
+            lines.push({ name: staleSun ? 'Expected (old data)' : 'Expected', type: 'line', data: past, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.6, color: t.muted, type: 'dashed', opacity: staleSun ? 0.3 : 1 }, z: 1 });
+            if (future.length > 1) lines.push({ name: 'Forecast', type: 'line', data: future, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.2, color: t.muted, type: 'dotted', opacity: staleSun ? 0.2 : 0.45 }, z: 1 });
           }
           if (show.yest && ser.yest.length) lines.push({ name: 'Day before', type: 'line', data: ser.yest, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.4, color: VIOLET, type: 'dashed' }, z: 1 });
           if (show.dc && ser.dc.length) lines.push({ name: 'Solar input', type: 'line', data: ser.dc, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.5, color: TEAL }, z: 2 });
@@ -780,7 +781,7 @@ function ChainCard({ data, account, date }) {
     : panelTone !== 'good' && invTone === 'good' ? 'The inverter is fine. The shortfall is on the panel side: dirt, a fixed shadow, or a weak panel.'
     : panelTone === 'good' ? 'The panels are fine. The shortfall is in the inverter turning their power into AC.' : 'Both steps are below par: check the panels first, then the inverter.';
   return (
-    <Card title="Sunlight, panels, inverter" icon={Zap} span="2" subtitle={overall}
+    <Card title="Sunlight, panels, inverter" icon={Zap} span="2" className="pd-wx" subtitle={overall}
       help="Cloud and shade reduce the sunlight that reaches the panels. That is not a panel fault, so the panels are judged against the sunlight they actually received. The inverter is judged separately: of the power the panels send in, how much comes out as AC. If both are good and output is still low, the cause is the sky or a shadow.">
       <div className="pd-chain">
         <div data-tone={panelTone}><small>Panels</small><strong>{Math.round(r.panel * 100)}%</strong><p>of what this plant's panels normally make from the sunlight they got</p></div>
@@ -916,7 +917,7 @@ function PacingCard({ data }) {
   if (!m) return null;
   const max = Math.max(m.todayKwh, m.yesterdayKwh, 0.001);
   return (
-    <Card title="Same hours, vs the day before" icon={ArrowLeftRight} subtitle="Fair comparison: identical clock hours, weather removed" help="Bars show the energy made in the same hours on both days. The tick on each bar is what the sunlight alone should give for those hours. If this day is shorter than the day before but its tick is also shorter, it was just a duller day.">
+    <Card title="Same hours, vs the day before" icon={ArrowLeftRight} className="pd-wx" subtitle="Fair comparison: identical clock hours, weather removed" help="Bars show the energy made in the same hours on both days. The tick on each bar is what the sunlight alone should give for those hours. If this day is shorter than the day before but its tick is also shorter, it was just a duller day.">
       <div className="pd-pace">
         {[['This day', m.todayKwh, p?.todayExpected], ['Day before', m.yesterdayKwh, p?.yesterdayExpected]].map(([l, v, e], i) => (
           <div key={l}>
@@ -937,7 +938,7 @@ function PartsCard({ weather, loading, isToday = true }) {
   const list = (weather?.timeOfDay || []).filter((p) => p.vsExpectedPct != null && p.samples >= 12);
   if (list.length < 2) return null;
   return (
-    <Card title="Morning, midday, afternoon" icon={SunMedium} subtitle="Real output against the sunlight model" help="Each bar is real power divided by modelled power for that part of the day. 100% (the tick) means the plant matches the model. A bar far above 100% in the morning suggests the panels face more east than configured; far above in the afternoon suggests more west; a bar far below 100% usually means shade at those hours.">
+    <Card title="Morning, midday, afternoon" icon={SunMedium} className="pd-wx" subtitle="Real output against the sunlight model" help="Each bar is real power divided by modelled power for that part of the day. 100% (the tick) means the plant matches the model. A bar far above 100% in the morning suggests the panels face more east than configured; far above in the afternoon suggests more west; a bar far below 100% usually means shade at those hours.">
       <div className="pd-parts">
         {list.map((p) => (
           <div key={p.key} data-live={partStatus(p, isToday) === 'live'} data-low={partStatus(p, isToday) === 'done' && p.vsExpectedPct < 85}>
@@ -1088,7 +1089,7 @@ function WeatherCard({ weather, failed, onRetry, isToday = true }) {
     [isToday ? 'Expected so far' : 'Expected', weather.expectedAcKwh, 'kWh', 1], [isToday ? 'Actual so far' : 'Actual', weather.actualAcKwh, 'kWh', 1],
   ].filter((x) => x[1] != null);
   return (
-    <Card title="Sunlight and sky" icon={CloudSun} subtitle={isToday ? 'Satellite sunlight so far today, forecast for the rest' : 'Satellite-measured sunlight at your location'} help="Sunlight is measured in watts per square metre (W/m²); full midday sun is about 1000. The amber bars are sunlight on your panels hour by hour, the dashed line is cloud cover. Expected energy is derived from this, so a cloudy day lowers expected and actual together." aside={<span className="pd-note">{weather.tiltedPlane ? weather.siteProfile?.facingLabel || 'Tilted plane' : 'Horizontal sunlight'}</span>}>
+    <Card title="Sunlight and sky" icon={CloudSun} className="pd-wx" subtitle={isToday ? 'Satellite sunlight so far today, forecast for the rest' : 'Satellite-measured sunlight at your location'} help="Sunlight is measured in watts per square metre (W/m²); full midday sun is about 1000. The amber bars are sunlight on your panels hour by hour, the dashed line is cloud cover. Expected energy is derived from this, so a cloudy day lowers expected and actual together." aside={<span className="pd-note">{weather.tiltedPlane ? weather.siteProfile?.facingLabel || 'Tilted plane' : 'Horizontal sunlight'}</span>}>
       <dl className="pd-stats compact" style={{ '--c': 3 }}>{items.map(([l, v, u, d]) => <div key={l}><dt>{l}</dt><dd>{f(v, d)}<small>{u}</small></dd></div>)}</dl>
       {weather.dcCapacityKwp > 0 && weather.expectedPrFactor != null && weather.daytimeIrradiationKwhM2 > 0 && (
         <p className="pd-formula"><b>How expected is worked out:</b> {f(weather.dcCapacityKwp, 2)} kWp × {f(weather.daytimeIrradiationKwhM2, 2)} kWh/m² of sunlight × {f(weather.expectedPrFactor * 100, 0)}% ({weather.calibrationDays >= 3 ? `your own clean-panel days, ${weather.calibrationDays} used` : 'a typical clean-panel value, until your plant has enough clean days'}).</p>
@@ -1327,10 +1328,13 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   const rowCount = 2 + (partsVisible ? 1 : 0) + (!data.ready || data.match ? 1 : 0);
   if (!device) return <Empty>{account.error || 'No inverter data for this plant yet.'}</Empty>;
   return (
-    <div className="pd">
+    <div className="pd" data-stale-sun={data.weather?.stale ? '' : undefined}>
       <Header account={account} date={date} setDate={setDate} v={v} conf={confidence} />
       {data.ready && account.siteMeta?.latitude != null && !data.weather?.available && (
         <p className="pd-banner" role="status"><TriangleAlert size={15} aria-hidden="true" /> {/429|limit|exceed/i.test(String(data.weather?.error || '')) ? "Open-Meteo's free request limit has been reached (this is the sunlight service, not your inverter or FoxESS). It resets about 05:30 IST." : data.weather?.error ? 'Open-Meteo could not be reached (a network or service problem on its side, not your inverter or FoxESS).' : 'Sunlight data has not arrived yet.'} Until it returns, expected output, performance ratio and the clean-panel baseline cannot be worked out. Your real readings are unaffected. <button onClick={data.reload}>Try again</button></p>
+      )}
+      {data.ready && data.weather?.stale && (
+        <p className="pd-banner" role="status"><TriangleAlert size={15} aria-hidden="true" /> Sunlight data is old{data.weather.asOf ? ` (last received ${new Date(data.weather.asOf * 1000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} IST)` : ''}, because Open-Meteo is not answering right now. Expected output and the cards that depend on sunlight are dimmed and may be out of date. Your real readings are live. <button onClick={data.reload}>Try again</button></p>
       )}
       <div className="pd-grid">
         <Hero account={account} data={full} date={date} settings={settings} sunset={profile.sun?.(date)?.sunset} />

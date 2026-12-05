@@ -1547,6 +1547,12 @@ def get_account_weather(
     )
     if summary and summary.get("available"):
         summary["calibration"] = calibration_diagnostics
+        if weather_data and weather_data.get("stale"):
+            # Old sunlight data served because Open-Meteo refused us: say so, with its age, and do not keep it so the next try can recover.
+            summary["stale"] = True
+            summary["asOf"] = weather_data.get("asOf")
+            summary["error"] = wx_err
+            return summary
         return _set_cached(cache_key, summary)
     return {
         **(summary or {"available": False, "siteProfile": profile, "dcCapacityKwp": dc_kwp}),

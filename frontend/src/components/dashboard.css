@@ -702,3 +702,6 @@
 :root[data-theme="dark"] .pd-conf[data-level="early"] { color: #fbbf24; }
 :root[data-theme="dark"] .pd-conf[data-level="fair"] { color: #60a5fa; }
 :root[data-theme="dark"] .pd-conf[data-level="solid"] { color: #4ade80; }
+
+.pd[data-stale-sun] .pd-wx { opacity: .55; filter: saturate(.6); transition: opacity .2s; }
+.pd[data-stale-sun] .pd-wx:hover { opacity: .85; }

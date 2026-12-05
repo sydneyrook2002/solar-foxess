@@ -234,7 +234,7 @@ def fetch_hourly_solar_weather(
         return stored[0]
     if now < _backoff_until:
         # The provider just refused us: do not hammer it, serve what we have (even if old).
-        return {**stored[0], "stale": True} if stored else None
+        return {**stored[0], "stale": True, "asOf": stored[1]} if stored else None
 
     # Use forecast API for recent ~60 days (includes near-real-time hourly & 15-min radiation), archive for older dates
     use_archive = (today_ist - begin_date).days > 60
@@ -412,5 +412,5 @@ def fetch_hourly_solar_weather(
     if _last_wx_error and ("429" in _last_wx_error or "limit" in _last_wx_error.lower()):
         _backoff_until = time.monotonic() + 600
     if stored:
-        return {**stored[0], "stale": True}
+        return {**stored[0], "stale": True, "asOf": stored[1]}
     return None
