@@ -705,3 +705,10 @@
 
 .pd[data-stale-sun] .pd-wx { opacity: .55; filter: saturate(.6); transition: opacity .2s; }
 .pd[data-stale-sun] .pd-wx:hover { opacity: .85; }
+/* Saved copy from the last visit: dimmed until fresh data replaces it, then it brightens. */
+.pd-grid { transition: opacity .35s ease, filter .35s ease; }
+.pd[data-saved] .pd-grid { opacity: .55; filter: saturate(.6); }
+.pd-saved, .solar-saved { margin: 0 0 10px; font-size: .78rem; color: var(--solar-muted); }
+.solar-main { transition: opacity .35s ease, filter .35s ease; }
+.solar-main[data-saved] { opacity: .6; filter: saturate(.65); }
+.solar-main[data-saved] .pd[data-saved] .pd-grid { opacity: 1; filter: none; }

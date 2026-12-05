@@ -178,6 +178,72 @@ def compass_to_open_meteo_azimuth(compass_deg: float) -> float:
     return round(om, 1)
 
 
+# ---- Per-day copies. Requests for different windows (today, yesterday, both, 45 days) overlap, so each day is kept on its
+# own: a finished day with satellite data is fetched from Open-Meteo once for everyone, and only today is refreshed. ----
+def _day_cache_get(key: str):
+    try:
+        from storage import get_weather_cache
+    except Exception:  # pragma: no cover
+        return None
+    return get_weather_cache(key)
+
+
+def _day_cache_put(key: str, entry: dict[str, Any]) -> None:
+    try:
+        from storage import put_weather_cache
+        put_weather_cache(key, entry)
+    except Exception:  # pragma: no cover
+        pass
+
+
+def _assemble_from_days(base: str, begin_date: date, end_date: date, today_ist: date, geo: dict[str, Any], *, allow_stale: bool) -> dict[str, Any] | None:
+    """Build the range from per-day copies. Without allow_stale every day must be final or recent; with it, any copy will do."""
+    days = [begin_date + timedelta(days=i) for i in range((end_date - begin_date).days + 1)]
+    entries = []
+    for d in days:
+        got = _day_cache_get(f"v4d:{base}:{d.isoformat()}")
+        if not got:
+            return None
+        entry, fetched = got
+        fresh = bool(entry.get("final")) or time.time() - fetched < WEATHER_TTL_SECONDS
+        if not fresh and not allow_stale:
+            return None
+        entries.append((entry, fetched, fresh))
+    meta = entries[-1][0].get("meta") or {}
+    payload = {
+        **meta,
+        "location": geo,
+        "startDate": begin_date.isoformat(),
+        "endDate": end_date.isoformat(),
+        "hours": [h for e, _, _ in entries for h in e.get("hours", [])],
+        "minutely15": [m for e, _, _ in entries for m in e.get("minutely15", [])],
+        "tiltedPlane": any((e.get("meta") or {}).get("tiltedPlane") for e, _, _ in entries),
+    }
+    if allow_stale and not all(f for _, _, f in entries):
+        payload["stale"] = True
+        payload["asOf"] = int(min(t for _, t, _ in entries))
+    return payload
+
+
+def _store_days(base: str, payload: dict[str, Any], today_ist: date) -> None:
+    """Write each day of a freshly fetched range under its own key."""
+    meta = {k: v for k, v in payload.items() if k not in ("hours", "minutely15", "location", "startDate", "endDate")}
+    satellite = str(payload.get("source", "")).startswith("Open-Meteo Satellite")
+    by_day: dict[str, dict[str, list]] = {}
+    for h in payload.get("hours", []):
+        by_day.setdefault(h["date"], {"hours": [], "minutely15": []})["hours"].append(h)
+    for m in payload.get("minutely15", []):
+        by_day.setdefault(m["date"], {"hours": [], "minutely15": []})["minutely15"].append(m)
+    for day_iso, parts in by_day.items():
+        if len(parts["hours"]) < 20:  # a clipped day is not a day
+            continue
+        try:
+            is_past = date.fromisoformat(day_iso) < today_ist
+        except ValueError:
+            continue
+        _day_cache_put(f"v4d:{base}:{day_iso}", {"final": bool(is_past and satellite), "meta": meta, **parts})
+
+
 def fetch_hourly_solar_weather(
     plant: dict[str, Any] | None,
     begin_date: date,
@@ -216,11 +282,17 @@ def fetch_hourly_solar_weather(
     b_str = begin_date.isoformat()
     e_str = clamped_end.isoformat()
     cache_key = f"v4:{geo['latitude']:.4f},{geo['longitude']:.4f}:{use_tilted}:{tilt_val}:{om_az}:{b_str}:{e_str}"
+    day_base = f"{geo['latitude']:.4f},{geo['longitude']:.4f}:{use_tilted}:{tilt_val}:{om_az}"
     now = time.monotonic()
     with _lock:
         hit = _wx_cache.get(cache_key)
         if hit and now - hit[0] < WEATHER_TTL_SECONDS:
             return hit[1]
+    assembled = _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=False)
+    if assembled:
+        with _lock:
+            _wx_cache[cache_key] = (now, assembled)
+        return assembled
     # Shared persistent cache: finished days never change, so they are fetched once for everyone.
     try:
         from storage import get_weather_cache, put_weather_cache
@@ -234,7 +306,9 @@ def fetch_hourly_solar_weather(
         return stored[0]
     if now < _backoff_until:
         # The provider just refused us: do not hammer it, serve what we have (even if old).
-        return {**stored[0], "stale": True, "asOf": stored[1]} if stored else None
+        if stored:
+            return {**stored[0], "stale": True, "asOf": stored[1]}
+        return _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True)
 
     # Use forecast API for recent ~60 days (includes near-real-time hourly & 15-min radiation), archive for older dates
     use_archive = (today_ist - begin_date).days > 60
@@ -406,11 +480,11 @@ def fetch_hourly_solar_weather(
     if payload is not None:
         with _lock:
             _wx_cache[cache_key] = (now, payload)
-        if put_weather_cache:
-            put_weather_cache(cache_key, payload)
+        # Saved per day (below), not per window: windows overlap, so a copy per window only piles up.
+        _store_days(day_base, payload, today_ist)
         return payload
     if _last_wx_error and ("429" in _last_wx_error or "limit" in _last_wx_error.lower()):
         _backoff_until = time.monotonic() + 600
     if stored:
         return {**stored[0], "stale": True, "asOf": stored[1]}
-    return None
+    return _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True)

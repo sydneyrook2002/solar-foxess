@@ -1,4 +1,5 @@
 import { plantConfidence } from '../confidence.js';
+import { getSnap, putSnap } from '../snapshot.js';
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowRight, BatteryCharging, CalendarClock, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock, CloudSun, Compass, Cpu, Droplets, Gauge, Info,
@@ -63,6 +64,16 @@ function useDashboard(account, device, date, peerIds) {
     let retryTimer = null;
     const prev = shiftSolarDate(date, -1);
     const start = shiftSolarDate(date, -2);
+    const snapKey = `core:${account.id}:${sn}:${date}`;
+    let fresh = false; let cachedShown = false;
+    const build = (raw, failed, cachedAt) => {
+      const rows = raw.hist ? historyRows(raw.hist.data) : [];
+      const ref = isToday ? Date.now() : solarDateWindow(date).end;
+      const match = analyzePlantPeriods(rows, ref);
+      setCore({ date, failed, cachedAt, rows, weather: raw.wx, previousWeather: raw.wxPrev, match, pacing: compareWeatherPacing(match, raw.wx, raw.wxPrev) });
+    };
+    // Open on what was seen last time (dimmed) while the fresh data loads.
+    getSnap(snapKey).then((snap) => { if (alive && !fresh && snap?.data) { cachedShown = true; build(snap.data, [], snap.at); } });
     const load = async () => {
       if (!alive) return;
       const [hist, wx, wxPrev] = await Promise.allSettled([
@@ -72,14 +83,15 @@ function useDashboard(account, device, date, peerIds) {
       ]);
       if (!alive) return;
       const failed = [['history', hist], ['weather', wx]].filter(([, r]) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value == null)).map(([k]) => k);
-      if (failed.length && attempt < 2) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
+      const willRetry = failed.length && attempt < 2;
+      if (willRetry) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
       const ok = (r) => (r.status === 'fulfilled' ? r.value : null);
-      const rows = ok(hist) ? historyRows(ok(hist).data) : [];
-      const ref = isToday ? Date.now() : solarDateWindow(date).end;
-      const match = analyzePlantPeriods(rows, ref);
-      const weather = ok(wx);
-      const previousWeather = ok(wxPrev);
-      setCore({ date, failed, rows, weather, previousWeather, match, pacing: compareWeatherPacing(match, weather, previousWeather) });
+      const raw = { hist: ok(hist), wx: ok(wx), wxPrev: ok(wxPrev) };
+      // While a retry is coming, keep showing the saved copy instead of an error.
+      if (willRetry && cachedShown) return;
+      fresh = true;
+      build(raw, failed, null);
+      if (!failed.length) putSnap(snapKey, raw);
     };
     load();
     const t = isToday ? setInterval(load, 300_000) : null;
@@ -93,17 +105,9 @@ function useDashboard(account, device, date, peerIds) {
     let alive = true;
     let attempt = 0;
     let retryTimer = null;
-    const load = async () => {
-      if (!alive) return;
-      const [clean, faults] = await Promise.allSettled([
-        getCleaningTracker({ accountIds: [account.id, ...peerIds], days: 45 }),
-        getDeviceFaults(account.id, sn, date),
-      ]);
-      if (!alive) return;
-      const extraFailed = clean.status === 'rejected' || (clean.status === 'fulfilled' && clean.value == null) ? ['cleaning'] : [];
-      if (extraFailed.length && attempt < 2) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
-      const ok = (r) => (r.status === 'fulfilled' ? r.value : null);
-      const rawCl = ok(clean);
+    const snapKey = `extra:${account.id}:${date}:${peerKey}`;
+    let fresh = false; let cachedShown = false;
+    const build = (rawCl, faultList, extraFailed, cachedAt) => {
       // Never let days after the viewed date leak into averages, trends or wash evidence.
       const cl = rawCl ? { ...rawCl, series: (rawCl.series || []).filter((r) => r.date <= date) } : null;
       const own = (cl?.series || []).map((r) => ({ date: r.date, partial: r.isPartialDay, ...(r.plants?.[account.name] || {}) }));
@@ -123,8 +127,27 @@ function useDashboard(account, device, date, peerIds) {
           peerWash: aligned ? peerWashEvidence({ ownName: account.name, plants: aligned, logs: allLogs }) : null,
           peerPace: aligned ? peerPace({ ownName: account.name, plants: aligned, logs: allLogs, today: date }) : [],
         },
-        faults: ok(faults)?.events || [],
+        faults: faultList,
+        cachedAt,
       });
+    };
+    getSnap(snapKey).then((snap) => { if (alive && !fresh && snap?.data) { cachedShown = true; build(snap.data.cl, snap.data.faults || [], [], snap.at); } });
+    const load = async () => {
+      if (!alive) return;
+      const [clean, faults] = await Promise.allSettled([
+        getCleaningTracker({ accountIds: [account.id, ...peerIds], days: 45 }),
+        getDeviceFaults(account.id, sn, date),
+      ]);
+      if (!alive) return;
+      const extraFailed = clean.status === 'rejected' || (clean.status === 'fulfilled' && clean.value == null) ? ['cleaning'] : [];
+      const willRetry = extraFailed.length && attempt < 2;
+      if (willRetry) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
+      const ok = (r) => (r.status === 'fulfilled' ? r.value : null);
+      if (willRetry && cachedShown) return;
+      fresh = true;
+      const faultList = ok(faults)?.events || [];
+      build(ok(clean), faultList, extraFailed, null);
+      if (!extraFailed.length) putSnap(snapKey, { cl: ok(clean), faults: faultList });
     };
     load();
     return () => { alive = false; clearTimeout(retryTimer); };
@@ -137,6 +160,8 @@ function useDashboard(account, device, date, peerIds) {
     ...(coreReady ? core : { date: core.date }), ...merged,
     failed: [...(coreReady ? core.failed || [] : []), ...(extraReady ? extra.extraFailed || [] : [])],
     ready: coreReady, extraReady, reload: () => setTick((n) => n + 1),
+    // Saved copy from the last visit, shown dimmed until fresh data replaces it.
+    savedAt: (coreReady && core.cachedAt) || (extraReady && extra.cachedAt) || null,
   };
 }
 
@@ -1328,11 +1353,12 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   const rowCount = 2 + (partsVisible ? 1 : 0) + (!data.ready || data.match ? 1 : 0);
   if (!device) return <Empty>{account.error || 'No inverter data for this plant yet.'}</Empty>;
   return (
-    <div className="pd" data-stale-sun={data.weather?.stale ? '' : undefined}>
+    <div className="pd" data-stale-sun={data.weather?.stale ? '' : undefined} data-saved={data.savedAt ? '' : undefined}>
       <Header account={account} date={date} setDate={setDate} v={v} conf={confidence} />
       {data.ready && account.siteMeta?.latitude != null && !data.weather?.available && (
         <p className="pd-banner" role="status"><TriangleAlert size={15} aria-hidden="true" /> {/429|limit|exceed/i.test(String(data.weather?.error || '')) ? "Open-Meteo's free request limit has been reached (this is the sunlight service, not your inverter or FoxESS). It resets about 05:30 IST." : data.weather?.error ? 'Open-Meteo could not be reached (a network or service problem on its side, not your inverter or FoxESS).' : 'Sunlight data has not arrived yet.'} Until it returns, expected output, performance ratio and the clean-panel baseline cannot be worked out. Your real readings are unaffected. <button onClick={data.reload}>Try again</button></p>
       )}
+      {data.savedAt && <p className="pd-saved" role="status">Showing what you saw at {new Date(data.savedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}. Updating now.</p>}
       {data.ready && data.weather?.stale && (
         <p className="pd-banner" role="status"><TriangleAlert size={15} aria-hidden="true" /> Sunlight data is old{data.weather.asOf ? ` (last received ${new Date(data.weather.asOf * 1000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} IST)` : ''}, because Open-Meteo is not answering right now. Expected output and the cards that depend on sunlight are dimmed and may be out of date. Your real readings are live. <button onClick={data.reload}>Try again</button></p>
       )}

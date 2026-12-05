@@ -10,6 +10,7 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
+import { clearSnaps, getSnap, putSnap, setSnapshotUser } from './snapshot';
 import { getAuthSession, getEncryptedVault, getOverview, logoutDashboard, restoreEncryptedVault } from './api';
 import { toSolarDatetimeInput } from './solarTime';
 import { ThemeContext } from './theme';
@@ -28,6 +29,8 @@ export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('solar-theme-v2') === 'light' ? 'light' : 'dark');
   const [session, setSession] = useState(null);
   const [overview, setOverview] = useState(null);
+  const [savedAt, setSavedAt] = useState(null); // set while the overview on screen is the saved copy from the last visit
+  const savedShown = useRef(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
@@ -51,8 +54,8 @@ export default function App() {
       pending.current = requestId;
       lastRequest.current = Date.now();
       if (force) setRefreshing(true);
-      else if (!background) setLoading(true);
-      if (!background) setError('');
+      else if (!background && !savedShown.current) setLoading(true);
+      if (!background && !savedShown.current) setError('');
       try {
         let data = await getOverview(force);
         if (generation !== sessionGeneration.current) return;
@@ -86,7 +89,10 @@ export default function App() {
         }
 
         if (generation !== sessionGeneration.current) return;
+        savedShown.current = false;
+        setSavedAt(null);
         setOverview(data);
+        putSnap('overview', data);
         setError('');
         setBackgroundError('');
         setSelectedAccountId((current) => {
@@ -101,7 +107,7 @@ export default function App() {
           setSession((prev) => ({ ...(prev || {}), authRequired: true, authenticated: false }));
           return;
         }
-        if (background) setBackgroundError('Refresh failed. Showing the last available readings.');
+        if (background || savedShown.current) setBackgroundError('Refresh failed. Showing the last available readings.');
         else setError(err.message || 'Failed to load FoxESS overview.');
       } finally {
         if (pending.current === requestId) {
@@ -119,6 +125,16 @@ export default function App() {
       const s = await getAuthSession();
       setSession(s);
       if (!s.authRequired || s.authenticated) {
+        // Open on the overview seen last time (dimmed) while the fresh one loads, so there is no empty-card wait.
+        setSnapshotUser(s.username);
+        const snap = await getSnap('overview');
+        if (snap?.data?.accounts?.length && !pending.current) {
+          savedShown.current = true;
+          setSavedAt(snap.at);
+          setOverview(snap.data);
+          setSelectedAccountId((cur) => cur || (snap.data.accounts.find((a) => a.isPrimary || a.canEdit) || snap.data.accounts[0])?.id || '');
+          setLoading(false);
+        }
         await loadData(false);
       } else {
         setLoading(false);
@@ -205,6 +221,9 @@ export default function App() {
 
   const handleLogout = async () => {
     await logoutDashboard().catch(() => {});
+    clearSnaps();
+    savedShown.current = false;
+    setSavedAt(null);
     sessionGeneration.current += 1;
     pending.current = null;
     vaultRestoreTried.current = false;
@@ -292,7 +311,8 @@ export default function App() {
           </div>
           </div>
         </header>
-        <main className="solar-main">
+        <main className="solar-main" data-saved={savedAt ? '' : undefined}>
+          {savedAt && <p className="solar-saved" role="status">Showing what you saw at {new Date(savedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}. Updating now.</p>}
           {backgroundError && <p className="analysis-note mb-3" role="status">{backgroundError}</p>}
           {loading ? (
             <PageSkeleton />
