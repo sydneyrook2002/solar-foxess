@@ -6,7 +6,7 @@ import {
   ArrowLeftRight, ArrowUpDown, RefreshCw, BadgeCheck, CalendarDays, History, Leaf, MapPin, Percent, PlugZap, Ruler, SlidersHorizontal, SunMedium, TowerControl, Users, Sparkles, Sun, Sunrise, Sunset, Thermometer, TrendingUp, TriangleAlert, Wallet, Wifi, Zap, SlidersHorizontal as SetupIcon, CircleCheck,
 } from 'lucide-react';
 import {
-  addCleaningLog, deleteCleaningLog, getAccountWeather, getCleaningTracker, getClearBenchmark, getDeviceFaults, getDeviceHistory, getDeviceReport,
+  addCleaningLog, deleteCleaningLog, getAccountWeather, getCleaningTracker, getSunlightCheck, getClearBenchmark, getDeviceFaults, getDeviceHistory, getDeviceReport,
 } from '../api';
 import { resolveWeatherWithFallback } from '../openMeteoFallback';
 import { analyzePlantPeriods, analyzePlantWindow, compareWeatherPacing } from '../plantAnalysis';
@@ -16,7 +16,7 @@ import { buildInsights, verdict, partStatus } from '../plantInsights';
 import { diagnoseElectrical } from '../electricalDiagnosis';
 import { buildIssues, CHECKS, EVENT_LABEL, voltageVsExport, dataQuality, lossBreakdown } from '../issues';
 import { siteProfile } from '../siteProfile';
-import { MIN_AFTER_DAYS, alignSeries, modelEvidence, ownWashEvidence, peerPace, peerWashEvidence, soilingTrend } from '../soilingEvidence';
+import { EARLY_AFTER_DAYS, MIN_AFTER_DAYS, alignSeries, fleetGap, modelEvidence, ownWashEvidence, peerPace, peerWashEvidence, soilingTrend } from '../soilingEvidence';
 import { shiftSolarDate, solarDateWindow, toSolarDatetimeInput } from '../solarTime';
 import { useTheme } from '../theme';
 import './dashboard.css';
@@ -28,7 +28,7 @@ const f = (v, d = 1) => (num(v) == null ? null : num(v).toLocaleString('en-IN', 
 const hhmm = (ts) => { const d = new Date(ts + 19_800_000); return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`; };
 const isoMs = (iso) => new Date(iso.replace(' ', 'T') + ':00+05:30').getTime();
 // Midpoint of a sunlight interval (plus an optional measured lag, currently none).
-const MODEL_LAG = 0; // keep equal to MODEL_LAG_MS on the server (see analytics.py)
+const MODEL_LAG = 1_200_000; // keep equal to MODEL_LAG_MS on the server (see analytics.py)
 const modelMs = (r) => isoMs(r.isoTime || r.isoHour) - (r.resolution === '15m' ? 450_000 : 1_800_000) + MODEL_LAG;
 const todayStr = () => toSolarDatetimeInput(new Date()).slice(0, 10);
 const VARS = 'generationPower,pvPower,pv1Volt,pv1Current,pv1Power,pv2Volt,pv2Current,pv2Power,pv3Volt,pv3Current,pv3Power,RVolt,RCurrent,RFreq,invTemperation,boostTemperation';
@@ -107,7 +107,7 @@ function useDashboard(account, device, date, peerIds) {
     let retryTimer = null;
     const snapKey = `extra:${account.id}:${date}:${peerKey}`;
     let fresh = false; let cachedShown = false;
-    const build = (rawCl, faultList, extraFailed, cachedAt) => {
+    const build = (rawCl, faultList, extraFailed, cachedAt, sun = null) => {
       // Never let days after the viewed date leak into averages, trends or wash evidence.
       const cl = rawCl ? { ...rawCl, series: (rawCl.series || []).filter((r) => r.date <= date) } : null;
       const own = (cl?.series || []).map((r) => ({ date: r.date, partial: r.isPartialDay, ...(r.plants?.[account.name] || {}) }));
@@ -126,6 +126,10 @@ function useDashboard(account, device, date, peerIds) {
           ownWash: aligned ? ownWashEvidence({ ownName: account.name, plants: aligned, logs: allLogs }) : null,
           peerWash: aligned ? peerWashEvidence({ ownName: account.name, plants: aligned, logs: allLogs }) : null,
           peerPace: aligned ? peerPace({ ownName: account.name, plants: aligned, logs: allLogs, today: date }) : [],
+          fleetGap: aligned ? fleetGap({ plants: aligned }) : null,
+          // The server's verdict: it compares with same-sky neighbours (within 2 km) and knows their washes.
+          server: cl?.plantSummaries?.[account.name] || null,
+          sunCheck: sun?.sites?.find((x) => x.available && (x.plants || []).includes(account.name)) || null,
         },
         faults: faultList,
         cachedAt,
@@ -134,9 +138,10 @@ function useDashboard(account, device, date, peerIds) {
     getSnap(snapKey).then((snap) => { if (alive && !fresh && snap?.data) { cachedShown = true; build(snap.data.cl, snap.data.faults || [], [], snap.at); } });
     const load = async () => {
       if (!alive) return;
-      const [clean, faults] = await Promise.allSettled([
+      const [clean, faults, sunC] = await Promise.allSettled([
         getCleaningTracker({ accountIds: [account.id, ...peerIds], days: 45 }),
         getDeviceFaults(account.id, sn, date),
+        getSunlightCheck(),
       ]);
       if (!alive) return;
       const extraFailed = clean.status === 'rejected' || (clean.status === 'fulfilled' && clean.value == null) ? ['cleaning'] : [];
@@ -146,7 +151,7 @@ function useDashboard(account, device, date, peerIds) {
       if (willRetry && cachedShown) return;
       fresh = true;
       const faultList = ok(faults)?.events || [];
-      build(ok(clean), faultList, extraFailed, null);
+      build(ok(clean), faultList, extraFailed, null, ok(sunC));
       if (!extraFailed.length) putSnap(snapKey, { cl: ok(clean), faults: faultList });
     };
     load();
@@ -323,8 +328,9 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
   // The inverter going idle at dusk is not 'offline', but the day is over: stop saying 'now' and 'on track'.
   const live = isToday && (num(t.generationPower) ?? 0) > 0.02;
   const pastSunset = sunset != null && Date.now() > sunset;
-  const finished = isToday && !live && (pastSunset || (last != null && Date.now() - last > 30 * 60_000));
-  const projected = isToday && !finished && !pastSunset && (w?.expectedAcKwh ?? 0) >= 1 && w?.expectedFullDayAcKwh && w.actualVsExpectedPct ? Math.max(energy ?? 0, w.expectedFullDayAcKwh * w.actualVsExpectedPct / 100) : null;
+  const nearSunset = sunset != null && sunset - Date.now() < 30 * 60_000;
+  const finished = isToday && !live && (pastSunset || nearSunset || (last != null && Date.now() - last > 15 * 60_000));
+  const projected = isToday && live && !finished && !pastSunset && (w?.expectedAcKwh ?? 0) >= 1 && w?.expectedFullDayAcKwh && w.actualVsExpectedPct ? Math.max(energy ?? 0, w.expectedFullDayAcKwh * w.actualVsExpectedPct / 100) : null;
   const lastTs = Date.parse(String(account.devices?.[0]?.lastUpdateTime || '').replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(String(account.devices?.[0]?.lastUpdateTime || '')) ? '' : '+05:30'));
   // Idle is only a fair word when the sun is down; in daylight a silent logger means the data stopped.
   const stale = isToday && !live && !pastSunset && Number.isFinite(lastTs) && Date.now() - lastTs > 20 * 60_000 && new Date(Date.now() + 19_800_000).getUTCHours() >= 8;
@@ -343,7 +349,7 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
     ['PR', w?.performanceRatioPct != null ? f(w.performanceRatioPct, 0) : null, '%', Percent],
     ['PR vs 7 days', vsAvg != null ? `${vsAvg >= 0 ? '+' : ''}${f(vsAvg, 0)}` : null, '%', ArrowUpDown],
     ['Energy vs 7 days', vsAvgRaw != null ? `${vsAvgRaw >= 0 ? '+' : ''}${f(vsAvgRaw, 0)}` : null, '%', ArrowUpDown],
-    ['Inverter on', first ? `${hhmm(first)}–${isToday && !finished ? 'now' : hhmm(last)}` : null, '', Sunrise],
+    ['Producing', first ? `${hhmm(first)}–${isToday && !finished ? 'now' : hhmm(last)}` : null, '', Sunrise],
   ].filter((x) => x[1] != null);
   const waiting = !data.ready || !data.extraReady ? ['Peak', 'PR', 'PR vs 7 days'].filter((l) => !stats.some((x) => x[0] === l)) : [];
   return (
@@ -351,7 +357,7 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
       <p className="pd-eyebrow">{isToday ? 'Generated today' : `Generated on ${date}`}</p>
       <p className="pd-big">{energy != null ? f(energy, 1) : '—'}<span>kWh</span></p>
       {projected && <p className="pd-proj">On track for about <b>{f(projected, 0)} kWh</b> by sunset</p>}
-      {finished && <p className="pd-proj">Done for today{w?.actualVsExpectedPct != null ? <>, <b>{f(w.actualVsExpectedPct, 0)}%</b> of the sunlight model</> : ''}</p>}
+      {finished && <p className="pd-proj">Done for today{w?.actualVsExpectedPct != null ? <>, <b>{f(w.actualVsExpectedPct, 0)}%</b> of the sunlight model</> : ''}{!stale && Number.isFinite(lastTs) && Date.now() - lastTs < 20 * 60_000 ? ' · the inverter is still on and reporting, there is just no sunlight left' : ''}</p>}
       <dl className="pd-stats">{waiting.map((l) => <div key={l}><dt>{l}</dt><dd><span className="pd-skel pd-bone" style={{ height: 22, width: 54 }} /></dd></div>)}{stats.map(([l, v, u, Icon]) => <div key={l} title={l === 'PR' ? 'Performance ratio: energy made vs what the sunlight should give' : undefined}><dt><Icon size={13} strokeWidth={1.7} aria-hidden="true" />{l}</dt><dd>{v}<small>{u}</small></dd></div>)}</dl>
     </Card>
   );
@@ -413,7 +419,7 @@ function FlowCard({ flow, device, account, profile, date, expectedKw, active }) 
           <div className="pd-sunline" role="img" aria-label={`Sun is ${f(pctDay, 0)} percent through the day`}><i style={{ width: `${pctDay ?? 0}%` }} /><b style={{ left: `${pctDay ?? 0}%` }} /></div>
           <div className="pd-suntimes">
             <span><Sunrise size={13} aria-hidden="true" />Sunrise {clock(sun.sunrise)}</span>
-            {active?.first && <span className="pd-sunnow">Inverter on {clock(active.first)}{active.last && !left ? ` to ${clock(active.last)}` : isToday ? ' to now' : ''}</span>}
+            {active?.first && <span className="pd-sunnow">Producing {clock(active.first)}{active.last && (!left || !live) ? ` to ${clock(active.last)}` : isToday ? ' to now' : ''}</span>}
             {!active?.first && left && <span className="pd-sunnow">Now {clock(now)}</span>}
             <span><Sunset size={13} aria-hidden="true" />Sunset {clock(sun.sunset)}</span>
           </div>
@@ -712,8 +718,9 @@ function polyFit(xs, ys, deg) {
 }
 const SHADE_DAYS = 7;
 const dayPart = (h) => (h < 10 ? 'morning' : h < 14 ? 'midday' : h < 16 ? 'afternoon' : 'evening');
-function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [] }) {
+function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [], onLean, auto = false }) {
   const [state, setState] = useState({ status: 'idle' });
+  useEffect(() => { if (onLean) onLean(state.status === 'done' ? state.lean || null : null); }, [state, onLean]);
   useEffect(() => { setState({ status: 'idle' }); }, [account.id, date]);
   const sn = device?.deviceSN;
   const run = async () => {
@@ -746,8 +753,10 @@ function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [] }) 
         const out = {};
         for (let h = 6; h < 19; h++) {
           const w = hourly[h];
-          if (!w || !(w.expectedKw >= 0.25)) continue;
-          const from = begin + h * 3_600_000; const to = from + 3_600_000;
+          // AC is only judged in strong sun: every inverter has a fixed standby loss, so at dusk conversion falls (about 67% at 0.15 kW) with nothing wrong.
+          if (!w || !(w.expectedKw >= (key === 'generationPower' ? 0.7 : 0.25))) continue;
+          // The sky data labels an hour by its END (the value for 10:00-11:00 is stamped 11:00), so the power is read one hour earlier.
+          const from = begin + (h - 1) * 3_600_000 + MODEL_LAG; const to = from + 3_600_000; // real output trails the model by about 20 min
           const a = src.rows.filter((r) => r.timestamp >= from && r.timestamp < to && nonnegative(r[key]) != null).map((r) => r[key]);
           if (a.length < 3) continue;
           out[h] = (a.reduce((x, y) => x + y, 0) / a.length) / w.expectedKw;
@@ -794,11 +803,26 @@ function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [] }) 
       };
       // The panels' own DC input is what a shadow lowers. The AC output is checked too: low output with normal input is
       // the inverter or the grid, not shade.
-      setState({ status: 'done', days: buildDays('pvPower'), daysAC: buildDays('generationPower'), refs: byNeighbours ? usedRefs : [], marked: openRefs.length > 0 });
+      // Roof direction check: against the reference plants, how much more (or less) does this roof make in the afternoon than in the morning?
+      // Shade only ever lowers output, so an afternoon far ABOVE the references is a wrong direction or tilt, not a shadow.
+      const leanDays = [];
+      if (byNeighbours) {
+        for (let i = SHADE_DAYS - 1; i >= 0; i--) {
+          const d = shiftSolarDate(date, -i);
+          const abs = ratios(mine, d, 'pvPower');
+          const nb = neighbours.map((n) => ratios(n, d, 'pvPower'));
+          const rel = (hs) => median(hs.map((h) => { const ref = median(nb.map((r) => r[h])); return ref && abs[h] ? abs[h] / ref : null; }));
+          const mor = rel([8, 9, 10]); const aft = rel([13, 14, 15]);
+          if (mor && aft) leanDays.push(aft / mor);
+        }
+      }
+      setState({ status: 'done', days: buildDays('pvPower'), daysAC: buildDays('generationPower'), refs: byNeighbours ? usedRefs : [], marked: openRefs.length > 0, lean: leanDays.length >= 3 ? { n: leanDays.length, med: median(leanDays) } : null });
     } catch (err) {
       setState({ status: 'error', message: err.message || 'Could not load the last days.' });
     }
   };
+  // A plant that converts far less sunlight than the others needs the morning-versus-afternoon shape to name a cause, so it runs by itself.
+  useEffect(() => { if (auto && state.status === 'idle' && sn && (peers.length || openRefs.length)) run(); }, [auto, state.status, sn, peers.length, openRefs.length]);
   const days = state.days || [];
   const usable = days.filter((x) => x.ok);
   const hourRows = [];
@@ -855,6 +879,9 @@ function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [] }) 
             <span><i style={{ background: 'rgba(245,158,11,.5)' }} />A little low (80 to 90%)</span>
             <span><i style={{ background: 'rgba(239,68,68,.65)' }} />Well low (under 80%)</span>
           </div>
+          {state.lean && (state.lean.med >= 1.5 || state.lean.med <= 0.67) && (
+            <p className="pd-foot" data-tone="watch"><b>Roof direction looks off.</b> Next to the reference plants this roof makes about {f(state.lean.med >= 1 ? state.lean.med : 1 / state.lean.med, 1)}× {state.lean.med >= 1 ? 'more in the afternoon than in the morning' : 'more in the morning than in the afternoon'} (median of {state.lean.n} days, any weather). Shade can only lower output, never raise it, so this points to the direction or tilt entered in Settings being wrong (the roof leans {state.lean.med >= 1 ? 'west' : 'east'} of what is entered), not to a shadow. Check the roof's real compass direction and slope; the sunlight model uses what you entered. The references may also carry their own setup error, so confirm with a compass.</p>
+          )}
           {windows.length > 0 && (
             <p className="pd-foot"><b>What to do:</b> go to the roof at {hh(windows[0].from)} on a sunny day and look for a tree, wall, water tank, antenna or neighbouring building throwing a shadow on the panels. On a string of panels in series, a shadow on even one panel pulls the whole string down, so a small shadow can cost far more than its size. If you cannot remove the object, ask the installer about moving that panel or adding power optimisers. This is a pointer from the numbers, not proof: confirm it by eye.</p>
           )}
@@ -868,7 +895,7 @@ function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [] }) 
 /* ----------------------------------------------- sunlight -> panels -> inverter */
 // Judges each step on its own. Shade and cloud lower the SUNLIGHT reaching the panels, which is not a panel fault. So the
 // panels are scored against the sunlight they actually got, and the inverter is scored on what it makes of the panels' power.
-function ChainCard({ data, account, date }) {
+function ChainCard({ data, account, date, lean }) {
   const w = data.weather;
   const kwp = Number(account.dcCapacityKwp) || Number(w?.dcCapacityKwp) || 0;
   const r = useMemo(() => {
@@ -893,7 +920,7 @@ function ChainCard({ data, account, date }) {
   const panelTone = r.panel >= 0.92 ? 'good' : r.panel >= 0.8 ? 'watch' : 'issue';
   const invTone = r.conv >= 0.94 ? 'good' : r.conv >= 0.9 ? 'watch' : 'issue';
   const overall = panelTone === 'good' && invTone === 'good' ? 'Both are doing their job. If output is low, the sky or a shadow limited the sunlight, not the equipment.'
-    : panelTone !== 'good' && invTone === 'good' ? 'The inverter is fine. The shortfall is on the panel side: dirt, a fixed shadow, or a weak panel.'
+    : panelTone !== 'good' && invTone === 'good' ? (lean && (lean.med >= 1.5 || lean.med <= 0.67) ? `The inverter is fine. Next to the other plants this roof makes much more in the ${lean.med >= 1 ? 'afternoon than the morning' : 'morning than the afternoon'}, which points to the roof direction entered or a shadow on the ${lean.med >= 1 ? 'east' : 'west'} side, not to a faulty panel.` : 'The inverter is fine. The shortfall is on the panel side: dirt, a fixed shadow, or a weak panel.')
     : panelTone === 'good' ? 'The panels are fine. The shortfall is in the inverter turning their power into AC.' : 'Both steps are below par: check the panels first, then the inverter.';
   return (
     <Card title="Sunlight, panels, inverter" icon={Zap} span="2" className="pd-wx" subtitle={overall}
@@ -924,7 +951,7 @@ function BenchmarkCard({ data, account, device, date }) {
   const b = state.b;
   const res = useMemo(() => {
     if (!b?.available || !data.ready) return null;
-    const cloudAt = Object.fromEntries((data.weather?.hourly || []).map((r) => [r.hour, r.cloudPct]));
+    const cloudAt = Object.fromEntries((data.weather?.hourly || []).map((r) => [r.hour - 1, r.cloudPct])); // sky hours are labelled by their end
     const now = date === todayStr() ? Date.now() : Infinity;
     const rows = data.rows || [];
     const cells = b.bins.map((x) => {
@@ -1262,13 +1289,15 @@ function SoilingCard({ account, data }) {
   const ow = data.soil?.ownWash;
   const tr = data.soil?.trend;
   const trendText = tr?.significant ? ` Output has been sliding about ${f(-tr.perDay, 1)} points a day over ${tr.days} clear days, so at this rate it would be roughly 5 points down about ${tr.daysTo5} days after the last clear day, so washing soon would help.` : '';
-  const owDone = ow && !ow.pending && ow.afterDays >= MIN_AFTER_DAYS;
+  const owDone = ow && !ow.pending && (ow.afterDays >= MIN_AFTER_DAYS || (ow.clear && ow.afterDays >= EARLY_AFTER_DAYS));
   const washedEv = m?.verdict === 'washed' ? (owDone
     ? (ow.clear && ow.jumpPct >= 3
-      ? { tone: 'good', chip: 'Wash worked', text: `Since the wash on ${m.washDate}, output is ${Math.round(ow.jumpPct)}% above where it stood against ${ow.peer}, whose usual swing is only ±${ow.noisePct.toFixed(1)}%. That gain is consistent with the dust that came off.` }
+      ? { tone: 'good', chip: 'Wash worked', text: `Since the wash on ${m.washDate}, output is ${Math.round(ow.jumpPct)}% above where it stood against ${ow.peer}, whose usual swing is only ±${ow.noisePct.toFixed(1)}%. That gain is consistent with the dust that came off.${ow.preliminary ? ` Preliminary: only ${ow.afterDays} full days since the wash.` : ''}` }
       : { tone: 'info', chip: 'No gain measured', text: `Since the wash on ${m.washDate}, output against ${ow.peer} is ${ow.jumpPct >= 0 ? '+' : ''}${Math.round(ow.jumpPct)}% (its usual swing is ±${ow.noisePct.toFixed(1)}%), over ${ow.afterDays} full day${ow.afterDays > 1 ? 's' : ''}. Washing changed nothing we can measure so far, so the earlier low reading was probably not dust. It likely came from the sunlight model, the roof direction setting or shade. A few more clear days will confirm.` })
     : { tone: 'info', chip: 'Washed, measuring', text: `Washed on ${m.washDate}. We need ${MIN_AFTER_DAYS} full days after the wash to measure its effect against a nearby plant${ow && !ow.pending ? ` (${ow.afterDays} so far)` : ''}, because one day is as much weather as dust. Check back in a couple of days.` }) : null;
+  const sv = data.soil?.server;
   const ev = washedEv ? washedEv
+    : sv?.cleanRecommended && sv.lastWashDate == null ? { tone: sv.decayFromPeakPct != null && sv.decayFromPeakPct <= -10 ? 'issue' : 'watch', chip: 'Worth washing', text: sv.recommendationText }
     : pw?.clear && pw.jumpPct >= 3 ? { tone: 'issue', chip: 'Dust likely', text: `${pw.plant} gained about ${Math.round(pw.jumpPct)}% against your plant after its wash on ${pw.date}. Dust may be building at a similar rate here, so yours are probably losing a similar share.` }
     : m?.verdict === 'likely' ? { tone: 'issue', chip: 'Dust likely', text: `Recent performance is ${Math.round(m.gap)} points below your best days since the last wash, well outside the usual swing of about ±${Math.round(m.noise)}.` }
     : m?.verdict === 'possible' ? { tone: 'watch', chip: 'Possible dust', text: `Performance is ${Math.round(m.gap)} points under your best days. That is above the normal swing of ±${Math.round(m.noise)} but the sunlight model alone cannot confirm dust.${trendText}` }
@@ -1429,7 +1458,8 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   const diagnosis = useMemo(() => (data.ready ? diagnoseElectrical({ rows: data.rows || [], begin: solarDateWindow(date).begin, device, account, weather: data.weather, faults: data.faults, profile }) : null), [data, date, device, account, profile]);
   const sunNow = profile.sun?.(date);
   const inProgress = isToday && !(sunNow && Date.now() > sunNow.sunset);
-  const insights = useMemo(() => (data.ready && data.extraReady ? buildInsights({ account, flow, device, profile, diagnosis, isToday: inProgress, date, ...data }) : null), [inProgress, data, account, flow, profile, diagnosis, isToday]);
+  const [lean, setLean] = useState(null);
+  const insights = useMemo(() => (data.ready && data.extraReady ? buildInsights({ account, flow, device, profile, diagnosis, isToday: inProgress, date, lean, ...data }) : null), [inProgress, data, account, flow, profile, diagnosis, isToday, lean]);
   const v = insights ? verdict(insights, diagnosis) : null;
   const confidence = useMemo(() => (data.ready && data.extraReady ? plantConfidence({ account, weather: data.weather, series: data.series }) : null), [data.ready, data.extraReady, account, data.weather, data.series]);
   const active = useMemo(() => {
@@ -1464,7 +1494,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
       <div className="pd-grid">
         <Hero account={account} data={full} date={date} settings={settings} sunset={profile.sun?.(date)?.sunset} />
         <PowerCard data={full} date={date} profile={profile} />
-        <ChainCard data={full} account={account} date={date} />
+        <ChainCard data={full} account={account} date={date} lean={lean} />
         <BenchmarkCard data={full} account={account} device={device} date={date} />
         <IssuesCard insights={insights} diagnosis={diagnosis} onOpenSettings={onOpenSettings} rows={data.rows} date={date} profile={profile} weather={data.weather} />
         <FlowCard flow={flow} device={device} account={account} profile={profile} date={date} expectedKw={expectedNow} active={active} />
@@ -1473,10 +1503,10 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
         <PacingCard data={data} />
         <PartsCard weather={data.weather} loading={!data.ready} isToday={isToday} />
         <WeatherCard isToday={inProgress} weather={data.ready ? data.weather : undefined} failed={data.failed?.includes('weather')} onRetry={data.reload} />
-        <EnergyCard account={account} device={device} date={date} dayKwh={(data.series || []).find((r) => r.date === date)?.kwh ?? null} />
+        <EnergyCard account={account} device={device} date={date} dayKwh={(date === todayStr() ? num(account.totals?.todayGeneration) : null) ?? (data.series || []).find((r) => r.date === date)?.kwh ?? null} />
         </div>
         <Section title="Health checks" note="Panels, inverter, grid, shade and dust" />
-        <ShadeTrackerCard account={account} device={device} date={date} peers={peers} openRefs={openRefs} />
+        <ShadeTrackerCard account={account} device={device} date={date} peers={peers} openRefs={openRefs} onLean={setLean} auto={(() => { const v = data.soil?.server; return !!v && ((v.vsReferencePct != null && v.vsReferencePct <= 85) || (v.vsAnchorsPct != null && v.vsAnchorsPct <= 85)); })()} />
         <HeatCard data={data} date={date} />
         <ElectricalCard data={data} date={date} device={device} account={account} diagnosis={diagnosis} profile={profile} />
         <SoilingCard account={account} data={data} />

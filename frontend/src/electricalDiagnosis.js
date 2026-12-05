@@ -160,7 +160,9 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     const limited = effHigh != null && effLow != null && effLow - effHigh > 0.015;
     grid = {
       // At the limit is a watch item; it becomes an issue when clearly over it or when output visibly falls in those moments.
-      tone: vmaxGrid >= gMax + 3 || (vmaxGrid >= gMax && limited) ? 'issue' : vmaxGrid >= gMax || limited ? 'watch' : 'info',
+      // High voltage alone does not hurt the inverter, so it is only a note. It is flagged when output was actually lost
+      // (trim or trip): 'issue' if the grid was over the limit at the time, 'watch' otherwise.
+      tone: limited ? (vmaxGrid >= gMax ? 'issue' : 'watch') : 'info',
       title: `Grid voltage reached ${Math.round(vmaxGrid)} V`,
       detail: `${high.length} readings were at or above ${gWarn} V (limit about ${gMax} V, nominal ${gNom} V). ${limited ? `Conversion fell from ${Math.round(effLow * 100)}% to ${Math.round(effHigh * 100)}% in those moments, so the inverter is likely trimming output. ` : effHigh != null && effLow != null ? 'Conversion did not visibly drop in those moments. ' : 'There is not enough data to tell whether output suffered. '}Across five plants over a week, conversion stayed within about half a point from 235 V to 265 V, so high voltage by itself does not make the inverter convert less. What it can do is trip the inverter (a Grid Over Voltage fault), and the trip level differs between inverters. High midday voltage is set mostly by the grid around you: if it starts tripping the inverter, report it to the electricity board.`,
     };

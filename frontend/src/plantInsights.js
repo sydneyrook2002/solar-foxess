@@ -17,7 +17,7 @@ export function partStatus(p, isToday = true) {
   return d.getUTCHours() * 60 + d.getUTCMinutes() >= Number(m[3]) * 60 + Number(m[4]) ? 'done' : 'live';
 }
 
-export function buildInsights({ isToday = true, date, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis }) {
+export function buildInsights({ isToday = true, date, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis, lean }) {
   const noise = Math.max(5, Math.round(soil?.model?.noise ?? 8));
   const out = [];
   const t = account.totals || {};
@@ -79,11 +79,14 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     // so a gap against the day before is not proof of a fault. Cap it at 'watch' there.
     const overcast = Math.max(Number(weather?.meanCloudPct) || 0, Number(previousWeather?.meanCloudPct) || 0) >= 85;
     // Not reliable under heavy overcast: say so instead of raising an alarm or a false all-clear.
-    const tone = overcast && adjusted <= -5 ? 'info' : adjusted > -5 ? 'good' : adjusted > -12 ? 'watch' : 'issue';
+    // Yesterday can simply have been an unusually good day: if today is still at or above the plant's own recent norm, a small gap to it is not a fault.
+    const todayPr = Number(weather?.performanceRatioPct); const normPr = Number(soil?.model?.recent);
+    const aboveNorm = Number.isFinite(todayPr) && Number.isFinite(normPr) && todayPr >= normPr - 3 && adjusted > -12;
+    const tone = overcast && adjusted <= -5 ? 'info' : adjusted > -5 ? 'good' : aboveNorm ? 'info' : adjusted > -12 ? 'watch' : 'issue';
     out.push({
       key: 'yesterday', tone, rank: tone === 'issue' ? 1 : 4,
       title: overcast && adjusted <= -5 ? 'Day-before comparison is not reliable when the sunlight service reports heavy cloud' : Math.abs(adjusted) < 3 ? 'Same efficiency as the day before' : adjusted > 0 ? `${pct(adjusted)} more efficient than the day before` : `${pct(-adjusted)} less efficient than the day before`,
-      body: `Same hours of the day: ${raw >= 0 ? '+' : ''}${pct(raw)} energy, but the sky was ${weatherEffect >= 0 ? pct(weatherEffect) + ' brighter' : pct(-weatherEffect) + ' dimmer'}. The weather-adjusted change is the real one.${overcast && adjusted <= -5 ? ' Heavy cloud makes the sunlight estimate less certain, so treat this as a pointer, not proof.' : ''}`,
+      body: `Same hours of the day: ${raw >= 0 ? '+' : ''}${pct(raw)} energy, but the sky was ${weatherEffect >= 0 ? pct(weatherEffect) + ' brighter' : pct(-weatherEffect) + ' dimmer'}. The weather-adjusted change is the real one.${overcast && adjusted <= -5 ? ' Heavy cloud makes the sunlight estimate less certain, so treat this as a pointer, not proof.' : ''}${aboveNorm && adjusted <= -5 ? ` Today is still at or above this plant's own recent level (${pct(todayPr)} against ${pct(normPr)}), so yesterday was an unusually good day, not today a bad one.` : ''}`,
       learn: {
         what: 'Comparing two days kWh against kWh is unfair because sunshine changes. This compares the exact same clock hours on both days and then divides out how much sun each day had.',
         why: adjusted >= -5 ? 'The plant converted sunlight into power as well as it did the day before.' : 'The plant turned the same sunlight into noticeably less power than the day before. That points at the plant, not the weather.',
@@ -173,7 +176,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
       const lean = morningStrong ? 'east' : 'west';
       const lowTilt = weather?.siteProfile?.tiltDeg != null && weather.siteProfile.tiltDeg < 10;
       out.push({
-        key: 'tod', tone: 'watch', rank: 4, title: `${best.label} runs ${pct(best.vsExpectedPct - 100)} above the model, ${worst.label.toLowerCase()} does not`,
+        key: 'tod', tone: 'info', rank: 4, // one day against a noisy sky model is a pointer, never a flag title: `${best.label} runs ${pct(best.vsExpectedPct - 100)} above the model, ${worst.label.toLowerCase()} does not`,
         body: `${best.label} produced ${pct(best.vsExpectedPct)} of the model's estimate while ${worst.label.toLowerCase()} produced ${pct(worst.vsExpectedPct)}. One day is not proof, but it looks like the panels lean more toward the ${lean} than configured${lowTilt ? ' (with a tilt this low the direction matters little, so a shadow or the tilt itself may matter more)' : ''}.`,
         cta: 'site',
         learn: {
@@ -185,6 +188,93 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     }
   }
 
+  // The server's soiling verdict (same-sky neighbours within 2 km, including the wash they logged) must agree with the dust card.
+  const sv = soil?.server;
+  if (sv?.cleanRecommended && sv.lastWashDate == null) {
+    out.push({
+      key: 'dustserver', tone: sv.decayFromPeakPct != null && sv.decayFromPeakPct <= -10 ? 'issue' : 'watch', rank: 0,
+      title: 'Washing the panels is suggested',
+      body: sv.recommendationText,
+      learn: {
+        what: 'Dust is judged against plants that share this sky, so cloud cancels out. A neighbour that was washed and now out-produces this plant is the strongest evidence, stronger than the sunlight model alone.',
+        why: 'Part of what the neighbour gained was its own dust coming off, so only the share this plant is still down against the clean neighbour is counted as its loss.',
+        action: 'Wash in the early morning or evening, not on hot glass, then log it so the app measures the recovery.',
+      },
+    });
+  }
+  // Two independent yardsticks, neighbours first: (1) the same-sky neighbours' performance ratio on the same days (cloud cancels),
+  // (2) the fixed fleet reference: this plant's PR on its clear-ish days against the median of all plants (works with no neighbour).
+  const fg = soil?.fleetGap;
+  const nbLow0 = fg && fg.medianPct <= 85 && fg.belowDays >= Math.max(5, Math.ceil(fg.days * 0.7));
+  // Server side same-day neighbour ratio works in any weather and needs only 4 full days, so a young plant can be scored too.
+  const anchorVal = sv && sv.anchorDays >= 4 ? sv.vsAnchorsPct : null;
+  const nbSrv = anchorVal != null && anchorVal <= 85 ? anchorVal : null;
+  const nbLow = nbLow0 || nbSrv != null;
+  const nbLevel = nbLow0 ? fg.medianPct : nbSrv;
+  const refVal = sv && sv.clearDays >= 3 ? sv.vsReferencePct : null;
+  const refLow = refVal != null && refVal <= 85;
+  if (sv?.fleetWideLow && sv.referencePrPct != null) {
+    out.push({
+      key: 'fleetlow', tone: 'watch', rank: 1,
+      title: 'Every plant is converting less sunlight than expected',
+      body: `Even the best plants only reach ${pct(sv.referencePrPct)} performance ratio, while a sound array normally gives about 70 to 85%. Comparing plants with each other cannot show this, so a plant that matches the others is not proven healthy.`,
+      learn: {
+        what: 'A physical check that does not depend on any single plant: well built arrays convert about 70 to 85% of the sunlight that lands on them.',
+        why: 'A fleet wide shortfall points at something shared: the sunlight data for the area, a shared setup assumption such as the tilt, heavy dust everywhere, or a long run of poor weather.',
+        action: 'Check whether the plants were all last washed long ago, and compare against the production figures your inverter app reports.',
+      },
+    });
+  }
+  if (nbLow || refLow) {
+    // Use the lowest credible reading; both are shown so the reader sees whether they agree.
+    const level = Math.min(...[nbLow ? nbLevel : null, refLow ? refVal : null].filter((v) => v != null));
+    const direction = profile?.facingLabel ? ` This roof is entered as facing ${profile.facingLabel}${profile.tiltDeg != null ? ` at ${Math.round(profile.tiltDeg)}° tilt` : ''}.` : '';
+    const both = nbLow && refLow;
+    const leanOff = lean && (lean.med >= 1.5 || lean.med <= 0.67);
+    const afternoonStrong = leanOff && lean.med >= 1;
+    const leanX = leanOff ? (afternoonStrong ? lean.med : 1 / lean.med).toFixed(1) : null;
+    const cause = leanOff
+      ? ` The shape of its day tells where to look: next to the other plants it makes about ${leanX} times ${afternoonStrong ? 'more in the afternoon than in the morning' : 'more in the morning than in the afternoon'}. ${afternoonStrong ? 'Its afternoon is close to normal, so the panels and inverter can deliver; the missing output is in the morning. That points to the roof leaning more west than the direction entered in Settings, or something shading it from the east in the morning.' : 'Its morning is close to normal, so the panels and inverter can deliver; the missing output is in the afternoon. That points to the roof leaning more east than the direction entered in Settings, or something shading it from the west in the afternoon.'}`
+      : '';
+    out.push({
+      key: 'fleet', tone: level <= 70 ? 'issue' : 'watch', rank: 0,
+      title: `Converting only ${pct(level)} as much of its sunlight as the other plants`,
+      body: `${nbLow0 ? `Against the plants near it, its performance ratio was ${pct(fg.medianPct)} of theirs (below 85% on ${fg.belowDays} of the last ${fg.days} full days). ` : nbSrv != null ? `On the same days it makes ${pct(nbSrv)} of what ${(sv.anchorPlants || []).join(' and ')} make from the same sky (their output measures the real sunlight on the roof), over ${sv.anchorDays} days. ` : ''}${refVal != null ? `Against the fleet reference (the strong end of the fleet, ${pct(sv.referencePrPct)} PR on days with up to ${sv.referenceCloudLimit}% cloud, ${sv.referenceConfidence} confidence) it makes ${pct(refVal)}. ` : ''}${both ? 'The two agree. ' : ''}Clouds cancel out in both, so this is about this plant or its setup.${cause}`,
+      learn: {
+        what: `Its performance ratio (energy made against the sunlight it received) is compared two ways: with the plants that share its sky on the same days, and with a fixed reference taken from all plants on clear days.${direction} The other checks on this page compare the plant with its own normal, so a shortfall that has always been there looks normal to them. These two do not.`,
+        why: 'A permanent gap this large usually means one of: the roof direction or tilt is not what is entered, a fixed shadow (look at the Shade tracker, which also checks the direction), a weak or disconnected string (compare the PV current with the others), an export limit or cap, or the panel count or size entered is wrong.',
+        action: leanOff ? `Stand on the roof with a phone compass and note the real direction and slope, then look ${afternoonStrong ? 'east' : 'west'} for trees, tanks or walls that shade the panels ${afternoonStrong ? 'before' : 'after'} midday. If the direction differs from Settings, correct it and the expected output will follow. Then check the Shade tracker's roof-direction line.` : 'Open the Shade tracker and read its roof-direction line. Then check on the roof: compass direction and slope, anything shading the panels in the morning, and the panel count. Compare the PV1 current and voltage of this plant with another plant at the same hour in Compare, and ask the installer whether an export limit is set.',
+      },
+    });
+  }
+  if (lean && (lean.med >= 1.5 || lean.med <= 0.67)) {
+    const aft = lean.med >= 1;
+    const x = (aft ? lean.med : 1 / lean.med).toFixed(1);
+    out.push({
+      key: 'roofdir', tone: 'watch', rank: 1,
+      title: aft ? 'Morning output is far below the other plants, afternoon is normal' : 'Afternoon output is far below the other plants, morning is normal',
+      body: `Over ${lean.n} days this roof makes about ${x} times more in the ${aft ? 'afternoon than in the morning' : 'morning than in the afternoon'} than the plants next to it. A shadow can only lower output, so the usual cause is the roof direction or tilt entered in Settings, or a fixed shadow on the ${aft ? 'east' : 'west'} side.`,
+      learn: {
+        what: 'The morning and afternoon share of each day is compared with the reference plants, in any weather, so cloud cancels out.',
+        why: `The ${aft ? 'afternoon' : 'morning'} is normal, so the panels, strings and inverter can deliver. The ${aft ? 'morning' : 'afternoon'} is what is missing.`,
+        action: `Check the real compass direction and slope of the roof against Settings, and look ${aft ? 'east' : 'west'} for trees, tanks or walls.`,
+      },
+    });
+  }
+  const sc = soil?.sunCheck;
+  if (sc && sc.reliableDaysPct != null) {
+    const low = sc.reliableDaysPct < 60;
+    out.push({
+      key: 'sunlightdata', tone: 'info', rank: 8,
+      title: low ? `Sunlight data is uncertain on ${100 - sc.reliableDaysPct}% of recent days` : `Sunlight data agrees across sources on ${sc.reliableDaysPct}% of recent days`,
+      body: `Satellite, ECMWF and ICON sunlight totals were compared for the last ${sc.days} days. On the days they disagree by more than 15% (usually patchy cloud) a model based verdict is a weaker guide, so read those days against the neighbouring plants instead.${sc.nasaVsSatellitePct != null ? ` NASA POWER, a coarse 50 km check, reads about ${pct(sc.nasaVsSatellitePct)} of the satellite figure.` : ''}`,
+      learn: {
+        what: 'Three independent sunlight estimates are compared each day. When they agree, the model is a good yardstick. When they split, the true sunlight is uncertain.',
+        why: 'Single day verdicts on cloudy, patchy days rest on sunlight that nobody can pin down. Comparisons with plants under the same sky do not have this problem.',
+        action: 'Nothing to do. Trust the same-sky comparisons first on cloudy days.',
+      },
+    });
+  }
   const pp = (soil?.peerPace || [])[0];
   if (pp) {
     const dev = pp.devPct;

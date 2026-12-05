@@ -125,6 +125,111 @@ class CleaningAnalytics(unittest.TestCase):
         sparse = a.compute_cleaning_analytics({"P": {d: 15.0 for d in DAYS[:3]}}, {"P": 5.0}, [], today_date="2026-11-03", now_ist=datetime(2026, 11, 3, 20))
         self.assertEqual(sparse["plantSummaries"]["P"]["confidence"], "low")
 
+    def _soiling_run(self, drops):
+        rows = [day_hours(d) for d in DAYS]
+        daily = {}
+        for name, drop in drops.items():
+            daily[name] = {d: (15.0 * (1 - drop) if d in DAYS[-3:] else 15.0) for d in DAYS}
+        weather_map = {n: weather(rows) for n in daily}
+        return a.compute_cleaning_analytics(
+            daily, {n: 5.0 for n in daily}, [], reference_plant="P1", today_date=DAYS[-1],
+            plant_weather_map=weather_map, now_ist=datetime(2026, 11, 20, 20),
+            nearby_by_plant={n: set(daily) - {n} for n in daily},
+        )["plantSummaries"]["P1"]
+
+    def test_drop_shared_with_other_plants_is_not_called_dust(self):
+        s1 = self._soiling_run({"P1": 0.3, "P2": 0.3, "P3": 0.3})
+        self.assertFalse(s1["cleanRecommended"])
+
+    def test_drop_only_on_this_plant_is_called_dust(self):
+        s1 = self._soiling_run({"P1": 0.3, "P2": 0.0, "P3": 0.0})
+        self.assertTrue(s1["cleanRecommended"])
+
+    def test_unwashed_plant_is_flagged_when_its_washed_twin_jumps_ahead(self):
+        rows = [day_hours(d) for d in DAYS]
+        wash_day = DAYS[12]  # evening wash: counts from the next day
+        # P1 (never washed) is slightly ahead of the dusty twin P2 before; after the wash P2 is clearly ahead.
+        daily = {
+            "P1": {d: 15.0 for d in DAYS},
+            "P2": {d: (14.5 if d <= wash_day else 16.0) for d in DAYS},
+        }
+        logs = [{"plantName": "P2", "cleanedDate": wash_day, "washTime": "evening", "createdAt": ""}]
+        res = a.compute_cleaning_analytics(
+            daily, {"P1": 5.0, "P2": 5.0}, logs, reference_plant="P1", today_date=DAYS[-1],
+            plant_weather_map={n: weather(rows) for n in daily}, now_ist=datetime(2026, 11, 20, 20),
+            nearby_by_plant={"P1": {"P2"}, "P2": {"P1"}},
+        )["plantSummaries"]["P1"]
+        self.assertTrue(res["cleanRecommended"])
+        self.assertIn("P2", res["recommendationText"])
+
+    def test_far_away_plant_cannot_clear_or_flag_a_plant(self):
+        s1 = self._soiling_run({"P1": 0.3, "P2": 0.3, "P3": 0.3})
+        self.assertFalse(s1["cleanRecommended"])
+
+    def test_fixed_reference_exposes_a_plant_that_has_always_been_weak(self):
+        rows = [day_hours(d) for d in DAYS]
+        daily = {n: {d: kwh for d in DAYS} for n, kwh in {"P1": 15.0, "P2": 15.0, "P3": 14.6, "P4": 8.0}.items()}
+        res = a.compute_cleaning_analytics(
+            daily, {n: 5.0 for n in daily}, [], reference_plant="P1", today_date=DAYS[-1],
+            plant_weather_map={n: weather(rows) for n in daily}, now_ist=datetime(2026, 11, 20, 20),
+        )["plantSummaries"]
+        self.assertGreater(res["P1"]["vsReferencePct"], 95)
+        self.assertLess(res["P4"]["vsReferencePct"], 65)  # constant shortfall: invisible to its own history, obvious against the fleet
+        self.assertEqual(res["P1"]["referencePrPct"], res["P4"]["referencePrPct"])
+
+
+    def _run(self, kwhs, cloud=20.0, nearby=None):
+        rows = [day_hours(d) for d in DAYS]
+        for r in rows:
+            for h in r:
+                h["cloudPct"] = cloud
+        daily = {n: {d: kwh for d in DAYS} for n, kwh in kwhs.items()}
+        return a.compute_cleaning_analytics(
+            daily, {n: 5.0 for n in daily}, [], reference_plant=next(iter(daily)), today_date=DAYS[-1],
+            plant_weather_map={n: weather(rows) for n in daily}, now_ist=datetime(2026, 11, 20, 20),
+            nearby_by_plant=nearby,
+        )["plantSummaries"]
+
+    def test_reference_survives_most_plants_sharing_a_defect(self):
+        res = self._run({"P1": 15.0, "P2": 15.0, "P3": 10.0, "P4": 10.0, "P5": 10.0})
+        self.assertGreater(res["P1"]["vsReferencePct"], 95)
+        self.assertLess(res["P3"]["vsReferencePct"], 75)  # a median anchor would have called these 100%
+
+    def test_whole_fleet_low_is_flagged_by_the_physical_check(self):
+        res = self._run({"P1": 10.0, "P2": 10.0, "P3": 10.0, "P4": 10.0})
+        self.assertTrue(res["P1"]["fleetWideLow"])
+
+    def test_monsoon_days_still_give_a_reference_with_lower_confidence(self):
+        res = self._run({"P1": 15.0, "P2": 15.0, "P3": 15.0, "P4": 8.0}, cloud=90.0)
+        self.assertEqual(res["P1"]["referenceCloudLimit"], 100)
+        self.assertEqual(res["P1"]["referenceConfidence"], "low")
+        self.assertLess(res["P4"]["vsReferencePct"], 65)
+
+    def test_same_sky_neighbours_score_a_plant_in_any_weather(self):
+        res = self._run({"P1": 15.0, "P2": 15.0, "P4": 8.0}, cloud=90.0, nearby={"P4": {"P1", "P2"}})
+        self.assertLess(res["P4"]["vsNeighboursPct"], 65)
+        self.assertGreaterEqual(res["P4"]["neighbourDays"], 4)
+        self.assertIsNone(res["P1"]["vsNeighboursPct"])  # no neighbours given for it
+
+
+    def test_twin_pair_acts_as_measured_sky_for_a_plant_on_another_roof(self):
+        rows = [day_hours(d) for d in DAYS]
+        kwh = {"P1": 15.0, "P2": 15.0, "P3": 8.0}
+        daily = {n: {d: v for d in DAYS} for n, v in kwh.items()}
+        res = a.compute_cleaning_analytics(
+            daily, {n: 5.0 for n in daily}, [], reference_plant="P1", today_date=DAYS[-1],
+            plant_weather_map={n: weather(rows) for n in daily}, now_ist=datetime(2026, 11, 20, 20),
+            nearby_by_plant={"P1": {"P2"}, "P2": {"P1"}},
+            sky_by_plant={"P1": {"P2", "P3"}, "P2": {"P1", "P3"}, "P3": {"P1", "P2"}},
+        )
+        s3 = res["plantSummaries"]["P3"]
+        self.assertEqual(sorted(s3["anchorPlants"]), ["P1", "P2"])
+        self.assertLess(s3["vsAnchorsPct"], 60)
+        self.assertGreaterEqual(s3["anchorDays"], 4)
+        self.assertTrue(res["skyIndex"])
+        self.assertTrue(all(abs(v - 1.0) < 0.05 for v in res["skyIndex"].values()))
+        self.assertIsNone(res["plantSummaries"]["P3"]["vsNeighboursPct"])  # P3 has no same-roof twin
+
 
 class RootCauseLogic(unittest.TestCase):
     @staticmethod

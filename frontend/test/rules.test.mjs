@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isNearby, distanceKm } from '../src/geo.js';
 import { partStatus } from '../src/plantInsights.js';
-import { MIN_AFTER_DAYS, modelEvidence } from '../src/soilingEvidence.js';
+import { MIN_AFTER_DAYS, modelEvidence, fleetGap } from '../src/soilingEvidence.js';
 import { diagnoseElectrical } from '../src/electricalDiagnosis.js';
 
 test('past days are always done', () => assert.equal(partStatus({ window: '09:00-12:00' }, false), 'done'));
@@ -126,9 +126,18 @@ test('many dips a day that happen to line up once are cloud, not shade', () => {
   const s = shadeFor([[9 * 60, 10 * 60 + 40, 11 * 60 + 50, 13 * 60 + 15, 14 * 60 + 50, 16 * 60], [9 * 60 + 25, 10 * 60 + 5, 12 * 60 + 40, 13 * 60 + 41, 15 * 60 + 30, 16 * 60 + 40], [10 * 60 + 15, 11 * 60 + 45, 12 * 60 + 38, 13 * 60 + 40, 15 * 60 + 5]]);
   assert.doesNotMatch(s.title, /Repeating dip/);
 });
-test('grid just over the limit with no lost output is a watch, clearly over is an issue', () => {
+test('grid over the limit with no lost output is only a note, never a flag', () => {
   const begin = Date.parse('2026-12-05T00:00:00Z') - SHADE_IST;
   const at = (v) => diagnoseElectrical({ rows: shadeDay(begin, []).map((r, i) => ({ ...r, RVolt: i % 6 === 0 ? v : 232 })), begin, device: {}, account: { dcCapacityKwp: 3.66 }, weather: null, faults: [], profile: { gridWarn: 245, gridMax: 253 } }).find((x) => x.area === 'Grid');
-  assert.equal(at(253.2).tone, 'watch');
-  assert.equal(at(257).tone, 'issue');
+  assert.equal(at(253.2).tone, 'info');
+  assert.equal(at(257).tone, 'info');
+});
+
+test('a plant that always makes half of the others is caught by the fleet gap, a normal one is not', () => {
+  const day = (own, peers) => ({ partial: false, own: { weatherPrPct: own }, peer: Object.fromEntries(peers.map((v, i) => [`P${i}`, { weatherPrPct: v }])) });
+  const low = fleetGap({ plants: Array.from({ length: 7 }, () => day(40, [74, 78, 70])) });
+  assert.ok(low.medianPct <= 60 && low.belowDays === 7);
+  const fine = fleetGap({ plants: Array.from({ length: 7 }, () => day(72, [74, 78, 70])) });
+  assert.ok(fine.medianPct > 90 && fine.belowDays === 0);
+  assert.equal(fleetGap({ plants: [day(40, [74, 78, 70])] }), null);
 });

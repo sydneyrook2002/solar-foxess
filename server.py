@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -16,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -44,7 +45,8 @@ from analytics import (
 )
 from api_key import FoxESSAuthError, retrieve_or_create_foxess_api_key
 from foxess_client import FoxESSClient, FoxESSError
-from weather_client import fetch_hourly_solar_weather, get_last_weather_error, resolve_location_query
+NEIGHBOUR_KM = float(os.environ.get("SOLAR_NEIGHBOUR_KM", "1.0"))
+from weather_client import fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi, get_last_weather_error, resolve_location_query
 from storage import (
     OWNER_WORKSPACE,
     StoredAccount,
@@ -263,6 +265,44 @@ def _set_cached(key: str, data: Any) -> Any:
         while len(_cache) > 128:
             _cache.popitem(last=False)
     return data
+
+
+_swr_inflight: set[tuple[Any, str]] = set()
+
+
+def _swr(key: str, fresh: int, stale: int, compute, *, force: bool = False, cacheable=lambda r: True):
+    """Stale-while-revalidate: an answer younger than `fresh` seconds is served as is; one up to `stale` seconds old
+    is served at once while a background refresh runs; anything older (or a forced refresh) is computed now."""
+    scoped_key = (workspace_id.get(), key)
+    if not force:
+        with _cache_lock:
+            entry = _cache.get(scoped_key)
+        age = time.monotonic() - entry[0] if entry else None
+        if entry is not None and age < fresh:
+            return entry[1]
+        if entry is not None and age < stale:
+            with _cache_lock:
+                if scoped_key in _swr_inflight:
+                    return entry[1]
+                _swr_inflight.add(scoped_key)
+
+            def refresh() -> None:
+                try:
+                    result = compute()
+                    if cacheable(result):
+                        _set_cached(key, result)
+                except Exception:
+                    logging.getLogger("uvicorn.error").exception("background refresh failed for %s", key)
+                finally:
+                    with _cache_lock:
+                        _swr_inflight.discard(scoped_key)
+
+            Thread(target=copy_context().run, args=(refresh,), daemon=True).start()
+            return entry[1]
+    result = compute()
+    if cacheable(result):
+        _set_cached(key, result)
+    return result
 
 
 def _clear_cache() -> None:
@@ -1164,6 +1204,14 @@ def post_restore_vault(payload: VaultRestorePayload) -> dict[str, Any]:
 
 @app.get("/api/overview")
 def get_overview(refresh: bool = Query(False)) -> dict[str, Any]:
+    if refresh:
+        return _overview_compute(True)
+    # A reading up to 10 minutes old is shown at once and refreshed behind the scenes; the page labels the reading time.
+    # _overview_compute stores its own result, so the wrapper does not.
+    return _swr("overview", LIVE_CACHE_SECONDS, 600, lambda: _overview_compute(False), cacheable=lambda r: False)
+
+
+def _overview_compute(refresh: bool) -> dict[str, Any]:
     with _overview_lock():
         cached = _get_cached("overview", ttl=30 if refresh else LIVE_CACHE_SECONDS)
         if cached is not None:
@@ -1460,6 +1508,18 @@ def get_account_weather(
     end_date: str | None = Query(None),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
+    get_account_or_404(account_id)
+    # Same sky and the same readings for a few minutes: an answer under 10 minutes old is shown at once and refreshed behind the scenes.
+    key = repr(("account-weather-swr", account_id, hours, start_date, end_date))
+    return _swr(
+        key, 120, 600,
+        lambda: _account_weather_compute(account_id, hours, start_date, end_date, refresh),
+        force=refresh,
+        cacheable=lambda r: bool(r.get("available")) and not r.get("stale"),
+    )
+
+
+def _account_weather_compute(account_id: str, hours: int, start_date: str | None, end_date: str | None, refresh: bool) -> dict[str, Any]:
     acc = get_account_or_404(account_id)
     overview = get_overview(refresh=False)
     acc_list = overview.get("accounts", [])
@@ -1923,6 +1983,67 @@ def get_clear_benchmark(account_id: str, sn: str, date: str = Query(..., descrip
     return out
 
 
+@app.get("/api/sunlight-check")
+def get_sunlight_check(days: int = Query(30, ge=7, le=60), refresh: bool = Query(False)) -> dict[str, Any]:
+    """Open-Meteo daily sunlight against NASA POWER (free satellite series) per site, so the sunlight model can be checked."""
+    return _swr(repr(("sunlight-check", days)), 3600, 21600, lambda: _sunlight_check_payload(days), force=refresh)
+
+
+def _sunlight_check_payload(days: int) -> dict[str, Any]:
+    from statistics import median as _med
+    accounts = get_overview(refresh=False).get("accounts", [])
+    sites: dict[tuple[float, float], list[str]] = {}
+    for a in accounts:
+        m = a.get("siteMeta") or {}
+        if m.get("latitude") is None or m.get("longitude") is None:
+            continue
+        sites.setdefault((round(float(m["latitude"]), 1), round(float(m["longitude"]), 1)), []).append(a["name"])
+    today = datetime.now(SOLAR_TIMEZONE).date()
+    begin = today - timedelta(days=days)
+    out = []
+    for (lat, lon), names in sites.items():
+        try:
+            nasa = fetch_nasa_daily_ghi(lat, lon, begin, today)
+            om = fetch_hourly_solar_weather(None, begin, today - timedelta(days=1), latitude=lat, longitude=lon, location_label="check")
+        except Exception as exc:  # noqa: BLE001 - a failed free service must not break the page
+            out.append({"plants": names, "available": False, "reason": f"{type(exc).__name__}"})
+            continue
+        daily: dict[str, float] = {}
+        for h in (om or {}).get("hours") or []:
+            if h.get("ghiWm2") is not None and h.get("date"):
+                daily[h["date"]] = daily.get(h["date"], 0.0) + max(0.0, float(h["ghiWm2"])) / 1000.0
+        models = fetch_model_daily_ghi(lat, lon, begin, today - timedelta(days=1))
+        rows = []
+        for d in sorted(daily):
+            if daily[d] <= 0:
+                continue
+            votes = {"satellite": daily[d], **{m.split("_")[0]: v[d] for m, v in models.items() if d in v and v[d] > 0}}
+            mid = _med(list(votes.values()))
+            spread = (max(votes.values()) - min(votes.values())) / mid * 100.0 if len(votes) >= 2 and mid > 0 else None
+            rows.append({
+                "date": d, "openMeteo": round(daily[d], 2), "nasa": round(nasa[d], 2) if d in nasa and nasa[d] > 0.5 else None,
+                "sources": {k: round(v, 2) for k, v in votes.items()}, "consensus": round(mid, 2),
+                "disagreementPct": round(spread, 1) if spread is not None else None,
+                "reliable": spread is not None and spread <= 15.0,
+            })
+        if len(rows) < 5:
+            out.append({"plants": names, "available": False, "reason": "too few days yet", "days": len(rows)})
+            continue
+        with_nasa = [r for r in rows if r["nasa"]]
+        agree = [r for r in rows if r["disagreementPct"] is not None]
+        sat_vs_consensus = _med([r["openMeteo"] / r["consensus"] * 100 for r in rows])
+        out.append({
+            "plants": names, "available": True, "latitude": lat, "longitude": lon, "days": len(rows),
+            "sourcesUsed": sorted({k for r in rows for k in r["sources"]}),
+            "reliableDaysPct": round(100.0 * sum(1 for r in agree if r["reliable"]) / len(agree)) if agree else None,
+            "satelliteVsConsensusPct": round(sat_vs_consensus, 1),
+            # NASA POWER is a coarse (about 50 km) cross-check: shown for context, not used to judge the sunlight data.
+            "nasaVsSatellitePct": round(_med([r["openMeteo"] / r["nasa"] * 100 for r in with_nasa]), 1) if len(with_nasa) >= 5 else None,
+            "rows": rows[-14:],
+        })
+    return {"sites": out, "source": "Open-Meteo satellite vs ECMWF and ICON models, with NASA POWER as a coarse cross-check"}
+
+
 @app.get("/api/cleaning")
 def get_cleaning_tracker(
     account_ids: list[str] | None = Query(None),
@@ -1930,12 +2051,10 @@ def get_cleaning_tracker(
     days: int = Query(45, ge=7, le=90),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
-    # The whole answer is kept for two minutes (and cleared whenever a wash is logged or a plant changes).
+    # Cleared whenever a wash is logged or a plant changes.
+    # Daily figures move slowly: an answer under half an hour old is shown at once and refreshed behind the scenes.
     key = repr(("cleaning-response", tuple(sorted(account_ids or [])), reference_id, days))
-    cached = _get_cached(key, force_refresh=refresh, ttl=120)
-    if cached is not None:
-        return cached
-    return _set_cached(key, _cleaning_payload(account_ids, reference_id, days, refresh))
+    return _swr(key, 120, 1800, lambda: _cleaning_payload(account_ids, reference_id, days, refresh), force=refresh)
 
 
 def _cleaning_payload(account_ids: list[str] | None, reference_id: str | None, days: int, refresh: bool) -> dict[str, Any]:
@@ -2104,7 +2223,37 @@ def _cleaning_payload(account_ids: list[str] | None, reference_id: str | None, d
         for log in raw_logs
         if log["accountId"] in name_by_id
     ]
+    # Plants close enough to share a sky (within 2 km). Only these may vouch for, or against, each other.
+    def _near(a_meta: dict[str, Any] | None, b_meta: dict[str, Any] | None) -> bool:
+        try:
+            la1, lo1 = float(a_meta["latitude"]), float(a_meta["longitude"])
+            la2, lo2 = float(b_meta["latitude"]), float(b_meta["longitude"])
+        except (TypeError, KeyError, ValueError):
+            return False
+        dlat, dlon = math.radians(la2 - la1), math.radians(lo2 - lo1)
+        h = math.sin(dlat / 2) ** 2 + math.cos(math.radians(la1)) * math.cos(math.radians(la2)) * math.sin(dlon / 2) ** 2
+        return 2 * 6371.0 * math.asin(math.sqrt(h)) <= NEIGHBOUR_KM
+
+    def _similar_roof(a_meta: dict[str, Any] | None, b_meta: dict[str, Any] | None) -> bool:
+        # A true twin shares the sky AND faces the same way at a similar slope, so a daily total can be compared directly.
+        try:
+            fa, fb = float(a_meta["facingDeg"]), float(b_meta["facingDeg"])
+            ta, tb = float(a_meta.get("tiltDeg") if a_meta.get("tiltDeg") is not None else 15), float(b_meta.get("tiltDeg") if b_meta.get("tiltDeg") is not None else 15)
+        except (TypeError, KeyError, ValueError, AttributeError):
+            return False
+        return abs((fa - fb + 180.0) % 360.0 - 180.0) <= 30.0 and abs(ta - tb) <= 10.0
+
+    sky_by_plant = {
+        a: {b for b, (cfg_b, _) in cfg_by_label.items() if b != a and _near(cfg_a.site_meta, cfg_b.site_meta)}
+        for a, (cfg_a, _) in cfg_by_label.items()
+    }
+    nearby_by_plant = {
+        a: {b for b in near if _similar_roof(cfg_by_label[a][0].site_meta, cfg_by_label[b][0].site_meta)}
+        for a, near in sky_by_plant.items()
+    }
     return compute_cleaning_analytics(
+        nearby_by_plant=nearby_by_plant,
+        sky_by_plant=sky_by_plant,
         daily_by_plant=daily_by_plant,
         plant_capacities=plant_capacities,
         cleaning_logs=filtered_logs,

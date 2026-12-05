@@ -141,6 +141,10 @@ export function getCompareMonthly({ accountIds = [], year = null, refresh = fals
   return fetchJson(`/api/compare/monthly?${params.toString()}`);
 }
 
+export function getSunlightCheck() {
+  return fetchJson('/api/sunlight-check?days=30', {}, 300_000);
+}
+
 export function getCleaningTracker({ accountIds = [], referenceId = '', days = 45, refresh = false } = {}) {
   const params = new URLSearchParams({ days: String(days) });
   for (const id of accountIds) params.append('account_ids', id);

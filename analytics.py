@@ -13,9 +13,10 @@ from typing import Any
 SOLAR_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 BUCKET_MS = 5 * 60 * 1000
 EXPECTED_PR_FACTOR = 0.78
-# Clear September days suggested real output trails the sunlight model by 15-35 min, but overcast days got worse with a shift,
-# so no shift is applied until it is checked on more sunny days.
-MODEL_LAG_MS = 0
+# Real output trails the sunlight model. Checked on the clearest days of Oct-Nov 2026 for three plants (two on one street, one
+# 100 km away): the best fit was a 20 minute delay for all three, cutting the hourly error by about 40%. Overcast days are
+# dominated by cloud error and show no clear preference, so the shift is judged on clear days only.
+MODEL_LAG_MS = 1_200_000
 
 
 def _fit_reference_pr(ratios: list[float]) -> tuple[float, int] | None:
@@ -1588,6 +1589,12 @@ def _diagnose_root_causes(
             headline = "Follows the reference plant closely"
             observed_label = "Same output per kWp as the reference"
             possible_cause_label = "Within the normal few-percent difference"
+            shape = [r for r in (am_ratio, pm_ratio) if r is not None]
+            if len(shape) == 2 and (max(shape) >= 1.3 or min(shape) <= 0.7):
+                # Same (or better) total does not mean the same day: a different roof direction or a different sky shifts the hours.
+                headline = "Matches or beats the reference in total, but its day has a different shape"
+                observed_label = f"Morning {round(am_ratio * 100)}% and afternoon {round(pm_ratio * 100)}% of the reference"
+                possible_cause_label = "A different roof direction, or different weather if the plant is far away"
             eff_note = f"with {eff}% qualifying conversion efficiency." if eff is not None else "(conversion efficiency not verified)."
             reasons.append(f"Mean PV1 current {ps.get('meanPvCurrent')} A {eff_note}")
         elif inverter_status == "low_eff":
@@ -2548,6 +2555,8 @@ def compute_cleaning_analytics(
     plant_weather_map: dict[str, dict[str, Any] | None] | None = None,
     now_ist: datetime | None = None,
     faults_by_plant_day: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
+    nearby_by_plant: dict[str, set[str]] | None = None,
+    sky_by_plant: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Compute pre/post-wash yield changes and weather-normalized soiling drift across daily generation."""
     now_local = now_ist or datetime.now(SOLAR_TIMEZONE).replace(tzinfo=None)
@@ -2670,6 +2679,98 @@ def compute_cleaning_analytics(
 
     multi_plant = len(plant_names) > 1 and reference_plant is not None
 
+    # Fixed PR reference. A plant judged only against its own history can never look bad if it has always been bad, so each plant's
+    # raw weather PR on clear-ish days (cloud <= 60%, last 45 days, no faults, complete days) is compared with the MEDIAN of the same
+    # figure across the plants. Raw PR (energy / (kWp x sunlight on its own tilted roof)) is not self-calibrated, so it is comparable.
+    def _clear_prs(name: str, cloud_limit: float) -> list[float]:
+        vals = []
+        for row in series[-45:]:
+            pl = row["plants"][name]
+            pr_v, cl_v = pl.get("weatherPrPct"), pl.get("cloudPct")
+            if row.get("isPartialDay") or pl.get("faults") or pr_v is None or cl_v is None:
+                continue
+            if 20 < pr_v < 110 and cl_v <= cloud_limit:
+                vals.append(pr_v)
+        return vals
+
+    # Too few clear days (monsoon): widen the cloud limit step by step until at least three plants can be scored, and compare every
+    # plant at that SAME limit so the reference stays fair. The limit used is reported, with a confidence label.
+    clear_by_plant: dict[str, list[float]] = {name: [] for name in plant_names}
+    clear_level: dict[str, float] = {}
+    ref_cloud_limit: int | None = None
+    for limit in (60, 80, 100):
+        cb = {name: _clear_prs(name, limit) for name in plant_names}
+        lv = {name: median(vs) for name, vs in cb.items() if len(vs) >= 3}
+        clear_by_plant, clear_level, ref_cloud_limit = cb, lv, limit
+        if len(lv) >= 3:
+            break
+    # Upper-quartile anchor, not the median: if up to half of the plants share a defect the reference still sits at the healthy end.
+    def _upper_quartile(vals: list[float]) -> float:
+        v = sorted(vals)
+        k = (len(v) - 1) * 0.75
+        lo = int(k)
+        hi = min(lo + 1, len(v) - 1)
+        return v[lo] + (v[hi] - v[lo]) * (k - lo)
+
+    fleet_reference_pr = _upper_quartile(list(clear_level.values())) if len(clear_level) >= 3 else None
+    # Independent physical check: a sound array in good sun converts roughly 70-85% of the sunlight on its roof. A reference far below
+    # that means the whole fleet (or the sunlight data) is off, so no plant is called healthy because the others are equally low.
+    fleet_wide_low = bool(fleet_reference_pr is not None and fleet_reference_pr < 65.0)
+    reference_confidence = (
+        None if fleet_reference_pr is None
+        else "high" if ref_cloud_limit == 60 and len(clear_level) >= 4
+        else "medium" if ref_cloud_limit in (60, 80)
+        else "low"
+    )
+
+    # Same-day comparison, any weather: plants under the same sky see the same cloud, so it cancels.
+    def _vs_peers(name: str, peers: list[str]) -> tuple[float | None, int]:
+        if not peers:
+            return None, 0
+        ratios = []
+        for row in series[-30:]:
+            if row.get("isPartialDay"):
+                continue
+            own = row["plants"][name]
+            if own.get("faults") or not own.get("weatherPrPct") or own["weatherPrPct"] <= 20:
+                continue
+            pv = [row["plants"][q].get("weatherPrPct") for q in peers if not row["plants"][q].get("faults")]
+            pv = [v for v in pv if v and v > 20]
+            if pv:
+                ratios.append(own["weatherPrPct"] / median(pv) * 100.0)
+        return (median(ratios), len(ratios)) if len(ratios) >= 4 else (None, len(ratios))
+
+    neighbour_cmp = {name: _vs_peers(name, sorted((nearby_by_plant or {}).get(name, set()) & set(plant_names))) for name in plant_names}
+
+    # Measured sky. Anchors are plants with a true twin (same sky, same roof direction). Each anchor's PR divided by its own usual PR
+    # is how much sunlight really reached that roof compared with what the sunlight data said: a pyranometer made of the plants.
+    anchors = [n for n in plant_names if (nearby_by_plant or {}).get(n, set()) & set(plant_names)]
+    anchor_typ: dict[str, float] = {}
+    for n in anchors:
+        prs = [
+            r["plants"][n]["weatherPrPct"] for r in series[-30:]
+            if not r.get("isPartialDay") and not r["plants"][n].get("faults") and (r["plants"][n].get("weatherPrPct") or 0) > 20
+        ]
+        if len(prs) >= 5:
+            anchor_typ[n] = median(prs)
+    sky_index: dict[str, float] = {}
+    if len(anchor_typ) >= 2:
+        for row in series[-45:]:
+            if row.get("isPartialDay"):
+                continue
+            vals = [
+                row["plants"][n]["weatherPrPct"] / anchor_typ[n] for n in anchor_typ
+                if not row["plants"][n].get("faults") and (row["plants"][n].get("weatherPrPct") or 0) > 20
+            ]
+            if len(vals) >= 2:
+                sky_index[row["date"]] = round(median(vals), 3)
+    recent_idx = [sky_index[r["date"]] for r in series[-14:] if r["date"] in sky_index]
+    model_trust_pct = round(100.0 * sum(1 for v in recent_idx if abs(v - 1.0) <= 0.15) / len(recent_idx)) if len(recent_idx) >= 4 else None
+    anchor_cmp = {
+        name: _vs_peers(name, [a for a in anchors if a != name and a in ((sky_by_plant or {}).get(name, set()) | (nearby_by_plant or {}).get(name, set()))])
+        for name in plant_names
+    }
+
     plant_summaries: dict[str, dict[str, Any]] = {}
     for p in plant_names:
         p_logs = logs_by_plant[p]
@@ -2753,6 +2854,63 @@ def compute_cleaning_analytics(
             med = _median_val([v for _, v in seq])
             return [(d_s, v) for d_s, v in seq if v >= med * 0.55] if med > 0 else seq
 
+        twins = sorted((nearby_by_plant or {}).get(p, set()) & set(plant_names))
+
+        def _pr_on(q: str, d_s: str) -> float | None:
+            row = next((r for r in series if r["date"] == d_s), None)
+            v = row["plants"][q].get("weatherPrPct") if row else None
+            return v if v and v > 0 else None
+
+        def _twin_ratio(d_s: str) -> float | None:
+            """This plant's PR divided by the median PR of the plants within 2 km (same sky, so weather cancels)."""
+            own = _pr_on(p, d_s)
+            near = [v for v in (_pr_on(q, d_s) for q in twins) if v]
+            return own / _median_val(near) if own and near else None
+
+        def _peer_relative_change(dates_base: list[str], dates_recent: list[str]) -> float | None:
+            """% change of this plant's PR relative to its same-sky neighbours (recent days vs baseline days).
+            None when there is no neighbour within 2 km: far-away plants have other weather and other roofs."""
+            if not twins:
+                return None
+            base = [r for r in (_twin_ratio(d) for d in dates_base) if r]
+            rec = [r for r in (_twin_ratio(d) for d in dates_recent) if r]
+            if len(base) < 5 or len(rec) < 2:
+                return None
+            return (_median_val(rec) / _median_val(base) - 1.0) * 100.0
+
+        def _twin_wash_evidence() -> dict[str, Any] | None:
+            """A same-sky neighbour was washed and this plant was not: did the neighbour jump against this plant?
+            PR ratio own/neighbour before the wash vs after it (the wash day itself is skipped for an evening wash)."""
+            best = None
+            for q in twins:
+                q_logs = logs_by_plant.get(q) or []
+                if not q_logs:
+                    continue
+                lg = q_logs[-1]
+                start = clean_from(lg["cleanedDate"], lg.get("washTime") or "evening")
+                rows = [(r["date"], _pr_on(p, r["date"]), _pr_on(q, r["date"])) for r in series if not r.get("isPartialDay") and not r["plants"][p].get("faults") and not r["plants"][q].get("faults")]
+                rows = [(d, a_, b_) for d, a_, b_ in rows if a_ and b_]
+                before = [a_ / b_ for d, a_, b_ in rows if d < lg["cleanedDate"]][-10:]
+                after = [a_ / b_ for d, a_, b_ in rows if d >= start]
+                if len(before) < 5 or len(after) < 2:
+                    continue
+                # What this plant normally makes against that neighbour (PR ratio over the earlier history, outside the 10 days just
+                # before the wash): the clean-against-clean level, so the plant's own loss is measured against it, not against 1.0.
+                earlier = [a_ / b_ for d, a_, b_ in rows if d < lg["cleanedDate"]][:-10]
+                usual = _median_val(earlier) if len(earlier) >= 10 else 1.0
+                bm = sum(before) / len(before)
+                sdv = (sum((x - bm) ** 2 for x in before) / len(before)) ** 0.5
+                am = sum(after) / len(after)
+                jump = (am / bm - 1.0) * 100.0
+                noise = sdv / bm * 100.0
+                clear = all(x < min(before) for x in after) and abs(jump) >= max(3.0, 3.0 * noise) and jump < 0
+                found = {"twin": q, "washDate": lg["cleanedDate"], "afterDays": len(after), "jumpPct": jump, "noisePct": noise,
+                         "afterRatio": am, "usualRatio": usual, "clear": clear, "twinPr": _median_val([b_ for d, a_, b_ in rows if d >= start]),
+                         "ownPr": _median_val([a_ for d, a_, b_ in rows if d >= start])}
+                if clear and (best is None or not best["clear"] or noise < best["noisePct"]):
+                    best = found
+            return best
+
         if latest:
             healthy_all = _healthy_pts(usable_pts)
             before_vals = [val for d_str, val in healthy_all if d_str < clean_start][-7:]
@@ -2800,7 +2958,14 @@ def compute_cleaning_analytics(
                 decay_pct = drift
                 # Dust builds slowly: every one of the last three days must sit clearly under the baseline, not just their average.
                 steady = baseline_med > 0 and all(v <= baseline_med * 0.95 for v in healthy[-3:])
-                if drift is not None and drift <= -10.0 and steady:
+                hd = [d for d, _ in _healthy_pts(usable_pts)]
+                vs_peers = _peer_relative_change(hd[:-3], hd[-3:]) if drift is not None and drift <= -10.0 and steady else None
+                if drift is not None and drift <= -10.0 and steady and vs_peers is not None and vs_peers > -5.0:
+                    rec_text = (
+                        f"Weather PR is {abs(drift):.1f}% under its clean-day median, but next to the other plants its yield changed "
+                        f"{vs_peers:+.1f}% (dust would make it fall behind them), so this is the sky model, not dust. No wash needed on this evidence."
+                    )
+                elif drift is not None and drift <= -10.0 and steady:
                     clean_recommended = True
                     rec_text = (
                         f"Dropped {abs(drift):.1f}% below clean-day median ({recent_avg}{unit_label} vs {baseline_med}{unit_label}, "
@@ -2810,6 +2975,28 @@ def compute_cleaning_analytics(
                     rec_text = (
                         f"Healthy ({recent_avg}{unit_label} recent vs {baseline_med}{unit_label} baseline, {baseline_label}); "
                         "log a wash date to track clean gain."
+                    )
+
+        if latest is None and use_weather_pr:
+            tw = _twin_wash_evidence()
+            if tw:
+                # The neighbour was just washed and now out-performs this plant, so this plant is carrying the dust the neighbour lost.
+                # Its own loss is what is left against the clean neighbour (PR against PR), not the whole jump.
+                loss = max(0.0, (1.0 - tw["afterRatio"] / tw["usualRatio"]) * 100.0)
+                per_day = f", about {round(loss / 100.0 * ((daily_by_plant.get(p) or {}).get(today_str) or 0) / max(0.01, 1 - loss / 100.0), 1)} kWh a day" if (daily_by_plant.get(p) or {}).get(today_str) else ""
+                prelim = " Preliminary: only " + str(tw["afterDays"]) + " days since." if tw["afterDays"] < 3 else ""
+                if loss >= 4.0:
+                    clean_recommended = True
+                    decay_pct = round(-loss, 1)
+                    rec_text = (
+                        f"Clean suggested: {tw['twin']} next door was washed on {tw['washDate']} and since then makes {abs(tw['jumpPct']):.0f}% more than before "
+                        f"against this plant (it was steady within ±{tw['noisePct']:.1f}% for the days before). Against the clean neighbour this plant is about "
+                        f"{loss:.0f}% down{per_day}.{prelim}"
+                    )
+                else:
+                    rec_text = (
+                        f"{tw['twin']} next door was washed on {tw['washDate']} and now out-produces this plant by {abs(tw['jumpPct']):.0f}% against what it did before, "
+                        f"but against the clean neighbour this plant is only about {loss:.0f}% down: nothing to wash for yet.{prelim}"
                     )
 
         plant_summaries[p] = {
@@ -2826,6 +3013,19 @@ def compute_cleaning_analytics(
             "decayFromPeakPct": decay_pct,
             "cleanRecommended": clean_recommended,
             "recommendationText": rec_text,
+            "referencePrPct": round(fleet_reference_pr, 1) if fleet_reference_pr else None,
+            "clearPrPct": round(clear_level[p], 1) if p in clear_level else None,
+            "clearDays": len(clear_by_plant.get(p) or []),
+            "vsReferencePct": round(clear_level[p] / fleet_reference_pr * 100.0, 1) if fleet_reference_pr and p in clear_level else None,
+            "referenceCloudLimit": ref_cloud_limit if fleet_reference_pr else None,
+            "referenceConfidence": reference_confidence,
+            "fleetWideLow": fleet_wide_low,
+            "vsNeighboursPct": round(neighbour_cmp[p][0], 1) if neighbour_cmp[p][0] is not None else None,
+            "neighbourDays": neighbour_cmp[p][1],
+            "vsAnchorsPct": round(anchor_cmp[p][0], 1) if anchor_cmp[p][0] is not None else None,
+            "anchorDays": anchor_cmp[p][1],
+            "anchorPlants": [a for a in anchors if a != p and a in ((sky_by_plant or {}).get(p, set()) | (nearby_by_plant or {}).get(p, set()))],
+            "modelTrustPct": model_trust_pct,
             "dataPoints": len(usable_pts),
             "confidence": (
                 "high" if len(usable_pts) >= 14 and metric_key != "kwh"
@@ -2843,6 +3043,7 @@ def compute_cleaning_analytics(
         "logs": cleaning_logs,
         "series": series,
         "plantSummaries": plant_summaries,
+        "skyIndex": sky_index,
     }
 
 

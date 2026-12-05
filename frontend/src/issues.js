@@ -3,11 +3,11 @@
 export const AREAS = ['Output', 'Grid', 'Shade', 'Panels', 'Inverter', 'Dust', 'Setup'];
 
 const INSIGHT_AREA = {
-  sky: 'Output', yesterday: 'Output',
+  sky: 'Output', yesterday: 'Output', fleet: 'Output', fleetlow: 'Output', sunlightdata: 'Setup', roofdir: 'Shade',
   curtail: 'Grid', volt: 'Grid',
   tod: 'Shade',
   clip: 'Inverter', conv: 'Inverter', temp: 'Inverter', fault: 'Inverter',
-  panels: 'Dust', wash: 'Dust', ownwash: 'Dust', peer: 'Dust',
+  panels: 'Dust', dustserver: 'Dust', wash: 'Dust', ownwash: 'Dust', peer: 'Dust',
   meta: 'Setup', cap: 'Setup', cap2: 'Setup', site: 'Setup',
 };
 const DIAG_AREA = { Panels: 'Panels', Inverter: 'Inverter', Grid: 'Grid', Shading: 'Shade' };

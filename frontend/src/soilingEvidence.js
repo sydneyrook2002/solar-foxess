@@ -6,6 +6,17 @@ const sd = (a) => { const m = mean(a); return a.length > 2 ? Math.sqrt(mean(a.ma
 
 // A wash can only be judged after this many complete days: one day is weather noise as much as dust.
 export const MIN_AFTER_DAYS = 3;
+// A strong, clean jump is already clear after this many complete days (marked preliminary until MIN_AFTER_DAYS).
+export const EARLY_AFTER_DAYS = 2;
+// First day the panels were clean: a wash after sunset leaves the wash day as dirty output (same rule as the server).
+const cleanFrom = (log) => {
+  const d = (log.cleanedDate || '').slice(0, 10);
+  if (!d || log.washTime === 'morning') return d;
+  return new Date(Date.parse(`${d}T12:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+};
+// Clear when every day after sits outside the range seen before and the move is well beyond the usual swing.
+const clearJump = (before, after, jump, noise) => after.length >= EARLY_AFTER_DAYS && Math.abs(jump) >= Math.max(3, 3 * noise)
+  && (jump > 0 ? after.every((x) => x > Math.max(...before)) : after.every((x) => x < Math.min(...before)));
 const quantile = (a, q) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor((s.length - 1) * q))] : null; };
 
 export function modelEvidence(series, washDate) {
@@ -42,11 +53,11 @@ export function peerWashEvidence({ ownName, plants, logs }) {
     const rows = plants.filter((r) => r.own?.specificYield && r.peer?.[log.plantName]?.specificYield);
     const ratio = (r) => r.peer[log.plantName].specificYield / r.own.specificYield;
     const before = rows.filter((r) => r.date < washDate && !r.partial).slice(-10).map(ratio);
-    const after = rows.filter((r) => r.date >= washDate && !r.partial && (r.own.kwh ?? 0) >= 3).map(ratio);
+    const after = rows.filter((r) => r.date >= cleanFrom(log) && !r.partial && (r.own.kwh ?? 0) >= 3).map(ratio);
     if (before.length < 5 || !after.length) continue;
     const jump = (mean(after) / mean(before) - 1) * 100;
     const noise = ((sd(before) ?? 0) / mean(before)) * 100;
-    out.push({ plant: log.plantName, date: washDate, beforePct: mean(before) * 100, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: after.length >= MIN_AFTER_DAYS && Math.abs(jump) >= Math.max(3, 2.5 * noise) });
+    out.push({ plant: log.plantName, date: washDate, beforePct: mean(before) * 100, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, preliminary: after.length < MIN_AFTER_DAYS, clear: clearJump(before, after, jump, noise) });
   }
   const byJump = (a, b) => Math.abs(b.jumpPct) - Math.abs(a.jumpPct);
   return out.filter((o) => o.clear).sort(byJump)[0] || out.sort(byJump)[0] || null;
@@ -94,13 +105,13 @@ export function ownWashEvidence({ ownName, plants, logs }) {
       const ratio = (r) => r.own.specificYield / r.peer[name].specificYield;
       const before = rows.filter((r) => r.date < washDate && !r.partial).slice(-10).map(ratio);
       // Only complete days: NE and SW roofs make different shares of the morning and afternoon, so a part-day ratio is biased.
-      const after = rows.filter((r) => r.date >= washDate && !r.partial && (r.own.kwh ?? 0) >= 3).map(ratio);
+      const after = rows.filter((r) => r.date >= cleanFrom(log) && !r.partial && (r.own.kwh ?? 0) >= 3).map(ratio);
       if (before.length < 5) continue;
       const noise = ((sd(before) ?? 0) / mean(before)) * 100;
       if (noise > 10) continue;
       if (!after.length) { out.push({ peer: name, date: washDate, pending: true, noisePct: noise, beforeDays: before.length, afterDays: 0, clear: false, jumpPct: 0 }); continue; }
       const jump = (mean(after) / mean(before) - 1) * 100;
-      out.push({ peer: name, date: washDate, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, clear: after.length >= MIN_AFTER_DAYS && Math.abs(jump) >= Math.max(3, 2.5 * noise) });
+      out.push({ peer: name, date: washDate, jumpPct: jump, noisePct: noise, beforeDays: before.length, afterDays: after.length, preliminary: after.length < MIN_AFTER_DAYS, clear: clearJump(before, after, jump, noise) });
     }
   }
   return out.sort((a, b) => a.noisePct - b.noisePct)[0] || null;
@@ -121,4 +132,19 @@ export function soilingTrend(series, washDate) {
   const span = pts.at(-1)[0];
   const significant = perDay <= -0.15 && -perDay * span >= 2 * resid;
   return { perDay, span, days: days.length, totalPct: perDay * span, residPct: resid, significant, daysTo5: significant ? Math.ceil(5 / -perDay) : null };
+}
+
+// Absolute comparison with the same-sky plants: this plant's weather-normalised PR against the median PR of the others on the same
+// complete days. The "own normal" checks cannot see a permanent shortfall (wrong direction, a weak string, a fixed shadow),
+// because that shortfall IS the plant's normal. PR (not kWh per kWp) so that tilt and sky differences cancel as far as the model allows.
+export function fleetGap({ plants }) {
+  const rows = (plants || []).filter((r) => !r.partial && r.own?.weatherPrPct > 20);
+  const ratios = [];
+  for (const r of rows.slice(-7)) {
+    const peers = Object.values(r.peer || {}).map((x) => x?.weatherPrPct).filter((v) => v > 20);
+    if (peers.length < 2) continue;
+    ratios.push(r.own.weatherPrPct / median(peers));
+  }
+  if (ratios.length < 5) return null;
+  return { medianPct: median(ratios) * 100, days: ratios.length, belowDays: ratios.filter((v) => v < 0.85).length };
 }
