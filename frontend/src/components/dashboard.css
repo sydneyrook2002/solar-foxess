@@ -726,3 +726,26 @@
 
 /* Live flow: the label under each figure is a sentence, not a shout. */
 .pd-stage > small.pd-cap { text-transform: none; letter-spacing: 0; font-weight: 450; font-size: .7rem; line-height: 1.35; margin-top: 6px; }
+
+/* Shade tracker: legend and skipped days */
+.pd-shadegrid .pd-shade-skip { grid-column: 2 / -1; font-size: .7rem; color: var(--solar-muted); opacity: .6; padding-left: 6px; }
+.pd-shade-key { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 12px 0 2px; font-size: .74rem; color: var(--solar-muted); }
+.pd-shade-key span { display: inline-flex; align-items: center; gap: 6px; }
+.pd-shade-key i { width: 14px; height: 14px; border-radius: 4px; }
+
+/* Map imagery switcher */
+.rdm-layers { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.rdm-layers svg { color: var(--solar-muted, #999); }
+.rdm-layers button, .rdm-layers select { min-height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--solar-line, #444); background: transparent; color: inherit; font: inherit; font-size: .8rem; cursor: pointer; }
+.rdm-layers button[aria-pressed="true"] { border-color: var(--solar-accent, #f59e0b); background: color-mix(in srgb, var(--solar-accent, #f59e0b) 18%, transparent); font-weight: 600; }
+.rdm-layers select option { color: #111; }
+
+/* Bigger map: the stage keeps at least half the screen and the controls scroll underneath; imagery buttons float on the map. */
+.rdm-stage { min-height: 56vh; }
+.rdm-controls { max-height: 38vh; overflow-y: auto; }
+.rdm-layers-float { position: absolute; top: 44px; left: 8px; right: 8px; z-index: 3; padding: 6px; border-radius: 12px; background: rgba(12,12,13,.72); backdrop-filter: blur(6px); }
+.rdm-layers-float button, .rdm-layers-float select { background: rgba(0,0,0,.35); color: #fff; }
+@media (max-width: 640px) { .rdm-layers-float { top: 40px; } .rdm-layers-float button { padding: 0 9px; font-size: .74rem; min-height: 34px; } }
+
+.sp-site-check { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-size: .9rem; line-height: 1.4; }
+.sp-site-check input { margin-top: 3px; width: 18px; height: 18px; flex: none; }

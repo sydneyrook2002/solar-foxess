@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
-import { Check, FlipVertical2, MapPin, Ruler, RotateCcw, RotateCw, Search, X } from 'lucide-react';
+import { Check, FlipVertical2, Layers, MapPin, Ruler, RotateCcw, RotateCw, Search, X } from 'lucide-react';
 import { resolveLocation } from '../api';
 
 maplibregl.setWorkerUrl(workerUrl);
@@ -22,9 +22,24 @@ const SATELLITE = {
       maxzoom: 19,
       attribution: 'Imagery © Esri, Maxar, Earthstar Geographics',
     },
+    osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 19, attribution: '© OpenStreetMap contributors' },
+    roads: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, maxzoom: 16 },
+    places: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, maxzoom: 16 },
   },
-  layers: [{ id: 'sat', type: 'raster', source: 'sat' }],
+  layers: [
+    { id: 'sat', type: 'raster', source: 'sat' },
+    { id: 'osm', type: 'raster', source: 'osm', layout: { visibility: 'none' } },
+    { id: 'roads', type: 'raster', source: 'roads', layout: { visibility: 'none' } },
+    { id: 'places', type: 'raster', source: 'places', layout: { visibility: 'none' } },
+  ],
 };
+
+// Free imagery layers. Esri publishes every past release of its imagery ("Wayback"), so when the default picture of a roof is
+// old, an older or newer release may still show it. The release list comes from Esri's own public index.
+const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const CLARITY = 'https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const waybackUrl = (release) => `https://wayback.maptiles.arcgis.com/arcgis/rest/services/world_imagery/mapserver/tile/${release}/{z}/{y}/{x}`;
+const WAYBACK_INDEX = 'https://s3-us-west-2.amazonaws.com/config.maptiles.arcgis.com/waybackconfig.json';
 
 const DEFAULT_CENTER = [11.672828, 78.052574];
 const NAMES = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
@@ -64,6 +79,39 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const facing = norm(bearing + 180);
+  const [layer, setLayer] = useState('esri');
+  const [releases, setReleases] = useState(null);
+  const [release, setRelease] = useState('');
+
+  // Show one of: satellite (standard, Clarity or an archived release), satellite with roads and place names, or a street map.
+  const show = (kind, rel) => {
+    const m = mapRef.current;
+    if (!m) return;
+    const vis = (id, on) => m.getLayer(id) && m.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+    vis('sat', kind !== 'streets');
+    vis('osm', kind === 'streets');
+    vis('roads', kind === 'hybrid');
+    vis('places', kind === 'hybrid');
+    const url = kind === 'clarity' ? CLARITY : kind === 'wayback' && rel ? waybackUrl(rel) : ESRI;
+    m.getSource('sat')?.setTiles([url]);
+  };
+  const pickLayer = async (kind) => {
+    setLayer(kind);
+    if (kind === 'wayback' && !releases) {
+      try {
+        const cfg = await (await fetch(WAYBACK_INDEX)).json();
+        const list = Object.entries(cfg)
+          .map(([id, v]) => ({ id, date: (String(v.itemTitle).match(/\d{4}-\d{2}-\d{2}/) || [''])[0] }))
+          .filter((r) => r.date)
+          .sort((x, y) => y.date.localeCompare(x.date));
+        setReleases(list);
+        if (list.length) { setRelease(list[0].id); show('wayback', list[0].id); }
+      } catch { setReleases([]); setErr('Could not load the list of older imagery. Check your connection and try again.'); }
+      return;
+    }
+    show(kind, release);
+  };
+  const pickRelease = (id) => { setRelease(id); show('wayback', id); };
 
   useEffect(() => {
     if (!box.current || mapRef.current) return undefined;
@@ -157,6 +205,20 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
       {err && <p className="rdm-err" role="alert">{err}</p>}
       <div className="rdm-stage">
         <div ref={box} className="rdm-map" />
+        <div className="rdm-layers rdm-layers-float" role="group" aria-label="Satellite imagery">
+          <Layers size={14} aria-hidden="true" />
+          <button type="button" aria-pressed={layer === 'esri'} onClick={() => pickLayer('esri')}>Satellite</button>
+          <button type="button" aria-pressed={layer === 'hybrid'} onClick={() => pickLayer('hybrid')}>With roads</button>
+          <button type="button" aria-pressed={layer === 'streets'} onClick={() => pickLayer('streets')}>Streets</button>
+          <button type="button" aria-pressed={layer === 'clarity'} onClick={() => pickLayer('clarity')}>Clarity</button>
+          <button type="button" aria-pressed={layer === 'wayback'} onClick={() => pickLayer('wayback')}>Older / newer</button>
+          {layer === 'wayback' && releases?.length > 0 && (
+            <select value={release} onChange={(e) => pickRelease(e.target.value)} aria-label="Imagery release date">
+              {releases.map((r) => <option key={r.id} value={r.id}>{r.date}</option>)}
+            </select>
+          )}
+        </div>
+
         <div className="rdm-guide" aria-hidden="true" />
         <div className="rdm-guide rdm-guide-v" aria-hidden="true" />
         <div className="rdm-top" aria-hidden="true">HIGH EDGE ↑</div>
@@ -171,6 +233,7 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
         <div className="rdm-bottom" aria-hidden="true">↓ RAIN RUNS THIS WAY · PANELS FACE THIS WAY</div>
       </div>
       <div className="rdm-controls">
+        {layer === 'wayback' && <p className="rdm-hint">Esri keeps every past release of its imagery. Step through the dates until your roof looks current. Many dates show the same picture for a place, since the area was only photographed now and then.</p>}
         <p className="rdm-read">
           <MapPin size={13} aria-hidden="true" /> {label || `${pos.lat.toFixed(5)}, ${pos.lon.toFixed(5)}`}
           {' · '}Panels face <b>{name16(facing)}</b> <span>{facing}°</span>{!facingSet && <span> (turn the map to set)</span>}

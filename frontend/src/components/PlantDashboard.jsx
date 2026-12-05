@@ -697,9 +697,22 @@ const acAt = (pts, ts) => (pts.reduce((b, p) => (Math.abs(p[0] - ts) < Math.abs(
 // Shade is a shadow at the same hours on many days. Shadows only exist in direct sun, so only days when the plant ran near its
 // own best days count (Open-Meteo's cloud figure proved unreliable here: it read 95-100% on days the plant made 85% of a clear day).
 // Each hour is scored against the same hour on the plant's best days, then divided by that day's own median so haze cancels.
+// Least-squares polynomial (degree 1 or 2) through the points, returned as a function.
+function polyFit(xs, ys, deg) {
+  const n = deg + 1; const A = Array.from({ length: n }, () => Array(n).fill(0)); const b = Array(n).fill(0);
+  xs.forEach((x, i) => { for (let r = 0; r < n; r++) { b[r] += ys[i] * x ** r; for (let c = 0; c < n; c++) A[r][c] += x ** (r + c); } });
+  for (let i = 0; i < n; i++) {
+    let p = i; for (let r = i + 1; r < n; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
+    [A[i], A[p]] = [A[p], A[i]]; [b[i], b[p]] = [b[p], b[i]];
+    for (let r = i + 1; r < n; r++) { const f = A[r][i] / A[i][i]; for (let c = i; c < n; c++) A[r][c] -= f * A[i][c]; b[r] -= f * b[i]; }
+  }
+  const co = Array(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) { let t = b[i]; for (let c = i + 1; c < n; c++) t -= A[i][c] * co[c]; co[i] = t / A[i][i]; }
+  return (x) => co.reduce((a2, c, k) => a2 + c * x ** k, 0);
+}
 const SHADE_DAYS = 7;
 const dayPart = (h) => (h < 10 ? 'morning' : h < 14 ? 'midday' : h < 16 ? 'afternoon' : 'evening');
-function ShadeTrackerCard({ account, device, date }) {
+function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [] }) {
   const [state, setState] = useState({ status: 'idle' });
   useEffect(() => { setState({ status: 'idle' }); }, [account.id, date]);
   const sn = device?.deviceSN;
@@ -707,63 +720,118 @@ function ShadeTrackerCard({ account, device, date }) {
     setState({ status: 'loading' });
     try {
       const start = shiftSolarDate(date, -(SHADE_DAYS - 1));
-      const [hist, bench] = await Promise.all([
-        getDeviceHistory(account.id, sn, { startDate: start, endDate: date, variables: 'generationPower' }),
-        getClearBenchmark(account.id, sn, date),
-      ]);
-      if (!bench?.available) throw new Error(bench?.message || 'The plant has too few clear days to compare with yet.');
-      const rows = historyRows(hist.data);
-      // Typical output of the plant's own best days, hour by hour.
-      const benchAt = {};
-      for (let h = 6; h < 19; h++) {
-        const v = bench.bins.filter((x) => Math.floor(x.minute / 60) === h).map((x) => x.kw);
-        if (v.length >= 3) benchAt[h] = v.reduce((p, q) => p + q, 0) / v.length;
-      }
+      // Yardstick: what the sunlight at this roof should give each hour (from the satellite, not from this plant's own
+      // best days, which would already contain any shadow). Cloudy hours are left out: a shadow needs direct sun, and
+      // the cloud figure comes from the sky data, not from the plant's own output.
+      const load = async (acc) => {
+        const dev = acc.devices?.[0];
+        if (!dev?.deviceSN) return null;
+        const [h, w] = await Promise.all([
+          getDeviceHistory(acc.id, dev.deviceSN, { startDate: start, endDate: date, variables: 'generationPower,pvPower' }),
+          getAccountWeather(acc.id, { startDate: start, endDate: date }),
+        ]);
+        if (!w?.available || !Array.isArray(w.hourly) || !w.hourly.length) return null;
+        return { rows: historyRows(h.data), hourly: w.hourly };
+      };
+      // Reference plants: the ones their owners marked as open roofs (best), otherwise the nearby plants.
+      const refAccounts = openRefs.length ? openRefs.filter((r) => r.id !== account.id) : peers;
+      const [mine, ...others] = await Promise.all([load(account), ...refAccounts.map((p) => load(p).catch(() => null))]);
+      if (!mine) throw new Error('Sunlight data for this plant is not available right now, so shade cannot be judged. Try again in a few minutes.');
+      const neighbours = others.filter(Boolean);
+      // Actual power divided by what the sky should give THIS roof (its own tilt and direction), per day and hour.
+      const ratios = (src, d, key) => {
+        const { begin } = solarDateWindow(d);
+        const hourly = {};
+        for (const hr of src.hourly) if (hr.date === d) hourly[hr.hour] = hr;
+        const out = {};
+        for (let h = 6; h < 19; h++) {
+          const w = hourly[h];
+          if (!w || !(w.expectedKw >= 0.25)) continue;
+          const from = begin + h * 3_600_000; const to = from + 3_600_000;
+          const a = src.rows.filter((r) => r.timestamp >= from && r.timestamp < to && nonnegative(r[key]) != null).map((r) => r[key]);
+          if (a.length < 3) continue;
+          out[h] = (a.reduce((x, y) => x + y, 0) / a.length) / w.expectedKw;
+        }
+        return out;
+      };
+      const median = (a) => { const v = a.filter((x) => x != null && x > 0).sort((x, y) => x - y); return v.length ? v[Math.floor(v.length / 2)] : null; };
+      const usedRefs = refAccounts.filter((_, k) => others[k]).map((r) => r.name);
+      const byNeighbours = openRefs.length ? neighbours.length >= 1 : neighbours.length >= 2;
+      const buildDays = (key) => {
       const days = [];
       for (let i = SHADE_DAYS - 1; i >= 0; i--) {
         const d = shiftSolarDate(date, -i);
-        const { begin } = solarDateWindow(d);
-        const cells = {};
-        for (let h = 6; h < 19; h++) {
-          if (!(benchAt[h] >= 0.3)) continue;
-          const from = begin + h * 3_600_000; const to = from + 3_600_000;
-          const a = rows.filter((r) => r.timestamp >= from && r.timestamp < to && nonnegative(r.generationPower) != null).map((r) => r.generationPower);
-          if (a.length < 3) continue;
-          cells[h] = (a.reduce((x, y) => x + y, 0) / a.length) / benchAt[h];
+        const abs = ratios(mine, d, key);
+        const hs = Object.keys(abs).map(Number).sort((a, b) => a - b);
+        let rel = {}; let ok = false;
+        if (byNeighbours) {
+          // Same sky, same hour: each neighbour's own ratio is already adjusted for its tilt and direction, so what is left
+          // is what is different about this roof. Dividing by the day's middle value then removes a constant offset
+          // (panel size, dirt, entered tilt) and leaves the hours that are low compared with the rest of the same day.
+          const nb = neighbours.map((n) => ratios(n, d, key));
+          const rr = {};
+          for (const h of hs) { const ref = median(nb.map((r) => r[h])); if (ref) rr[h] = abs[h] / ref; }
+          const hh2 = Object.keys(rr).map(Number).sort((a, b) => a - b);
+          if (hh2.length >= 6) {
+            const mid = median(hh2.map((h) => rr[h]));
+            const res = hh2.map((h) => rr[h] / mid);
+            const spread = res.map((v) => Math.abs(v - 1)).sort((a, b) => a - b)[Math.floor(res.length / 2)];
+            ok = Number.isFinite(spread) && spread <= 0.2;
+            if (ok) rel = Object.fromEntries(hh2.map((h, k) => [h, res[k]]));
+          }
+        } else if (hs.length >= 6) {
+          // No neighbours to compare with: fit a smooth curve through the day (a wrong roof direction makes the ratio slope
+          // smoothly; a shadow is a local dip) and judge only the departures from it. A wide block can hide in the curve.
+          const f = polyFit(hs.map((h) => h - 12), hs.map((h) => abs[h]), hs.length >= 8 ? 2 : 1);
+          const res = hs.map((h) => abs[h] / f(h - 12));
+          const spread = res.map((v) => Math.abs(v - 1)).sort((a, b) => a - b)[Math.floor(res.length / 2)];
+          ok = Number.isFinite(spread) && spread <= 0.1;
+          if (ok) rel = Object.fromEntries(hs.map((h, k) => [h, res[k]]));
         }
-        // A day only counts if it was sunny by the plant's own evidence: most hours near its best days. Light haze that
-        // lowers every hour alike is removed by dividing by the day's own median.
-        const vals = Object.values(cells).sort((x, y) => x - y);
-        const ref = vals.length >= 5 ? vals[Math.floor(vals.length / 2)] : null;
-        const sunny = ref != null && ref >= 0.75;
-        days.push({ d, rel: Object.fromEntries(Object.entries(cells).map(([h, v]) => [h, sunny ? v / ref : null])), ok: sunny });
+        days.push({ d, rel, ok });
       }
-      setState({ status: 'done', days });
+      return days;
+      };
+      // The panels' own DC input is what a shadow lowers. The AC output is checked too: low output with normal input is
+      // the inverter or the grid, not shade.
+      setState({ status: 'done', days: buildDays('pvPower'), daysAC: buildDays('generationPower'), refs: byNeighbours ? usedRefs : [], marked: openRefs.length > 0 });
     } catch (err) {
       setState({ status: 'error', message: err.message || 'Could not load the last days.' });
     }
   };
   const days = state.days || [];
   const usable = days.filter((x) => x.ok);
-  const need = Math.max(3, Math.ceil(usable.length * 0.6));
   const hourRows = [];
   for (let h = 6; h < 19; h++) {
     const vals = usable.map((x) => x.rel[h]).filter((v) => v != null);
-    const low = vals.filter((v) => v < 0.75).length;
-    hourRows.push({ h, n: vals.length, low, flagged: vals.length >= 3 && low >= Math.max(3, Math.ceil(vals.length * 0.6)) });
+    hourRows.push({ h, n: vals.length });
   }
-  const windows = [];
-  for (const r of hourRows) {
-    if (!r.flagged) continue;
-    const last = windows.at(-1);
-    if (last && last.to === r.h) { last.to = r.h + 1; last.low = Math.max(last.low, r.low); last.n = Math.max(last.n, r.n); } else windows.push({ from: r.h, to: r.h + 1, low: r.low, n: r.n });
-  }
+  // Hours that are low (under 80%) on at least 3 sunny days and most of them, joined into windows.
+  const windowsOf = (list) => {
+    const ok = list.filter((x) => x.ok);
+    const out = [];
+    for (let h = 6; h < 19; h++) {
+      const vals = ok.map((x) => x.rel[h]).filter((v) => v != null);
+      const low = vals.filter((v) => v < 0.8).length;
+      if (!(vals.length >= 3 && low >= Math.max(3, Math.ceil(vals.length * 0.6)))) continue;
+      const last = out.at(-1);
+      if (last && last.to === h) { last.to = h + 1; last.low = Math.max(last.low, low); last.n = Math.max(last.n, vals.length); } else out.push({ from: h, to: h + 1, low, n: vals.length });
+    }
+    return out;
+  };
+  const windows = windowsOf(days);
+  const acWindows = windowsOf(state.daysAC || []);
+  const overlaps = (a, b) => a.from < b.to && b.from < a.to;
   const hh = (h) => `${String(h).padStart(2, '0')}:00`;
+  const part = (w) => `${dayPart(w.from)[0].toUpperCase()}${dayPart(w.from).slice(1)}`;
+  // Shade lowers what the panels send in (DC). Output (AC) low with the input normal is the inverter or the grid.
+  const outputOnly = acWindows.filter((a) => !windows.some((w) => overlaps(a, w)));
   const verdictText = state.status !== 'done' ? 'Finds shadows that return at the same hours on several days.'
-    : usable.length < 3 ? `Only ${usable.length} of the last ${days.length} days were sunny enough to judge (a day counts when the plant ran near its best days). Shade needs direct sun, so dull days are skipped, not counted.`
-    : windows.length ? windows.map((w) => `${dayPart(w.from)[0].toUpperCase()}${dayPart(w.from).slice(1)} shade: ${hh(w.from)} to ${hh(w.to)}, low on ${w.low} of ${w.n} days`).join('. ')
+    : usable.length < 3 ? `Only ${usable.length} of the last ${days.length} days were sunny enough to judge (a day counts when its hours are steady compared with the reference plants, or follow a smooth curve if there are none). Shade needs steady sun, so days with passing cloud are skipped, not counted.`
+    : windows.length ? windows.map((w) => `${part(w)} shade: ${hh(w.from)} to ${hh(w.to)}, panel input low on ${w.low} of ${w.n} days${acWindows.some((a) => overlaps(a, w)) ? ', and the AC output with it' : ', though the AC output held up'}`).join('. ')
+    : outputOnly.length ? `Not shade, but look at the inverter or grid: ${outputOnly.map((w) => `${hh(w.from)} to ${hh(w.to)}`).join(', ')}. The AC output is low at these hours on most days while the panels' own input is normal, so something between the panels and the grid (a limit, a trip, grid voltage) is holding it back.`
     : `No fixed shadow found on the ${usable.length} clear-enough days.`;
-  const colour = (v) => (v == null ? 'transparent' : v >= 0.9 ? 'rgba(52,211,153,.55)' : v >= 0.75 ? 'rgba(245,158,11,.5)' : 'rgba(239,68,68,.65)');
+  const colour = (v) => (v == null ? 'transparent' : v >= 0.9 ? 'rgba(52,211,153,.55)' : v >= 0.8 ? 'rgba(245,158,11,.5)' : 'rgba(239,68,68,.65)');
   return (
     <Card title="Shade tracker" icon={Sunrise} span="2" subtitle={verdictText}
       help="Each row is a day and each column an hour. Green means the panels made what that day's sunlight allowed for that hour, relative to the same day's midday. Red means well short. A column that is red on most days is a fixed shadow at that hour: red before 10:00 is morning shade, red after 16:00 is evening shade. A day counts only if the plant ran near its own best days, since shadows only exist in direct sun. Dull days are left blank, so cloud is never counted as shade. Each hour is compared with the same hour on the plant's best days.">
@@ -777,11 +845,20 @@ function ShadeTrackerCard({ account, device, date }) {
             {days.map((x) => (
               <Fragment key={x.d}>
                 <em>{x.d.slice(5)}</em>
-                {hourRows.map((r) => <i key={r.h} style={{ background: colour(x.rel[r.h]) }} title={x.rel[r.h] != null ? `${x.d} ${hh(r.h)}: ${Math.round(x.rel[r.h] * 100)}% of that day's midday level` : 'no reading'} />)}
+                {!x.ok ? <span className="pd-shade-skip">dull day, skipped</span> : hourRows.map((r) => <i key={r.h} style={{ background: colour(x.rel[r.h]) }} title={x.rel[r.h] != null ? `${x.d} ${hh(r.h)}: ${Math.round(x.rel[r.h] * 100)}% of the rest of that day` : 'no reading'} />)}
               </Fragment>
             ))}
           </div>
-          <p className="pd-foot">Hours across the top (24 h clock). Blank means a dull day or too little sun to judge. Days used: {usable.length} of {days.length}.</p>
+          <p className="pd-foot">{state.refs?.length ? `Compared with ${state.refs.join(' and ')}${state.marked ? ', marked as open roofs' : ' (nearby plants; mark open roofs in Settings for a cleaner reference)'}.` : 'No other plant to compare with, so only the day curve of this plant itself was used, which can hide a wide shadow.'}</p>
+          <div className="pd-shade-key" aria-hidden="true">
+            <span><i style={{ background: 'rgba(52,211,153,.55)' }} />On par (90%+)</span>
+            <span><i style={{ background: 'rgba(245,158,11,.5)' }} />A little low (80 to 90%)</span>
+            <span><i style={{ background: 'rgba(239,68,68,.65)' }} />Well low (under 80%)</span>
+          </div>
+          {windows.length > 0 && (
+            <p className="pd-foot"><b>What to do:</b> go to the roof at {hh(windows[0].from)} on a sunny day and look for a tree, wall, water tank, antenna or neighbouring building throwing a shadow on the panels. On a string of panels in series, a shadow on even one panel pulls the whole string down, so a small shadow can cost far more than its size. If you cannot remove the object, ask the installer about moving that panel or adding power optimisers. This is a pointer from the numbers, not proof: confirm it by eye.</p>
+          )}
+          <p className="pd-foot">Each box is one hour of one day against the rest of that same day, after allowing for the sky and for the reference plants. One red box is usually a cloud. A shadow is a column that stays red at the same hour on most days. Dull days are skipped. Hours run across the top (24 h clock). Days used: {usable.length} of {days.length}.</p>
         </>
       )}
     </Card>
@@ -1325,7 +1402,7 @@ function DeviceCard({ account, device, profile, date }) {
 }
 
 /* --------------------------------------------------------------- page */
-export default function PlantDashboard({ account, onOpenCompare, onOpenSettings, otherCount, settings, peerIds = [] }) {
+export default function PlantDashboard({ account, onOpenCompare, onOpenSettings, otherCount, settings, peerIds = [], peers = [], openRefs = [] }) {
   const device = account.devices?.[0];
   const [date, setDate] = useState(todayStr());
   const data = useDashboard(account, device, date, peerIds);
@@ -1399,7 +1476,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
         <EnergyCard account={account} device={device} date={date} dayKwh={(data.series || []).find((r) => r.date === date)?.kwh ?? null} />
         </div>
         <Section title="Health checks" note="Panels, inverter, grid, shade and dust" />
-        <ShadeTrackerCard account={account} device={device} date={date} />
+        <ShadeTrackerCard account={account} device={device} date={date} peers={peers} openRefs={openRefs} />
         <HeatCard data={data} date={date} />
         <ElectricalCard data={data} date={date} device={device} account={account} diagnosis={diagnosis} profile={profile} />
         <SoilingCard account={account} data={data} />

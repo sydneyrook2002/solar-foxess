@@ -180,6 +180,10 @@ def normalize_site_meta(raw: Any) -> dict[str, Any] | None:
     if mounting in ("flush", "frame"):
         clean["mounting"] = mounting
 
+    # Owner's statement that nothing tall shades this roof: the shade tracker uses such plants as its clean reference.
+    if raw.get("openRoof") is True:
+        clean["openRoof"] = True
+
     raw_inputs = raw.get("mappedInputs")
     if isinstance(raw_inputs, list):
         valid_inputs = sorted(

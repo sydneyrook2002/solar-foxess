@@ -132,6 +132,14 @@ export default function SiteSetupEditor({
         )}
       </div>
 
+      <div className="sp-site-block">
+        <label className="sp-site-check">
+          <input type="checkbox" checked={meta.openRoof === true} onChange={(e) => updateField({ openRoof: e.target.checked })} />
+          <span><b>Open roof</b> — no tree, wall, tank or building throws a shadow on these panels at any time of day</span>
+        </label>
+        <p className="sp-site-hint">Plants marked open are used as the clean reference when the shade tracker checks the other plants. Only tick this if you are sure.</p>
+      </div>
+
       {/* 2. Panels & Capacity */}
       <div className="sp-site-grid-3">
         <div>

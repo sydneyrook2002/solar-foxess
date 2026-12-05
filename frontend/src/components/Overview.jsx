@@ -85,6 +85,8 @@ export default function Overview({ accounts, selectedAccountId, onSelectAccount,
       account={account}
       otherCount={others.length}
       peerIds={others.filter((o) => isNearby(o, account)).map((o) => o.id)}
+      peers={others.filter((o) => isNearby(o, account))}
+      openRefs={others.filter((o) => o.siteMeta?.openRoof === true)}
       settings={settings}
       onOpenSettings={onOpenSettings}
       onOpenCompare={others.length > 0 ? onOpenCompare : onOpenSettings}
