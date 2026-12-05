@@ -40,3 +40,24 @@ class WarmerOnlyWorksWhileSomeoneIsUsingTheApp(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkingDayFollowsTheSun(unittest.TestCase):
+    def test_sunrise_and_sunset_match_the_app_for_salem(self):
+        from datetime import date
+        rise, sset = server._sun_times(11.67, 78.05, date(2026, 12, 5))
+        self.assertAlmostEqual(rise, 6 + 25 / 60, delta=0.1)   # the plant page shows sunrise 06:25
+        self.assertAlmostEqual(sset, 17 + 53 / 60, delta=0.1)  # and sunset 17:53
+
+    def test_window_widens_in_summer_and_is_wider_than_the_daylight(self):
+        from datetime import date
+        server._site_center = (11.67, 78.05)
+        try:
+            ws, we = server._day_window_hours(date(2026, 12, 5))
+            ss, se = server._day_window_hours(date(2026, 6, 21))
+            self.assertLess(ws, 6.0)
+            self.assertGreater(we, 19.0)
+            self.assertLess(ss, ws)      # earlier start in June
+            self.assertGreater(se, we)   # later end in June
+        finally:
+            server._site_center = None

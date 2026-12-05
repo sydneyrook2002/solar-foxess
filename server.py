@@ -44,6 +44,7 @@ from analytics import (
     summarize_single_plant_weather,
 )
 from api_key import FoxESSAuthError, retrieve_or_create_foxess_api_key
+from foxess_client import call_stats as foxess_call_stats
 from foxess_client import FoxESSClient, FoxESSError
 NEIGHBOUR_KM = float(os.environ.get("SOLAR_NEIGHBOUR_KM", "1.0"))
 from weather_client import fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi, get_last_weather_error, resolve_location_query
@@ -85,7 +86,7 @@ from storage import (
 load_project_env()
 
 CACHE_TTL_SECONDS = 120
-LIVE_CACHE_SECONDS = 120  # FoxESS gets a new reading every 5 minutes, so anything older than 2 minutes may already be behind
+LIVE_CACHE_SECONDS = 240  # FoxESS gets a new reading every 5 minutes; asking more often only spends the daily allowance
 DEVICE_METADATA_SECONDS = 3600
 RUNNING_ON_RENDER = os.getenv("RENDER", "").lower() == "true"
 SESSION_COOKIE_NAME = "solar_session"
@@ -327,8 +328,7 @@ def _swr(key: str, fresh: int, stale: int, compute, *, force: bool = False, cach
 
 def _warm_once() -> None:
     now = time.monotonic()
-    ist_hour = datetime.now(SOLAR_TIMEZONE).hour
-    night = not (5 <= ist_hour < 20)  # nothing changes overnight, so keep quiet and spare the free API limits
+    night = not _is_daytime()  # nothing changes overnight, so keep quiet and spare the free API limits
     for scoped_key, e in list(_swr_registry.items()):
         if now - e["seen"] > 6 * 3600:
             _swr_registry.pop(scoped_key, None)
@@ -1284,7 +1284,7 @@ def _overview_any_age() -> dict[str, Any]:
 
 def _live_ttl() -> int:
     """How long a live reading stays fresh: 2 minutes in daylight, 30 minutes after dark, when nothing is changing."""
-    return LIVE_CACHE_SECONDS if 5 <= datetime.now(SOLAR_TIMEZONE).hour < 20 else 1800
+    return LIVE_CACHE_SECONDS if _is_daytime() else 1800
 
 
 @app.get("/api/overview")
@@ -1306,9 +1306,12 @@ def _overview_compute(refresh: bool) -> dict[str, Any]:
         with ThreadPoolExecutor(max_workers=4) as executor:
             jobs = [executor.submit(copy_context().run, _fetch_account_snapshot, a, refresh) for a in accounts]
             snapshots = [job.result() for job in jobs]
+        _update_site_center(snapshots)
         result = {
             "fetchedAt": datetime.now(SOLAR_TIMEZONE).isoformat(timespec="seconds"),
+            "dayWindow": {"startHour": round(_day_window_hours()[0], 2), "endHour": round(_day_window_hours()[1], 2)},
             "cacheTtlSeconds": LIVE_CACHE_SECONDS,
+            "foxessCalls": {"lastHour": foxess_call_stats(3600), "last24h": foxess_call_stats(86400)["total"]},
             "settings": {
                 **get_settings(),
                 "temporaryStorage": RUNNING_ON_RENDER and get_storage_mode() == "sqlite",
@@ -1375,17 +1378,76 @@ def get_device_report(
     return _set_cached(cache_key, {"dimension": dimension, "year": y, "month": m, "day": d, "data": data})
 
 
+# The working day follows the sun: from half an hour before sunrise (inverters log from about then) to an hour and a half after
+# sunset, when every inverter has stopped and the day's data no longer changes. Sunrise and sunset come from the plants' own
+# location by standard astronomy (the same figures a weather service gives), so the window shifts with the seasons.
+_FALLBACK_DAY = (6.0, 19.5)
+_site_center: tuple[float, float] | None = None
+
+
+def _sun_times(lat: float, lon: float, on: date) -> tuple[float, float]:
+    """Sunrise and sunset as IST hours (NOAA solar position approximation, within a couple of minutes)."""
+    g = 2 * math.pi / 365 * (on.timetuple().tm_yday - 1)
+    eqtime = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g) - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    la = math.radians(lat)
+    cos_ha = math.cos(math.radians(90.833)) / (math.cos(la) * math.cos(decl)) - math.tan(la) * math.tan(decl)
+    ha = math.degrees(math.acos(max(-1.0, min(1.0, cos_ha))))
+    rise_utc = 720 - 4 * (lon + ha) - eqtime
+    set_utc = 720 - 4 * (lon - ha) - eqtime
+    return (rise_utc + 330) / 60, (set_utc + 330) / 60
+
+
+def _day_window_hours(on: date | None = None) -> tuple[float, float]:
+    if _site_center is None:
+        return _FALLBACK_DAY
+    today = on or datetime.now(SOLAR_TIMEZONE).date()
+    rise, sset = _sun_times(_site_center[0], _site_center[1], today)
+    return max(0.0, rise - 0.5), min(23.9, sset + 1.5)
+
+
+def _update_site_center(accounts: list[dict[str, Any]]) -> None:
+    global _site_center
+    pts = []
+    for a in accounts:
+        m = a.get("siteMeta") or {}
+        try:
+            pts.append((float(m["latitude"]), float(m["longitude"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if pts:
+        _site_center = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+
+def _is_daytime() -> bool:
+    now = datetime.now(SOLAR_TIMEZONE)
+    start, end = _day_window_hours()
+    return start <= now.hour + now.minute / 60 < end
+
+
+def _solar_day_final(day_iso: str) -> float:
+    """When a day's data stops changing. A past day: an hour after midnight. Today: 19:30 IST, long after sunset, when every inverter
+    has stopped, so today needs no live fetching after that."""
+    start = datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=SOLAR_TIMEZONE).timestamp()
+    if day_iso == datetime.now(SOLAR_TIMEZONE).date().isoformat():
+        return start + _day_window_hours()[1] * 3600
+    return start + 86_400 + 3600
+
+
 def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: list[str]) -> dict[str, dict[str, Any]]:
     """variable -> series for one solar day. A finished day is read from the database; only what it lacks is fetched
     from FoxESS (and kept). Today is always fetched live, since it is still changing."""
     day_start = int(datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=SOLAR_TIMEZONE).timestamp())
     day_end = day_start + 86_400
     now = time.time()
-    stored = get_history_day(sn, day_iso, variables) if day_end <= now else {}
+    final_ts = _solar_day_final(day_iso)
+    finished = now >= final_ts
+    stored = get_history_day(sn, day_iso, variables) if finished else {}
     out: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
     live_key = None
-    if day_end > now:
+    if not finished:
         # Today is still changing, but FoxESS only reports every 5 minutes. Every screen and every period (today, 3 days, 7 days)
         # shares one copy for four minutes instead of each asking FoxESS again.
         live_key = f"live-day:{sn}:{day_iso}:{','.join(variables)}"
@@ -1394,8 +1456,8 @@ def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: li
             return shared
     for v in variables:
         hit = stored.get(v)
-        # Kept only if fetched after the day had ended (an hour's grace for late data); otherwise fetch it again once.
-        if hit and hit[1] >= day_end + 3600:
+        # Kept only if fetched after the day's data stopped changing; otherwise fetch it once more and keep that.
+        if hit and hit[1] >= final_ts:
             out[v] = hit[0]
         else:
             missing.append(v)
@@ -1410,7 +1472,7 @@ def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: li
         # A day that is a few days old and still empty is genuinely empty (before the plant existed or was installed): keep that too,
         # or every longer view would ask FoxESS about those days again and again.
         long_gone = day_end <= now - 2 * 86_400
-        if day_end <= now and (any(v.get("data") for v in fresh.values()) or long_gone):
+        if finished and (any(v.get("data") for v in fresh.values()) or long_gone):
             put_history_day(sn, day_iso, fresh)
     if live_key is not None:
         _set_cached(live_key, out)
@@ -1457,8 +1519,10 @@ def _report_raw(acc: AccountConfig, sn: str, dimension: str, year: int, month: i
     store_key = f"rep:{dimension}:{year}-{month or 0}-{day or 0}"
     var = ",".join(variables or ["default"])
     hit = get_history_day(sn, store_key, [var]).get(var)
-    running_fresh = CACHE_TTL_SECONDS if dimension == "day" else 900  # today's figure must not lag; a running month or year can
-    if hit and (hit[1] >= _period_end(dimension, year, month, day) + 3600 or time.time() - hit[1] < running_fresh):
+    night = not _is_daytime()
+    running_fresh = 6 * 3600 if night else (CACHE_TTL_SECONDS if dimension == "day" else 900)  # after dark nothing changes
+    final = _solar_day_final(f"{year:04d}-{month or 1:02d}-{day or 1:02d}") if dimension == "day" else _period_end(dimension, year, month, day) + 3600
+    if hit and (hit[1] >= final or time.time() - hit[1] < running_fresh):
         return hit[0]["res"]
     client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
     res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
@@ -1468,12 +1532,13 @@ def _report_raw(acc: AccountConfig, sn: str, dimension: str, year: int, month: i
 
 def _fault_history_raw(acc: AccountConfig, sn: str, day_iso: str) -> Any:
     """Fault records for one day. A finished day is read from the database for good; today is always live."""
-    day_end = datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=SOLAR_TIMEZONE).timestamp() + 86_400
-    hit = get_history_day(sn, day_iso, ["faults"]).get("faults") if day_end <= time.time() else None
-    if hit and hit[1] >= day_end + 3600:
+    final_ts = _solar_day_final(day_iso)
+    finished = time.time() >= final_ts
+    hit = get_history_day(sn, day_iso, ["faults"]).get("faults") if finished else None
+    if hit and hit[1] >= final_ts:
         return hit[0]["raw"]
     raw = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url).get_fault_history(sn, day_iso)
-    if day_end <= time.time():
+    if finished:
         put_history_day(sn, day_iso, {"faults": {"variable": "faults", "raw": raw}})
     return raw
 
@@ -1515,8 +1580,8 @@ def get_device_history(
         begin_ms = int(begin_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
         end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
         cache_key = f"history:{account_id}:{sn}:range:{begin_ms}:{end_ms // 60_000}:{','.join(var_list)}"
-        today_start_ms = int(datetime.now(SOLAR_TIMEZONE).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
-        if end_ms <= today_start_ms:
+        window_days = [(begin_dt.date() + timedelta(days=i)).isoformat() for i in range((end_dt.date() - begin_dt.date()).days + 1)]
+        if all(time.time() >= _solar_day_final(d) for d in window_days):
             # A custom time range inside finished days is cut from the stored whole days, so it never calls FoxESS again.
             cached = _get_cached(cache_key)
             if cached is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import deque
 import time
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -25,6 +26,19 @@ class FoxESSError(RuntimeError):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+# Every request this server makes to FoxESS (time, endpoint), so the real spend can be read instead of guessed.
+_CALL_LOG: deque = deque(maxlen=20000)
+
+
+def call_stats(window_seconds: int = 3600) -> dict[str, Any]:
+    cutoff = time.time() - window_seconds
+    counts: dict[str, int] = {}
+    for ts, name in list(_CALL_LOG):
+        if ts >= cutoff:
+            counts[name] = counts.get(name, 0) + 1
+    return {"windowSeconds": window_seconds, "total": sum(counts.values()), "byEndpoint": counts}
 
 
 class FoxESSClient:
@@ -69,6 +83,7 @@ class FoxESSClient:
         json_body: dict[str, Any] | None = None,
     ) -> Any:
         now = time.time()
+        _CALL_LOG.append((now, path.rsplit("/", 1)[-1]))
         if _RATE_LIMITS.get(self._rate_limit_key, 0) > now:
             raise FoxESSError("FoxESS requests are paused after rate limiting. Try again later.")
         url = f"{self.base_url}{path}"

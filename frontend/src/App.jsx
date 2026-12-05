@@ -21,9 +21,9 @@ const Overview = lazy(() => import('./components/Overview'));
 const ComparisonView = lazy(() => import('./components/ComparisonView'));
 const PlantsSettingsView = lazy(() => import('./components/PlantsSettingsView'));
 
-import { isDaylightIST } from './solarTime';
-const REFRESH_INTERVAL = 3 * 60_000; // FoxESS reports every 5 minutes
-const STALE_AFTER = 2 * 60_000; // coming back to the tab after this long refreshes at once
+import { isDaylightIST, setDayWindow } from './solarTime';
+const REFRESH_INTERVAL = 5 * 60_000; // FoxESS reports every 5 minutes, so asking more often only spends the daily allowance
+const STALE_AFTER = 4 * 60_000; // coming back to the tab after this long refreshes at once
 
 export default function App() {
   const [view, setView] = useState(() => { const v = localStorage.getItem('solar-view-v1'); return ['home', 'compare', 'cleaning', 'settings'].includes(v) ? v : 'home'; });
@@ -94,6 +94,7 @@ export default function App() {
         if (generation !== sessionGeneration.current) return;
         savedShown.current = false;
         setSavedAt(null);
+        setDayWindow(data.dayWindow);
         setOverview(data);
         putSnap('overview', data);
         setError('');

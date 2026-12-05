@@ -65,9 +65,14 @@ export function historyLine(rows, readValue) {
   });
 }
 
-// Between 05:00 and 20:00 IST the inverters can still be making power. Outside it the day is over and nothing changes, so
-// the app should not keep re-fetching.
+// The working day follows the sun: from half an hour before sunrise to an hour and a half after sunset, worked out by the server
+// from the plants' location and sent with the overview. Until that arrives, a safe fixed window (06:00 to 19:30 IST) is used.
+let dayWindow = [6, 19.5];
+export function setDayWindow(w) {
+  if (w && Number.isFinite(w.startHour) && Number.isFinite(w.endHour) && w.startHour < w.endHour) dayWindow = [w.startHour, w.endHour];
+}
 export function isDaylightIST(now = Date.now()) {
-  const h = new Date(now + INDIA_OFFSET_MS).getUTCHours();
-  return h >= 5 && h < 20;
+  const d = new Date(now + INDIA_OFFSET_MS);
+  const hour = d.getUTCHours() + d.getUTCMinutes() / 60;
+  return hour >= dayWindow[0] && hour < dayWindow[1];
 }

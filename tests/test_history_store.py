@@ -68,13 +68,21 @@ class HistoryStoreTest(unittest.TestCase):
                     self.assertEqual(set(c), {"generationPower", "pvPower"})
                     today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
                     n = len(calls)
-                    server._history_day_series(acc, "SN9", today, ["generationPower"])
-                    server._history_day_series(acc, "SN9", today, ["generationPower"])
-                    # Today is never saved to the database, and is shared for four minutes only (FoxESS reports every five).
-                    self.assertEqual(len(calls), n + 1)
-                    server._cache.clear()
-                    server._history_day_series(acc, "SN9", today, ["generationPower"])
-                    self.assertEqual(len(calls), n + 2)
+                    # Daytime: today is never saved, and is shared for four minutes only (FoxESS reports every five).
+                    with patch.object(server, "_solar_day_final", lambda d: time.time() + 3600):
+                        server._history_day_series(acc, "SN9", today, ["generationPower"])
+                        server._history_day_series(acc, "SN9", today, ["generationPower"])
+                        self.assertEqual(len(calls), n + 1)
+                        server._cache.clear()
+                        server._history_day_series(acc, "SN9", today, ["generationPower"])
+                        self.assertEqual(len(calls), n + 2)
+                    # After the solar day is over today is final: fetched once, then read from the database for good.
+                    with patch.object(server, "_solar_day_final", lambda d: time.time() - 10):
+                        server._history_day_series(acc, "SN9", today, ["generationPower"])
+                        k = len(calls)
+                        server._cache.clear()
+                        server._history_day_series(acc, "SN9", today, ["generationPower"])
+                        self.assertEqual(len(calls), k)
             finally:
                 for p in reversed(ps):
                     p.stop()

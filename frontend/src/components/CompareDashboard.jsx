@@ -4,7 +4,7 @@ import {
   Activity, ArrowLeftRight, BarChart3, CalendarDays, Check, Cloud, Download, Gauge, Medal, Plus, Settings2, Sparkles, Sunrise, TowerControl, TriangleAlert, Users, Zap,
 } from 'lucide-react';
 import { getDiagnostics, getExportUrl } from '../api';
-import { toSolarDatetimeInput } from '../solarTime';
+import { isDaylightIST, toSolarDatetimeInput } from '../solarTime';
 import { Card, Chart, Empty, InsightsCard, More, Retry, Segmented, Skeleton, axisTheme, zoom } from './PlantDashboard';
 import { DayChannels, LongTerm, Moment, MomentHint, PairGap, PlantCards, Scorecard } from './CompareDetails';
 import './dashboard.css';
@@ -34,9 +34,11 @@ function useDiagnostics({ ids, reference, period, custom, guide, active, version
   const [tick, setTick] = useState(0);
   const [start, end] = useMemo(() => rangeFor(period, custom), [period, custom, version, tick]);
   // A range that ended more than an hour ago cannot change, so a new overview reading must not re-fetch it.
-  const live = end >= toSolarDatetimeInput(new Date(Date.now() - 3_600_000));
+  const live = isDaylightIST() && end >= toSolarDatetimeInput(new Date(Date.now() - 3_600_000));
   const baseKey = JSON.stringify([ids, reference, period, custom, guide]);
-  const key = JSON.stringify([baseKey, tick, live ? version : 0]);
+  // A live range follows new readings, but at most every 10 minutes: each refetch asks FoxESS for today again.
+  const versionBucket = live && version ? Math.floor(Date.parse(version) / 600_000) : 0;
+  const key = JSON.stringify([baseKey, tick, versionBucket]);
   useEffect(() => {
     if (!active || !(start < end)) return undefined;
     let alive = true; let attempt = 0; let timer;
