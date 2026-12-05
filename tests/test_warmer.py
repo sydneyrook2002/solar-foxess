@@ -113,3 +113,22 @@ class DaySavedAfterSunsetIsFinal(unittest.TestCase):
             acc = type("A", (), {"api_key": "k", "base_url": "u"})()
             out = server._history_day_series(acc, "SN", day, ["pvPower"])
         self.assertEqual(out["pvPower"]["data"][0]["value"], 1)
+
+
+class MetadataComesFromDatabaseFirst(unittest.TestCase):
+    def test_stored_metadata_is_used_without_calling_foxess(self):
+        server._clear_cache()
+        stored = ({"data": [1]}, int(time.time()) - 600)
+        with patch.object(server, "get_weather_cache", return_value=stored), patch.object(server, "_is_daytime", return_value=True):
+            got = server._cached_foxess_read("devices:test-x", 900, lambda: (_ for _ in ()).throw(AssertionError("called FoxESS")))
+        self.assertEqual(got, {"data": [1]})
+
+    def test_an_old_copy_is_refetched_and_stored(self):
+        server._clear_cache()
+        saved = []
+        with patch.object(server, "get_weather_cache", return_value=({"data": [1]}, int(time.time()) - 5000)), \
+             patch.object(server, "_is_daytime", return_value=True), \
+             patch.object(server, "put_weather_cache", side_effect=lambda k, v: saved.append(k)):
+            got = server._cached_foxess_read("devices:test-y", 900, lambda: {"data": [2]})
+        self.assertEqual(got, {"data": [2]})
+        self.assertEqual(saved, ["fx:devices:test-y"])

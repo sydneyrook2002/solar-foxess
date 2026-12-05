@@ -448,8 +448,23 @@ def _clear_all_caches() -> None:
 
 
 def _cached_foxess_read(key: str, ttl: int, fetch):
+    """Memory first, then the database, and only then FoxESS. After dark nothing changes, so a stored copy stays good for hours;
+    a restart therefore costs no metadata calls."""
     cached = _get_cached(key, ttl=ttl)
-    return cached if cached is not None else _set_cached(key, fetch())
+    if cached is not None:
+        return cached
+    store_key = f"fx:{key}"
+    stored = get_weather_cache(store_key)
+    if stored is not None:
+        payload, saved_at = stored
+        if time.time() - saved_at < (ttl if _is_daytime() else max(ttl, 6 * 3600)):
+            return _set_cached(key, payload)
+    result = fetch()
+    try:
+        put_weather_cache(store_key, result)
+    except Exception:
+        pass
+    return _set_cached(key, result)
 
 
 def _extract_metric_map(real_datas: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
