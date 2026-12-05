@@ -6,6 +6,7 @@ import csv
 import io
 import math
 import re
+from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
@@ -775,6 +776,12 @@ def summarize_single_plant_weather(
     }
 
 
+@lru_cache(maxsize=16)
+def _tz_from_offset(offset: str):
+    # A handful of distinct offsets, parsed tens of thousands of times: parse each once.
+    return datetime.strptime(offset, "%z").tzinfo
+
+
 def parse_foxess_time(time_str: str) -> datetime | None:
     """Parse FoxESS timestamp like '2026-12-01 06:21:29 IST+0530' into naive local datetime."""
     if not time_str or len(time_str) < 19:
@@ -785,7 +792,7 @@ def parse_foxess_time(time_str: str) -> datetime | None:
         if time_str.endswith("Z"):
             dt = dt.replace(tzinfo=timezone.utc)
         elif offset[:1] in ("+", "-"):
-            dt = dt.replace(tzinfo=datetime.strptime(offset, "%z").tzinfo)
+            dt = dt.replace(tzinfo=_tz_from_offset(offset))
         if dt.tzinfo is not None:
             return dt.astimezone(SOLAR_TIMEZONE).replace(tzinfo=None)
         return dt

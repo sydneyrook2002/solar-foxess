@@ -527,7 +527,7 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
     # Comparison keys are read less often so that looking never eats into someone else's allowance.
     try:
         quota_key = f"quota:{acc.id}"
-        quota_resp = client.get_access_count() if force_refresh else _cached_foxess_read(quota_key, 120 if acc.can_edit else 900, client.get_access_count)
+        quota_resp = client.get_access_count() if force_refresh else _cached_foxess_read(quota_key, 600, client.get_access_count)
         if force_refresh and quota_resp is not None:
             _set_cached(quota_key, quota_resp)
         if isinstance(quota_resp, dict):
@@ -1384,6 +1384,14 @@ def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: li
     stored = get_history_day(sn, day_iso, variables) if day_end <= now else {}
     out: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
+    live_key = None
+    if day_end > now:
+        # Today is still changing, but FoxESS only reports every 5 minutes. Every screen and every period (today, 3 days, 7 days)
+        # shares one copy for four minutes instead of each asking FoxESS again.
+        live_key = f"live-day:{sn}:{day_iso}:{','.join(variables)}"
+        shared = _get_cached(live_key, ttl=240)
+        if shared is not None:
+            return shared
     for v in variables:
         hit = stored.get(v)
         # Kept only if fetched after the day had ended (an hour's grace for late data); otherwise fetch it again once.
@@ -1399,14 +1407,20 @@ def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: li
         out.update(fresh)
         # A blank answer for the whole day is not kept (it may be a hiccup, and asking again is cheap); a day with
         # any data is, including variables that are quiet that day.
-        if day_end <= now and any(v.get("data") for v in fresh.values()):
+        # A day that is a few days old and still empty is genuinely empty (before the plant existed or was installed): keep that too,
+        # or every longer view would ask FoxESS about those days again and again.
+        long_gone = day_end <= now - 2 * 86_400
+        if day_end <= now and (any(v.get("data") for v in fresh.values()) or long_gone):
             put_history_day(sn, day_iso, fresh)
+    if live_key is not None:
+        _set_cached(live_key, out)
     return out
 
 
 def _local_ms(text: str) -> int | None:
     try:
-        return int(datetime.strptime(str(text)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+        # fromisoformat is many times faster than strptime, and this runs once per reading (tens of thousands per page).
+        return int(datetime.fromisoformat(str(text)[:19]).replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
     except ValueError:
         return None
 
@@ -1518,7 +1532,9 @@ def get_device_history(
                     slot = merged.setdefault(v, {**{k: val for k, val in series.items() if k != "data"}, "data": []})
                     for pt in series.get("data", []):
                         try:
-                            ts = int(datetime.strptime(str(pt["time"])[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+                            ts = _local_ms(pt["time"])
+                            if ts is None:
+                                continue
                         except (KeyError, ValueError):
                             continue
                         if begin_ms <= ts <= end_ms:
@@ -2444,7 +2460,7 @@ def _build_diagnostics_payload(
     reference_id: str | None = None,
 ) -> dict[str, Any]:
     begin_dt, end_dt = _resolve_window(start_date, end_date, days)
-    overview = get_overview(refresh=False)
+    overview = _overview_any_age()
     acc_list = overview.get("accounts", [])
     if account_ids:
         wanted = set(account_ids)

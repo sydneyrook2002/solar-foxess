@@ -70,7 +70,11 @@ class HistoryStoreTest(unittest.TestCase):
                     n = len(calls)
                     server._history_day_series(acc, "SN9", today, ["generationPower"])
                     server._history_day_series(acc, "SN9", today, ["generationPower"])
-                    self.assertEqual(len(calls), n + 2)  # today is never kept
+                    # Today is never saved to the database, and is shared for four minutes only (FoxESS reports every five).
+                    self.assertEqual(len(calls), n + 1)
+                    server._cache.clear()
+                    server._history_day_series(acc, "SN9", today, ["generationPower"])
+                    self.assertEqual(len(calls), n + 2)
             finally:
                 for p in reversed(ps):
                     p.stop()
