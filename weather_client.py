@@ -180,18 +180,18 @@ def compass_to_open_meteo_azimuth(compass_deg: float) -> float:
 
 # ---- Per-day copies. Requests for different windows (today, yesterday, both, 45 days) overlap, so each day is kept on its
 # own: a finished day with satellite data is fetched from Open-Meteo once for everyone, and only today is refreshed. ----
-def _day_cache_get(key: str):
+def _day_cache_get_many(keys: list[str]) -> dict[str, Any]:
     try:
-        from storage import get_weather_cache
+        from storage import get_weather_cache_many
     except Exception:  # pragma: no cover
-        return None
-    return get_weather_cache(key)
+        return {}
+    return get_weather_cache_many(keys)
 
 
-def _day_cache_put(key: str, entry: dict[str, Any]) -> None:
+def _day_cache_put_many(entries: dict[str, dict[str, Any]]) -> None:
     try:
-        from storage import put_weather_cache
-        put_weather_cache(key, entry)
+        from storage import put_weather_cache_many
+        put_weather_cache_many(entries)
     except Exception:  # pragma: no cover
         pass
 
@@ -200,8 +200,9 @@ def _assemble_from_days(base: str, begin_date: date, end_date: date, today_ist: 
     """Build the range from per-day copies. Without allow_stale every day must be final or recent; with it, any copy will do."""
     days = [begin_date + timedelta(days=i) for i in range((end_date - begin_date).days + 1)]
     entries = []
+    found = _day_cache_get_many([f"v4d:{base}:{d.isoformat()}" for d in days])  # one round trip for every day
     for d in days:
-        got = _day_cache_get(f"v4d:{base}:{d.isoformat()}")
+        got = found.get(f"v4d:{base}:{d.isoformat()}")
         if not got:
             return None
         entry, fetched = got
@@ -234,6 +235,7 @@ def _store_days(base: str, payload: dict[str, Any], today_ist: date) -> None:
         by_day.setdefault(h["date"], {"hours": [], "minutely15": []})["hours"].append(h)
     for m in payload.get("minutely15", []):
         by_day.setdefault(m["date"], {"hours": [], "minutely15": []})["minutely15"].append(m)
+    batch: dict[str, dict[str, Any]] = {}
     for day_iso, parts in by_day.items():
         if len(parts["hours"]) < 20:  # a clipped day is not a day
             continue
@@ -241,7 +243,8 @@ def _store_days(base: str, payload: dict[str, Any], today_ist: date) -> None:
             is_past = date.fromisoformat(day_iso) < today_ist
         except ValueError:
             continue
-        _day_cache_put(f"v4d:{base}:{day_iso}", {"final": bool(is_past and satellite), "meta": meta, **parts})
+        batch[f"v4d:{base}:{day_iso}"] = {"final": bool(is_past and satellite), "meta": meta, **parts}
+    _day_cache_put_many(batch)  # one connection for every day
 
 
 def fetch_hourly_solar_weather(

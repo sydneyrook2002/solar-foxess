@@ -21,7 +21,8 @@ const Overview = lazy(() => import('./components/Overview'));
 const ComparisonView = lazy(() => import('./components/ComparisonView'));
 const PlantsSettingsView = lazy(() => import('./components/PlantsSettingsView'));
 
-const REFRESH_INTERVAL = 5 * 60_000;
+const REFRESH_INTERVAL = 3 * 60_000; // FoxESS reports every 5 minutes
+const STALE_AFTER = 2 * 60_000; // coming back to the tab after this long refreshes at once
 
 export default function App() {
   const [view, setView] = useState('home');
@@ -147,7 +148,7 @@ export default function App() {
   useEffect(() => {
     refreshSessionAndLoad();
     const refreshVisible = () => {
-      if (!document.hidden && Date.now() - lastRequest.current >= REFRESH_INTERVAL) {
+      if (!document.hidden && Date.now() - lastRequest.current >= STALE_AFTER) {
         setSession((cur) => {
           if (!cur?.authRequired || cur?.authenticated) loadData(false, true);
           return cur;
@@ -172,6 +173,8 @@ export default function App() {
   }, [loadData, refreshSessionAndLoad]);
 
   const accounts = overview?.accounts || [];
+  // The newest reading any inverter has sent (not when we last asked), so the label shows how current the data really is.
+  const latestReading = accounts.flatMap((a) => (a.devices || []).map((d) => String(d.lastUpdateTime || '').slice(0, 16))).filter((t) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(t)).sort().at(-1)?.slice(11) || null;
   const settings = overview?.settings || {
     currencySymbol: '₹',
     currencyCode: 'INR',
@@ -291,7 +294,7 @@ export default function App() {
           <div className="mobile-brand">{brand}</div>
           <span className="dashboard-fleet-label">{subtitleText}</span>
           <div className="solar-header-actions">
-            {overview?.fetchedAt && <span className="solar-updated" title={overview.fetchedAt}>Cloud sync {overview.fetchedAt.slice(11, 16)} IST</span>}
+            {overview?.fetchedAt && <span className="solar-updated" title={`Checked FoxESS at ${overview.fetchedAt.slice(11, 16)} IST. Each inverter reports about every 5 minutes.`}>{latestReading ? `Latest reading ${latestReading} IST` : `Checked ${overview.fetchedAt.slice(11, 16)} IST`}</span>}
             <button className="solar-icon" onClick={toggleTheme} aria-label={isLight ? 'Use dark theme' : 'Use light theme'}>
               {isLight ? <Moon size={18} /> : <Sun size={18} />}
             </button>

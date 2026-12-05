@@ -161,7 +161,9 @@ function useDashboard(account, device, date, peerIds) {
     failed: [...(coreReady ? core.failed || [] : []), ...(extraReady ? extra.extraFailed || [] : [])],
     ready: coreReady, extraReady, reload: () => setTick((n) => n + 1),
     // Saved copy from the last visit, shown dimmed until fresh data replaces it.
-    savedAt: (coreReady && core.cachedAt) || (extraReady && extra.cachedAt) || null,
+    // Only the main data (power, weather) decides this: it loads in a second or two. The 45-day cleaning history is slow and
+    // updates quietly when it lands, so it must not keep the page dimmed.
+    savedAt: (coreReady && core.cachedAt) || null,
   };
 }
 

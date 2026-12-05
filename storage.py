@@ -1778,3 +1778,44 @@ def put_history_day(device_sn: str, day: str, series_by_variable: dict[str, dict
                 conn.commit()
     except Exception:
         pass
+
+
+def get_weather_cache_many(keys: list[str]) -> dict[str, tuple[dict[str, Any], int]]:
+    """Several saved sunlight copies in one round trip."""
+    if not keys:
+        return {}
+    try:
+        init_storage()
+        ph = _placeholder(get_storage_mode())
+        marks = ",".join([ph] * len(keys))
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT cache_key, payload, fetched_at FROM weather_cache WHERE cache_key IN ({marks})", tuple(keys))
+            rows = cur.fetchall()
+        return {r["cache_key"]: (json.loads(r["payload"]), int(r["fetched_at"])) for r in rows}
+    except Exception:
+        return {}
+
+
+def put_weather_cache_many(items: dict[str, dict[str, Any]]) -> None:
+    """Save several sunlight copies over one connection (one delete, one insert batch)."""
+    if not items:
+        return
+    try:
+        init_storage()
+        mode = get_storage_mode()
+        ph = _placeholder(mode)
+        now = int(time.time())
+        keys = list(items)
+        marks = ",".join([ph] * len(keys))
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute(f"DELETE FROM weather_cache WHERE cache_key IN ({marks})", tuple(keys))
+            cur.executemany(
+                f"INSERT INTO weather_cache (cache_key, payload, fetched_at) VALUES ({ph}, {ph}, {ph})",
+                [(k, json.dumps(v), now) for k, v in items.items()],
+            )
+            if mode == "sqlite":
+                conn.commit()
+    except Exception:
+        pass

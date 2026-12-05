@@ -83,7 +83,7 @@ from storage import (
 load_project_env()
 
 CACHE_TTL_SECONDS = 120
-LIVE_CACHE_SECONDS = 270
+LIVE_CACHE_SECONDS = 120  # FoxESS gets a new reading every 5 minutes, so anything older than 2 minutes may already be behind
 DEVICE_METADATA_SECONDS = 3600
 RUNNING_ON_RENDER = os.getenv("RENDER", "").lower() == "true"
 SESSION_COOKIE_NAME = "solar_session"
