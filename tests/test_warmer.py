@@ -1,5 +1,6 @@
 import time
 import unittest
+from unittest.mock import patch
 
 import server
 
@@ -83,3 +84,32 @@ class UsageIsCountedByPurpose(unittest.TestCase):
         fc._record_call("/op/v0/device/history/query", "unregistered-key")
         self.assertEqual(len(fc.drain_pending_calls()), 1)
         self.assertEqual(fc.drain_pending_calls(), [])
+
+
+class RestartAtNightMakesNoFoxessCalls(unittest.TestCase):
+    def test_stored_overview_is_served_after_dark_without_fetching(self):
+        import server
+        snap = {"fetchedAt": "x", "accounts": [{"name": "Pugal", "siteMeta": {}}], "settings": {}}
+        calls = []
+        with patch.object(server, "get_weather_cache", return_value=(snap, int(__import__("time").time()) - 3 * 3600)), \
+             patch.object(server, "_is_daytime", return_value=False), \
+             patch.object(server, "_fetch_account_snapshot", side_effect=lambda *a, **k: calls.append(1)), \
+             patch.object(server, "load_accounts", side_effect=lambda: calls.append(1) or []):
+            server._clear_cache()
+            res = server._overview_compute(False)
+        self.assertTrue(res.get("fromStore"))
+        self.assertEqual(calls, [])
+
+
+class DaySavedAfterSunsetIsFinal(unittest.TestCase):
+    def test_past_day_saved_that_evening_is_not_fetched_again(self):
+        from datetime import datetime
+        day = "2026-12-03"
+        evening = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=server.SOLAR_TIMEZONE).timestamp() + 20.5 * 3600
+        self.assertLess(server._solar_day_final(day), evening)
+        series = {"variable": "pvPower", "data": [{"time": f"{day} 12:00:00", "value": 1}]}
+        with patch.object(server, "get_history_day", return_value={"pvPower": (series, int(evening))}), \
+             patch.object(server, "FoxESSClient", side_effect=AssertionError("must not call FoxESS")):
+            acc = type("A", (), {"api_key": "k", "base_url": "u"})()
+            out = server._history_day_series(acc, "SN", day, ["pvPower"])
+        self.assertEqual(out["pvPower"]["data"][0]["value"], 1)

@@ -50,6 +50,8 @@ NEIGHBOUR_KM = float(os.environ.get("SOLAR_NEIGHBOUR_KM", "1.0"))
 from weather_client import fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi, get_last_weather_error, resolve_location_query
 from storage import (
     add_foxess_usage,
+    get_weather_cache,
+    put_weather_cache,
     get_foxess_usage,
     OWNER_WORKSPACE,
     StoredAccount,
@@ -1347,6 +1349,17 @@ def _overview_compute(refresh: bool) -> dict[str, Any]:
         if cached is not None:
             return {**cached, "cached": True}
 
+        # A restart empties memory, but the last overview is kept in the database: after dark (or while it is still
+        # fresh) it is served from there with no FoxESS call at all.
+        if not refresh:
+            stored = get_weather_cache(f"overview-snapshot:{workspace_id.get()}")
+            if stored is not None:
+                snap, saved_at = stored
+                age = time.time() - saved_at
+                if age < _live_ttl() or (not _is_daytime() and age < 18 * 3600):
+                    _update_site_center(snap.get("accounts", []))
+                    return _set_cached("overview", {**snap, "cached": True, "fromStore": True})
+
         accounts = load_accounts()
         with ThreadPoolExecutor(max_workers=4) as executor:
             jobs = [executor.submit(copy_context().run, _fetch_account_snapshot, a, refresh) for a in accounts]
@@ -1366,6 +1379,10 @@ def _overview_compute(refresh: bool) -> dict[str, Any]:
             "cached": False,
             "legacyVault": workspace_id.get() == OWNER_WORKSPACE and get_storage_mode() == "sqlite",
         }
+        try:
+            put_weather_cache(f"overview-snapshot:{workspace_id.get()}", result)
+        except Exception:
+            pass
         return _set_cached("overview", result)
 
 
@@ -1472,12 +1489,11 @@ def _is_daytime() -> bool:
 
 
 def _solar_day_final(day_iso: str) -> float:
-    """When a day's data stops changing. A past day: an hour after midnight. Today: 19:30 IST, long after sunset, when every inverter
-    has stopped, so today needs no live fetching after that."""
-    start = datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=SOLAR_TIMEZONE).timestamp()
-    if day_iso == datetime.now(SOLAR_TIMEZONE).date().isoformat():
-        return start + _day_window_hours()[1] * 3600
-    return start + 86_400 + 3600
+    """When a day's data stops changing: the end of that day's sun window (sunset plus 90 minutes), for today and for any past day.
+    Anything fetched after that moment is the whole day and is kept for good; it is never fetched again."""
+    d = datetime.strptime(day_iso, "%Y-%m-%d")
+    start = d.replace(tzinfo=SOLAR_TIMEZONE).timestamp()
+    return start + _day_window_hours(d.date())[1] * 3600
 
 
 def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: list[str]) -> dict[str, dict[str, Any]]:
