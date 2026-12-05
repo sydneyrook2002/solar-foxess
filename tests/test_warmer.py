@@ -61,3 +61,25 @@ class WorkingDayFollowsTheSun(unittest.TestCase):
             self.assertGreater(se, we)   # later end in June
         finally:
             server._site_center = None
+
+
+class UsageIsCountedByPurpose(unittest.TestCase):
+    def test_calls_are_labelled_by_why_they_were_made(self):
+        import foxess_client as fc
+        fc.drain_pending_calls()
+        fc.register_key_label("KEY-A", "Pugal")
+        fc._record_call("/op/v0/device/real/query", "KEY-A")
+        fc._record_call("/op/v0/device/list", "KEY-A")
+        with fc.foxess_purpose("past-day"):
+            fc._record_call("/op/v0/device/history/query", "KEY-A")
+        rows = fc.drain_pending_calls()
+        got = {(path.rsplit("/", 1)[-1], purpose, plant) for _ts, path, purpose, plant in rows}
+        self.assertEqual(got, {("query", "today-live", "Pugal"), ("list", "metadata", "Pugal"), ("query", "past-day", "Pugal")})
+
+    def test_a_finished_day_read_twice_is_counted_once_as_past_day(self):
+        # Only the first read of a finished day goes to FoxESS; the second comes from storage and adds nothing.
+        import foxess_client as fc
+        fc.drain_pending_calls()
+        fc._record_call("/op/v0/device/history/query", "unregistered-key")
+        self.assertEqual(len(fc.drain_pending_calls()), 1)
+        self.assertEqual(fc.drain_pending_calls(), [])

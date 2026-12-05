@@ -1,10 +1,44 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { Activity, CheckCircle2, KeyRound, LogIn, LogOut, MapPin, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2, TriangleAlert, Users, Zap } from 'lucide-react';
 import { Card } from './PlantDashboard';
 import './dashboard.css';
-import { answerSuggestion, createAccount, deleteAccount, loginWithFoxess, testAccountConnection, updateAccount } from '../api';
+import { getUsage, answerSuggestion, createAccount, deleteAccount, loginWithFoxess, testAccountConnection, updateAccount } from '../api';
 import { distanceKm } from '../geo';
 import SiteSetupEditor, { buildArraySpecSummary } from './SiteSetupEditor';
+
+function UsageCard() {
+  const [usage, setUsage] = useState(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let live = true;
+    getUsage(7).then((u) => { if (live) setUsage(u); }).catch(() => { if (live) setFailed(true); });
+    return () => { live = false; };
+  }, []);
+  const days = usage?.days || [];
+  const today = days[0];
+  const labels = { 'today-live': "Today's live readings", 'past-day': 'Finished days (one-time fetch)', metadata: 'Plant details and quota' };
+  const meaning = usage?.meaning || {};
+  const pastDay = today?.byPurpose?.['past-day'] || 0;
+  return (
+    <Card title="FoxESS calls made" icon={Activity} span="2" phoneShut
+      subtitle={failed ? 'Could not load the call log' : today ? `${today.total} today` : usage ? 'None recorded yet' : 'Loading…'}
+      help="Every request this server sends to FoxESS, counted per day and per plant. Only today's live readings should keep growing. Finished days are fetched once, stored, and then cost nothing.">
+      {today && (
+        <ul className="pd-quotas">
+          {Object.keys(labels).map((k) => (
+            <li key={k} title={meaning[k]}>
+              <strong>{labels[k]}</strong>
+              <span> {today.byPurpose?.[k] || 0}</span>
+              {k === 'past-day' && pastDay > 0 && <span className="pd-plant-gap"> · fetched once, should drop to 0 once stored</span>}
+            </li>
+          ))}
+          {Object.entries(today.byPlant || {}).map(([plant, n]) => <li key={plant}><strong>{plant}</strong><span> {n}</span></li>)}
+        </ul>
+      )}
+      {days.length > 1 && <p className="pd-foot">Last days: {days.slice(1).map((d) => `${d.day.slice(5)}: ${d.total}`).join(' · ')}</p>}
+    </Card>
+  );
+}
 
 export default function PlantsSettingsView({ accounts, onDataChanged, session, onLogout }) {
   const [name, setName] = useState('');
@@ -356,6 +390,8 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
             )}
           </div>
         </Card>
+
+        {accounts.length > 0 && <UsageCard />}
 
         {accounts.length > 0 && (
           <Card title="Data allowance" icon={Activity} span="2" phoneShut

@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import deque
+import contextlib
+import contextvars
+import threading
 import time
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -28,17 +31,72 @@ class FoxESSError(RuntimeError):
         self.status_code = status_code
 
 
-# Every request this server makes to FoxESS (time, endpoint), so the real spend can be read instead of guessed.
+# Every request this server makes to FoxESS, so the real spend can be read instead of guessed.
+# An entry is (time, endpoint path, purpose, plant label). The purpose says WHY the call was made:
+#   today-live  today's readings, which change until the day ends (the only calls that should keep happening)
+#   past-day    a finished day or report fetched once and stored (should drop to zero once stored)
+#   metadata    device list, plant details, quota (kept in memory for an hour or so)
 _CALL_LOG: deque = deque(maxlen=20000)
+_PURPOSE: contextvars.ContextVar[str] = contextvars.ContextVar("foxess_purpose", default="")
+_KEY_LABELS: dict[str, str] = {}
+_PENDING: list[tuple[float, str, str, str]] = []
+_PENDING_LOCK = threading.Lock()
+
+
+def _fingerprint(api_key: str) -> str:
+    return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:10]
+
+
+def register_key_label(api_key: str, label: str) -> None:
+    """Remember which plant an API key belongs to, so calls can be counted per plant (the key itself is never stored)."""
+    if api_key:
+        _KEY_LABELS[_fingerprint(api_key)] = label
+
+
+@contextlib.contextmanager
+def foxess_purpose(name: str):
+    token = _PURPOSE.set(name)
+    try:
+        yield
+    finally:
+        _PURPOSE.reset(token)
+
+
+def _classify(path: str) -> str:
+    explicit = _PURPOSE.get()
+    if explicit:
+        return explicit
+    if "real/query" in path or path.endswith("/generation"):
+        return "today-live"
+    if any(x in path for x in ("history/query", "report/query", "fault")):
+        return "today-live"  # untagged history is a live window, which can only be about now
+    return "metadata"
+
+
+def _record_call(path: str, api_key: str) -> None:
+    entry = (time.time(), path, _classify(path), _KEY_LABELS.get(_fingerprint(api_key), "unknown"))
+    _CALL_LOG.append(entry)
+    with _PENDING_LOCK:
+        _PENDING.append(entry)
+
+
+def drain_pending_calls() -> list[tuple[float, str, str, str]]:
+    with _PENDING_LOCK:
+        out = list(_PENDING)
+        _PENDING.clear()
+    return out
 
 
 def call_stats(window_seconds: int = 3600) -> dict[str, Any]:
     cutoff = time.time() - window_seconds
-    counts: dict[str, int] = {}
-    for ts, name in list(_CALL_LOG):
+    by_purpose: dict[str, int] = {}
+    by_endpoint: dict[str, int] = {}
+    for ts, path, purpose, _label in list(_CALL_LOG):
         if ts >= cutoff:
-            counts[name] = counts.get(name, 0) + 1
-    return {"windowSeconds": window_seconds, "total": sum(counts.values()), "byEndpoint": counts}
+            by_purpose[purpose] = by_purpose.get(purpose, 0) + 1
+            name = path.rsplit("/", 1)[-1]
+            by_endpoint[name] = by_endpoint.get(name, 0) + 1
+    return {"windowSeconds": window_seconds, "total": sum(by_purpose.values()), "byPurpose": by_purpose, "byEndpoint": by_endpoint}
 
 
 class FoxESSClient:
@@ -83,7 +141,7 @@ class FoxESSClient:
         json_body: dict[str, Any] | None = None,
     ) -> Any:
         now = time.time()
-        _CALL_LOG.append((now, path.rsplit("/", 1)[-1]))
+        _record_call(path, self.api_key)
         if _RATE_LIMITS.get(self._rate_limit_key, 0) > now:
             raise FoxESSError("FoxESS requests are paused after rate limiting. Try again later.")
         url = f"{self.base_url}{path}"

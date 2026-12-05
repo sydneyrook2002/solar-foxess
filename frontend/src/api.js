@@ -141,6 +141,10 @@ export function getCompareMonthly({ accountIds = [], year = null, refresh = fals
   return fetchJson(`/api/compare/monthly?${params.toString()}`);
 }
 
+export function getUsage(days = 7) {
+  return fetchJson(`/api/usage?days=${days}`, {}, 30_000);
+}
+
 export function getSunlightCheck() {
   return fetchJson('/api/sunlight-check?days=30', {}, 300_000);
 }

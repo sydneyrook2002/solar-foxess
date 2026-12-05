@@ -44,11 +44,13 @@ from analytics import (
     summarize_single_plant_weather,
 )
 from api_key import FoxESSAuthError, retrieve_or_create_foxess_api_key
-from foxess_client import call_stats as foxess_call_stats
+from foxess_client import call_stats as foxess_call_stats, drain_pending_calls, foxess_purpose, register_key_label
 from foxess_client import FoxESSClient, FoxESSError
 NEIGHBOUR_KM = float(os.environ.get("SOLAR_NEIGHBOUR_KM", "1.0"))
 from weather_client import fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi, get_last_weather_error, resolve_location_query
 from storage import (
+    add_foxess_usage,
+    get_foxess_usage,
     OWNER_WORKSPACE,
     StoredAccount,
     _verify_password,
@@ -108,6 +110,8 @@ def load_accounts() -> list[AccountConfig]:
         if hit and time.monotonic() - hit[0] < ACCOUNTS_CACHE_SECONDS:
             return list(hit[1])
     accounts = list_stored_accounts()
+    for acc in accounts:
+        register_key_label(acc.api_key, acc.name)
     with _cache_lock:
         _ACCOUNTS_CACHE[scope] = (time.monotonic(), accounts)
     return list(accounts)
@@ -367,11 +371,52 @@ def _warmer_loop() -> None:
         time.sleep(30)
 
 
+def _flush_usage() -> None:
+    rows: dict[tuple[str, str, str, str], int] = {}
+    for ts, path, purpose, plant in drain_pending_calls():
+        day = datetime.fromtimestamp(ts, SOLAR_TIMEZONE).date().isoformat()
+        key = (day, plant, purpose, path.rsplit("/", 1)[-1])
+        rows[key] = rows.get(key, 0) + 1
+    add_foxess_usage(rows)
+
+
+def _usage_flush_loop() -> None:
+    while True:
+        time.sleep(60)
+        try:
+            _flush_usage()
+        except Exception:  # noqa: BLE001
+            logging.getLogger("uvicorn.error").exception("usage flush failed")
+
+
+@app.get("/api/usage")
+def get_foxess_usage_report(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]:
+    """FoxESS calls made by this server, per day, split by why they were made and per plant."""
+    _flush_usage()
+    since = (datetime.now(SOLAR_TIMEZONE).date() - timedelta(days=days - 1)).isoformat()
+    rows = get_foxess_usage(since)
+    per_day: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        d = per_day.setdefault(r["day"], {"day": r["day"], "total": 0, "byPurpose": {}, "byPlant": {}})
+        d["total"] += r["n"]
+        d["byPurpose"][r["purpose"]] = d["byPurpose"].get(r["purpose"], 0) + r["n"]
+        d["byPlant"][r["plant"]] = d["byPlant"].get(r["plant"], 0) + r["n"]
+    return {
+        "days": sorted(per_day.values(), key=lambda x: x["day"], reverse=True),
+        "meaning": {
+            "today-live": "Today's readings. These change until the day ends, so they are the calls that should keep happening.",
+            "past-day": "A finished day or report fetched once and then stored. Should fall to zero once the data is stored.",
+            "metadata": "Device list, plant details and quota. Kept in memory for up to an hour.",
+        },
+    }
+
+
 @app.on_event("startup")
 def _start_warmer() -> None:
     # On Render (it sets RENDER) or when asked for with SOLAR_WARMER=1; never inside tests, which start the app with a cleared environment.
     if os.environ.get("SOLAR_WARMER") == "1" or (os.environ.get("RENDER") and os.environ.get("SOLAR_WARMER") != "0"):
         Thread(target=_warmer_loop, daemon=True, name="cache-warmer").start()
+        Thread(target=_usage_flush_loop, daemon=True, name="usage-flush").start()
 
 
 def _clear_cache() -> None:
@@ -1463,7 +1508,8 @@ def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: li
             missing.append(v)
     if missing:
         client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
-        res = client.get_history_data(sn=sn, variables=missing, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
+        with foxess_purpose("past-day" if finished else "today-live"):
+            res = client.get_history_data(sn=sn, variables=missing, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
         got = {s.get("variable"): s for item in (res if isinstance(res, list) else []) for s in item.get("datas", [])}
         fresh = {v: got.get(v) or {"variable": v, "unit": "", "name": v, "data": []} for v in missing}
         out.update(fresh)
@@ -1525,7 +1571,8 @@ def _report_raw(acc: AccountConfig, sn: str, dimension: str, year: int, month: i
     if hit and (hit[1] >= final or time.time() - hit[1] < running_fresh):
         return hit[0]["res"]
     client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
-    res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
+    with foxess_purpose("past-day" if time.time() >= final else "today-live"):
+        res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
     put_history_day(sn, store_key, {var: {"variable": var, "res": res}})
     return res
 
@@ -1537,7 +1584,8 @@ def _fault_history_raw(acc: AccountConfig, sn: str, day_iso: str) -> Any:
     hit = get_history_day(sn, day_iso, ["faults"]).get("faults") if finished else None
     if hit and hit[1] >= final_ts:
         return hit[0]["raw"]
-    raw = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url).get_fault_history(sn, day_iso)
+    with foxess_purpose("past-day" if finished else "today-live"):
+        raw = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url).get_fault_history(sn, day_iso)
     if finished:
         put_history_day(sn, day_iso, {"faults": {"variable": "faults", "raw": raw}})
     return raw

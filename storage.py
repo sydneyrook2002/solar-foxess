@@ -547,6 +547,17 @@ def _initialize_storage() -> None:
                 PRIMARY KEY (device_sn, day, variable)
             )
         """)
+        # How many FoxESS calls were made, per day, plant, purpose and endpoint, so the real spend can be followed over time.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS foxess_usage (
+                day TEXT NOT NULL,
+                plant TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                n INTEGER NOT NULL,
+                PRIMARY KEY (day, plant, purpose, endpoint)
+            )
+        """)
         if mode == "sqlite":
             conn.commit()
 
@@ -1905,5 +1916,39 @@ def list_workspace_ids() -> list[str]:
             cur = conn.cursor()
             cur.execute("SELECT DISTINCT workspace_id FROM accounts")
             return [r["workspace_id"] if isinstance(r, dict) or hasattr(r, "keys") else r[0] for r in cur.fetchall()]
+    except Exception:
+        return []
+
+
+def add_foxess_usage(rows: dict[tuple[str, str, str, str], int]) -> None:
+    """Add counts to the day, plant, purpose and endpoint they belong to."""
+    if not rows:
+        return
+    try:
+        init_storage()
+        mode = get_storage_mode()
+        ph = _placeholder(mode)
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            for (day, plant, purpose, endpoint), n in rows.items():
+                cur.execute(
+                    f"INSERT INTO foxess_usage (day, plant, purpose, endpoint, n) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}) "
+                    f"ON CONFLICT (day, plant, purpose, endpoint) DO UPDATE SET n = foxess_usage.n + excluded.n",
+                    (day, plant, purpose, endpoint, n),
+                )
+            if mode == "sqlite":
+                conn.commit()
+    except Exception:
+        pass
+
+
+def get_foxess_usage(since_day: str) -> list[dict[str, Any]]:
+    try:
+        init_storage()
+        ph = _placeholder(get_storage_mode())
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT day, plant, purpose, endpoint, n FROM foxess_usage WHERE day >= {ph} ORDER BY day DESC", (since_day,))
+            return [dict(r) if not isinstance(r, dict) else r for r in cur.fetchall()]
     except Exception:
         return []
