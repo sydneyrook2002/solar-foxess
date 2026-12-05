@@ -26,7 +26,9 @@ function pearsonR(xs, ys) {
 }
 
 export async function resolveWeatherWithFallback(serverWeather) {
-  if (!serverWeather || serverWeather.available) return serverWeather;
+  // A server copy marked stale (the server's Open-Meteo allowance is spent) is also worth replacing: this browser asks from
+  // its own connection. If that fails too, the stale copy stays and the page says so.
+  if (!serverWeather || (serverWeather.available && !serverWeather.stale)) return serverWeather;
 
   const profile = serverWeather.siteProfile || {};
   let lat = profile.latitude ?? serverWeather.fallbackLat;

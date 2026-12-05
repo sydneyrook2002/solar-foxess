@@ -1553,6 +1553,20 @@ def get_account_weather(
             summary["stale"] = True
             summary["asOf"] = weather_data.get("asOf")
             summary["error"] = wx_err
+            # What the browser needs to fetch fresh sunlight itself (from your own connection) and rebuild the day.
+            basics = summarize_single_plant_weather(
+                history_series, None, dc_kwp, site_meta=acc.site_meta, array_spec=acc.array_spec,
+                begin_ms=begin_ms, end_ms=end_ms,
+                today_generation_kwh=today_gen if begin_dt.date() == end_dt.date() == datetime.now(SOLAR_TIMEZONE).date() else None,
+            ) or {}
+            summary.update({
+                "hourlyActualKw": basics.get("hourlyActualKw") or {},
+                "startDate": begin_dt.date().isoformat(),
+                "endDate": end_dt.date().isoformat(),
+                "endHourIso": f"{end_dt.strftime('%Y-%m-%d %H')}:00",
+                "fallbackLat": lat,
+                "fallbackLon": lon,
+            })
             return summary
         return _set_cached(cache_key, summary)
     return {
