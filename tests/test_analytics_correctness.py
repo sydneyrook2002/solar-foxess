@@ -54,11 +54,11 @@ class Interpolation(unittest.TestCase):
         self.assertIsNone(a._interp_irrad_at(pts, 3_600_001))
         self.assertIsNone(a._interp_irrad_at([(0, 1.0)], 0))
 
-    def test_hourly_values_are_centred_half_an_hour_before_the_label(self):
+    def test_hourly_values_are_centred_before_the_label_then_moved_by_the_measured_lag(self):
         wx = {"hours": [{"isoHour": "2026-11-10 10:00", "ghiWm2": 400.0, "gtiWm2": 400.0}]}
         (ts, value), = a._build_wx_interp_points(wx, True)
         label = int(datetime(2026, 11, 10, 10, 0, tzinfo=a.SOLAR_TIMEZONE).timestamp() * 1000)
-        self.assertEqual(ts, label - 1_800_000)
+        self.assertEqual(ts, label - 1_800_000 + a.MODEL_LAG_MS)
         self.assertEqual(value, 400.0)
 
 

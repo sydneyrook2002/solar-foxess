@@ -1,0 +1,35 @@
+// How far to trust this plant's verdicts. It is a plain count of what the plant has: details that are verified and
+// enough sunny days to know its own best output. More data raises it on its own; the steps say what would raise it now.
+const DAY_FLOOR_CUF = 0.17;
+
+export function clearDayCount(series = [], kwp) {
+  const days = series.filter((r) => !r.partial && r.kwh > 0).map((r) => r.kwh);
+  if (!days.length || !(kwp > 0)) return { clear: 0, days: days.length };
+  const best = Math.max(...days);
+  const cutoff = Math.max(DAY_FLOOR_CUF * kwp * 24, 0.88 * best);
+  return { clear: days.filter((k) => k >= cutoff).length, days: days.length };
+}
+
+export function plantConfidence({ account = {}, weather, series = [] }) {
+  const meta = account.siteMeta || {};
+  const kwp = Number(account.dcCapacityKwp) || 0;
+  const { clear, days } = clearDayCount(series, kwp);
+  const fromOthers = account.siteSource === 'community' || account.dcSource === 'community';
+  const hasSize = kwp > 0;
+  const hasPlace = meta.latitude != null && meta.longitude != null;
+  const hasAim = meta.facingDeg != null && meta.tiltDeg != null;
+  const sunlight = !!weather?.available;
+  const steps = [];
+  if (!hasSize) steps.push('enter the panel size');
+  if (!hasPlace) steps.push('pin the location');
+  if (hasPlace && !hasAim) steps.push('set the direction and tilt');
+  if (fromOthers) steps.push("get the owner to confirm the plant's details");
+  if (hasSize && clear < 6) steps.push(`wait for more sunny days (${clear} so far, 6 make it solid)`);
+  if (hasPlace && !sunlight) steps.push('sunlight data has not arrived');
+  let level = 'fair';
+  if (!hasSize || !hasPlace || clear < 3) level = 'early';
+  else if (!fromOthers && hasAim && sunlight && clear >= 6) level = 'solid';
+  const label = { early: 'Early read', fair: 'Fair confidence', solid: 'Solid confidence' }[level];
+  const basis = hasSize ? `${clear} sunny day${clear === 1 ? '' : 's'} of ${days} seen` : 'panel size not set';
+  return { level, label, basis, steps, clear, days };
+}

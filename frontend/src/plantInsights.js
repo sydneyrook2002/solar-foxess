@@ -75,11 +75,15 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     const raw = (pacing.todayKwh / pacing.yesterdayKwh - 1) * 100;
     const weatherEffect = (pacing.todayExpected / pacing.yesterdayExpected - 1) * 100;
     const adjusted = ((pacing.todayKwh / pacing.todayExpected) / (pacing.yesterdayKwh / pacing.yesterdayExpected) - 1) * 100;
-    const tone = adjusted > -5 ? 'good' : adjusted > -12 ? 'watch' : 'issue';
+    // Under heavy overcast the satellite sunlight estimate is at its least certain (easily 20% off for a few hours),
+    // so a gap against the day before is not proof of a fault. Cap it at 'watch' there.
+    const overcast = Math.max(Number(weather?.meanCloudPct) || 0, Number(previousWeather?.meanCloudPct) || 0) >= 85;
+    // Not reliable under heavy overcast: say so instead of raising an alarm or a false all-clear.
+    const tone = overcast && adjusted <= -5 ? 'info' : adjusted > -5 ? 'good' : adjusted > -12 ? 'watch' : 'issue';
     out.push({
       key: 'yesterday', tone, rank: tone === 'issue' ? 1 : 4,
-      title: Math.abs(adjusted) < 3 ? 'Same efficiency as the day before' : adjusted > 0 ? `${pct(adjusted)} more efficient than the day before` : `${pct(-adjusted)} less efficient than the day before`,
-      body: `Same hours of the day: ${raw >= 0 ? '+' : ''}${pct(raw)} energy, but the sky was ${weatherEffect >= 0 ? pct(weatherEffect) + ' brighter' : pct(-weatherEffect) + ' dimmer'}. The weather-adjusted change is the real one.`,
+      title: overcast && adjusted <= -5 ? 'Day-before comparison is not reliable when the sunlight service reports heavy cloud' : Math.abs(adjusted) < 3 ? 'Same efficiency as the day before' : adjusted > 0 ? `${pct(adjusted)} more efficient than the day before` : `${pct(-adjusted)} less efficient than the day before`,
+      body: `Same hours of the day: ${raw >= 0 ? '+' : ''}${pct(raw)} energy, but the sky was ${weatherEffect >= 0 ? pct(weatherEffect) + ' brighter' : pct(-weatherEffect) + ' dimmer'}. The weather-adjusted change is the real one.${overcast && adjusted <= -5 ? ' Heavy cloud makes the sunlight estimate less certain, so treat this as a pointer, not proof.' : ''}`,
       learn: {
         what: 'Comparing two days kWh against kWh is unfair because sunshine changes. This compares the exact same clock hours on both days and then divides out how much sun each day had.',
         why: adjusted >= -5 ? 'The plant converted sunlight into power as well as it did the day before.' : 'The plant turned the same sunlight into noticeably less power than the day before. That points at the plant, not the weather.',
@@ -253,10 +257,11 @@ const f2 = (v) => (v == null ? '–' : Number(v).toFixed(2));
 export function verdict(insights, diagnosis = []) {
   // The header must agree with the 'Where to look' card, so the electrical diagnosis counts too.
   const dTone = (diagnosis || []).some((d) => d.tone === 'issue') ? 'issue' : (diagnosis || []).some((d) => d.tone === 'watch') ? 'watch' : null;
-  if (dTone === 'issue') return { tone: 'issue', text: 'Needs attention' };
+  const why = (tone) => (diagnosis || []).find((d) => d.tone === tone)?.title || insights.find((i) => i.tone === tone)?.title || null;
+  if (dTone === 'issue') return { tone: 'issue', text: 'Needs attention', reason: why('issue') };
   // Nothing to judge is not the same as running well.
   if (!insights.some((i) => ['good', 'watch', 'issue'].includes(i.tone))) return { tone: 'info', text: 'Not enough data yet' };
-  if (insights.some((i) => i.tone === 'issue')) return { tone: 'issue', text: 'Needs attention' };
-  if (dTone === 'watch' || insights.some((i) => i.tone === 'watch')) return { tone: 'watch', text: 'Worth a look' };
+  if (insights.some((i) => i.tone === 'issue')) return { tone: 'issue', text: 'Needs attention', reason: why('issue') };
+  if (dTone === 'watch' || insights.some((i) => i.tone === 'watch')) return { tone: 'watch', text: 'Worth a look', reason: why('watch') };
   return { tone: 'good', text: 'Running well' };
 }

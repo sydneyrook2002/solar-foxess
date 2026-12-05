@@ -79,3 +79,24 @@ test('data quality sees a gap', () => {
   const q = dataQuality(rows, now - 6 * 3_600_000, now - 5 * 3_600_000, now + 3_600_000, null);
   assert.ok(q.gapMin >= 55 && q.coverage < 0.9);
 });
+
+import { plantConfidence } from '../src/confidence.js';
+const sunny = (n, kwh = 19) => Array.from({ length: n }, (_, i) => ({ date: `2026-11-${String(i + 1).padStart(2, '0')}`, kwh }));
+const verified = { dcCapacityKwp: 3.66, siteSource: 'owner', dcSource: 'owner', siteMeta: { latitude: 11.6, longitude: 78, facingDeg: 213, tiltDeg: 15 } };
+test('confidence is early without size, location or three sunny days', () => {
+  assert.equal(plantConfidence({ account: { siteMeta: {} }, weather: { available: true }, series: sunny(10) }).level, 'early');
+  assert.equal(plantConfidence({ account: verified, weather: { available: true }, series: sunny(2) }).level, 'early');
+});
+test('confidence rises to solid with verified details, sunlight and six sunny days', () => {
+  assert.equal(plantConfidence({ account: verified, weather: { available: true }, series: sunny(4) }).level, 'fair');
+  assert.equal(plantConfidence({ account: verified, weather: { available: true }, series: sunny(6) }).level, 'solid');
+});
+test('details from other users cap confidence at fair and say what to do', () => {
+  const c = plantConfidence({ account: { ...verified, siteSource: 'community' }, weather: { available: true }, series: sunny(8) });
+  assert.equal(c.level, 'fair');
+  assert.ok(c.steps.some((s) => /owner/.test(s)));
+});
+test('cloudy days do not count as sunny days', () => {
+  const mixed = [...sunny(2), ...Array.from({ length: 6 }, (_, i) => ({ date: `2026-10-0${i + 1}`, kwh: 8 }))];
+  assert.equal(plantConfidence({ account: verified, weather: { available: true }, series: mixed }).clear, 2);
+});

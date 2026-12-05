@@ -120,3 +120,39 @@ class MountingMetaTest(unittest.TestCase):
         self.assertEqual(storage.normalize_site_meta({"mounting": "flush"}), {"mounting": "flush"})
         self.assertEqual(storage.normalize_site_meta({"mounting": "Frame", "slopePreset": "medium"}).get("mounting"), "frame")
         self.assertIsNone(storage.normalize_site_meta({"mounting": "roof-top"}))
+
+
+class OwnerReviewTest(SharedDetailsTest):
+    """The owner sees what others suggested and can accept it (everyone then follows the owner) or dismiss it."""
+
+    def test_accept_and_dismiss(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b, c, d, e = self._ctx(root)
+            with a, b, c, d, e:
+                storage.init_storage()
+                self._setup(root, None)
+                self.assertIsNone(self._as("ownerws", lambda: storage.list_stored_accounts()[0]).suggestion)
+                self._as("viewerA", lambda: storage.contribute_plant_details("p1", site_meta={"tiltDeg": 12, "facingDeg": 200}, dc_capacity_kwp=3.9))
+                sug = self._as("ownerws", lambda: storage.list_stored_accounts()[0]).suggestion
+                self.assertEqual({f["key"] for f in sug["fields"]}, {"tiltDeg", "facingDeg", "facingCardinal", "dcCapacityKwp"})
+                # Viewers never see the owner's review prompt.
+                self.assertIsNone(self._as("viewerB", lambda: storage.list_stored_accounts()[0]).suggestion)
+                # Only the owner can answer.
+                self.assertFalse(self._as("viewerA", lambda: storage.resolve_community_suggestion("p1", "accept")))
+                self.assertTrue(self._as("ownerws", lambda: storage.resolve_community_suggestion("p1", "accept")))
+                acc = self._as("ownerws", lambda: storage.list_stored_accounts()[0])
+                self.assertIsNone(acc.suggestion)
+                self.assertEqual((acc.dc_capacity_kwp, acc.dc_source, acc.site_source), (3.9, "owner", "owner"))
+
+    def test_dismiss_discards_the_suggestion(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b, c, d, e = self._ctx(root)
+            with a, b, c, d, e:
+                storage.init_storage()
+                self._setup(root, None)
+                self._as("viewerA", lambda: storage.contribute_plant_details("p1", site_meta={"tiltDeg": 12}, dc_capacity_kwp=3.9))
+                self.assertTrue(self._as("ownerws", lambda: storage.resolve_community_suggestion("p1", "dismiss")))
+                for ws in ("ownerws", "viewerB"):
+                    acc = self._as(ws, lambda: storage.list_stored_accounts()[0])
+                    self.assertIsNone(acc.suggestion)
+                    self.assertIsNone(acc.dc_capacity_kwp)

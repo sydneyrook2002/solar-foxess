@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
-import { Check, MapPin, RotateCcw, RotateCw, Search, X } from 'lucide-react';
+import { Check, FlipVertical2, MapPin, Ruler, RotateCcw, RotateCw, Search, X } from 'lucide-react';
 import { resolveLocation } from '../api';
 
 maplibregl.setWorkerUrl(workerUrl);
@@ -32,6 +32,14 @@ const norm = (d) => ((Math.round(d) % 360) + 360) % 360;
 export const cardinal8 = (d) => ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.floor((norm(d) + 22.5) / 45) % 8];
 const name16 = (d) => NAMES[Math.floor((norm(d) + 11.25) / 22.5) % 16];
 const round6 = (n) => Number(Number(n).toFixed(6));
+// Compass direction (0-360) of the straight line from a to b.
+const azimuth = (a, b) => {
+  const r = Math.PI / 180;
+  const dl = (b.lon - a.lon) * r;
+  const y = Math.sin(dl) * Math.cos(b.lat * r);
+  const x = Math.cos(a.lat * r) * Math.sin(b.lat * r) - Math.sin(a.lat * r) * Math.cos(b.lat * r) * Math.cos(dl);
+  return (Math.atan2(y, x) / r + 360) % 360;
+};
 const metres = (a, b) => Math.hypot((a.lat - b.lat) * 111_320, (a.lon - b.lon) * 111_320 * Math.cos((a.lat * Math.PI) / 180));
 
 export default function SiteMap({ latitude, longitude, locationLabel, initialFacing, initialMounting, onApply, onClose }) {
@@ -39,6 +47,11 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
   const mapRef = useRef(null);
   // The point the link (or the saved pin) named. Moving the arrow away from it makes the arrow's spot the location.
   const anchor = useRef(null);
+  const edgeMode = useRef(false);
+  const edgePts = useRef([]);
+  const edgeMarks = useRef([]);
+  const [picking, setPicking] = useState(false);
+  const [edgeHint, setEdgeHint] = useState('');
   const hasPin = Number.isFinite(Number(latitude)) && Number.isFinite(Number(longitude));
   const start = hasPin ? [Number(latitude), Number(longitude)] : DEFAULT_CENTER;
   const [bearing, setBearing] = useState(initialFacing != null ? norm(Number(initialFacing) + 180) : 0);
@@ -73,12 +86,31 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
       setPos(here);
       if (anchor.current && metres(here, anchor.current) > 25) { setLabel(''); setPinned(true); }
     });
+    // Align to a roof edge: tap two points along the ridge or eave and the map turns until that edge runs left to right.
+    map.on('click', (e) => {
+      if (!edgeMode.current) return;
+      const pt = { lat: e.lngLat.lat, lon: e.lngLat.lng };
+      const el = document.createElement('div');
+      el.className = 'rdm-dot';
+      edgeMarks.current.push(new maplibregl.Marker({ element: el }).setLngLat([pt.lon, pt.lat]).addTo(map));
+      edgePts.current.push(pt);
+      if (edgePts.current.length === 1) { setEdgeHint('Now tap a second point further along the same edge.'); return; }
+      const [a, b] = edgePts.current;
+      const next = (azimuth(a, b) + 90) % 360;
+      edgeMode.current = false; setPicking(false); edgePts.current = [];
+      setEdgeHint('Turned so the edge runs left to right. If the high side of the roof is at the bottom, press Flip.');
+      const nb = norm(next); setBearing(nb); setFacingSet(true); map.setBearing(nb);
+    });
     mapRef.current = map;
-    return () => { map.remove(); mapRef.current = null; };
+    return () => { edgeMarks.current.forEach((m) => m.remove()); map.remove(); mapRef.current = null; };
     // The map is created once; later changes are pushed in by the handlers below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const startEdge = () => {
+    edgeMarks.current.forEach((m) => m.remove()); edgeMarks.current = []; edgePts.current = [];
+    edgeMode.current = true; setPicking(true); setEdgeHint('Tap one end of a roof edge (the ridge or the lower edge).');
+  };
   const turn = (next) => { const b = norm(next); setBearing(b); setFacingSet(true); mapRef.current?.setBearing(b); };
 
   const find = async (e) => {
@@ -100,11 +132,13 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
   };
 
   const apply = () => {
-    const out = {
+    // Only save a location when one was given (a link, a saved pin, or the map was moved). Turning the map alone must not
+    // store the starting view as this plant's address.
+    const out = pinned ? {
       latitude: pos.lat,
       longitude: pos.lon,
       locationLabel: label || `Pinned (${pos.lat.toFixed(4)}, ${pos.lon.toFixed(4)})`,
-    };
+    } : {};
     if (facingSet) { out.facingDeg = facing; out.facingCardinal = cardinal8(facing); }
     if (mounting) out.mounting = mounting;
     onApply(out);
@@ -123,6 +157,8 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
       {err && <p className="rdm-err" role="alert">{err}</p>}
       <div className="rdm-stage">
         <div ref={box} className="rdm-map" />
+        <div className="rdm-guide" aria-hidden="true" />
+        <div className="rdm-guide rdm-guide-v" aria-hidden="true" />
         <div className="rdm-top" aria-hidden="true">HIGH EDGE ↑</div>
         <svg className="rdm-arrow" viewBox="0 0 60 130" aria-hidden="true">
           <line x1="30" y1="14" x2="30" y2="104" stroke="#fff" strokeWidth="5" strokeLinecap="round" />
@@ -144,6 +180,11 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
           <input type="range" min="0" max="359" step="1" value={bearing} onChange={(e) => turn(Number(e.target.value))} aria-label="Map rotation" />
           <button type="button" onClick={() => turn(bearing + 1)} aria-label="Turn right 1 degree">1° <RotateCw size={15} /></button>
         </div>
+        <div className="rdm-row">
+          <button type="button" onClick={startEdge} aria-pressed={picking}><Ruler size={15} aria-hidden="true" /> {picking ? 'Tap two points on the edge' : 'Align to a roof edge'}</button>
+          <button type="button" onClick={() => turn(bearing + 180)}><FlipVertical2 size={15} aria-hidden="true" /> Flip</button>
+        </div>
+        {edgeHint && <p className="rdm-hint" role="status">{edgeHint}</p>}
         <div className="rdm-mount" role="group" aria-label="How the panels are mounted">
           <button type="button" aria-pressed={mounting === 'flush'} onClick={() => setMounting('flush')}>Laid on the roof sheets</button>
           <button type="button" aria-pressed={mounting === 'frame'} onClick={() => setMounting('frame')}>On a frame</button>

@@ -67,6 +67,8 @@ class StoredAccount:
     # Where the shown details came from: 'owner', 'community' (another user), 'mine' (private to this user) or None.
     site_source: str | None = None
     dc_source: str | None = None
+    # For the owner only: details other users suggested that differ from the owner's own and are not yet reviewed.
+    suggestion: dict[str, Any] | None = None
 
     @property
     def can_edit(self) -> bool:
@@ -357,7 +359,7 @@ def _initialize_storage() -> None:
         # Details any linked user may contribute for a plant nobody (or not the owner) has described. The owner's own
         # fields always win; these only fill gaps and are labelled as unverified.
         for col, typ in (("community_site_meta", "TEXT"), ("community_dc", "DOUBLE PRECISION" if mode == "postgres" else "REAL"),
-                         ("community_by", "TEXT"), ("community_at", "TEXT")):
+                         ("community_by", "TEXT"), ("community_at", "TEXT"), ("community_reviewed_at", "TEXT")):
             if mode == "postgres":
                 cur.execute(f"ALTER TABLE accounts ADD COLUMN IF NOT EXISTS {col} {typ}")
             else:
@@ -456,6 +458,17 @@ def _initialize_storage() -> None:
                 cache_key TEXT PRIMARY KEY,
                 payload TEXT NOT NULL,
                 fetched_at BIGINT NOT NULL
+            )
+        """)
+        # Finished days of inverter readings, kept as they came from FoxESS so a day is only ever fetched once.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS device_history (
+                device_sn TEXT NOT NULL,
+                day TEXT NOT NULL,
+                variable TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                fetched_at BIGINT NOT NULL,
+                PRIMARY KEY (device_sn, day, variable)
             )
         """)
         if mode == "sqlite":
@@ -724,6 +737,67 @@ def _sync_missing_owner_links(cur, mode: str, scope: str) -> None:
         )
 
 
+def _same_value(a: Any, b: Any) -> bool:
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return abs(float(a) - float(b)) < 1e-4
+    return a == b
+
+
+def _community_suggestion(r: Any) -> dict[str, Any] | None:
+    """What other users described for a plant this user owns, where it differs from the owner's own record.
+
+    Nothing is shown once the owner has reviewed it (accepted, edited to match, or dismissed) unless someone newer changes it."""
+    c_meta = normalize_site_meta(r["community_site_meta"]) or {}
+    c_dc = r["community_dc"]
+    if not c_meta and not c_dc:
+        return None
+    at, reviewed = r["community_at"], r["community_reviewed_at"]
+    if reviewed and (not at or at <= reviewed):
+        return None
+    own = normalize_site_meta(r["site_meta"]) or {}
+    fields: list[dict[str, Any]] = []
+    for key, value in c_meta.items():
+        if not _same_value(own.get(key), value):
+            fields.append({"key": key, "mine": own.get(key), "suggested": value})
+    if c_dc and not (r["dc_capacity_kwp"] and _same_value(float(r["dc_capacity_kwp"]), float(c_dc))):
+        fields.append({"key": "dcCapacityKwp", "mine": r["dc_capacity_kwp"] or None, "suggested": c_dc})
+    return {"at": at, "fields": fields} if fields else None
+
+
+def resolve_community_suggestion(account_id: str, action: str) -> bool:
+    """The owner answers what others suggested. 'accept' makes the suggestion the owner's own record (so everyone who
+    compares this plant now follows it); 'dismiss' throws the suggestion away. Returns False if the plant is not this user's."""
+    init_storage()
+    mode = get_storage_mode()
+    ph = _placeholder(mode)
+    scope = workspace_id.get()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with closing(_connect()) as conn:
+        cur = conn.cursor()
+        cur.execute(
+            f"SELECT site_meta, dc_capacity_kwp, community_site_meta, community_dc FROM accounts WHERE id = {ph} AND workspace_id = {ph}",
+            (account_id, scope),
+        )
+        row = cur.fetchone()
+        if not row:
+            return False
+        if action == "accept":
+            own = normalize_site_meta(row["site_meta"]) or {}
+            merged = {**own, **(normalize_site_meta(row["community_site_meta"]) or {})}
+            dc = row["community_dc"] or row["dc_capacity_kwp"]
+            cur.execute(
+                f"UPDATE accounts SET site_meta = {ph}, dc_capacity_kwp = {ph}, community_reviewed_at = {ph} WHERE id = {ph}",
+                (json.dumps(merged, separators=(",", ":")) if merged else None, dc, now_iso, account_id),
+            )
+        else:
+            cur.execute(
+                f"UPDATE accounts SET community_site_meta = NULL, community_dc = NULL, community_by = NULL, community_reviewed_at = {ph} WHERE id = {ph}",
+                (now_iso, account_id),
+            )
+        conn.commit()
+    return True
+
+
 def list_stored_accounts() -> list[StoredAccount]:
     init_storage()
     mode = get_storage_mode()
@@ -739,7 +813,7 @@ def list_stored_accounts() -> list[StoredAccount]:
                    a.array_spec, a.site_meta, a.workspace_id AS owner_workspace_id, a.primary_sn,
                    l.role AS link_role, l.alias_name, l.is_primary, l.sort_order AS link_order,
                    l.site_meta_override, l.dc_override,
-                   a.community_site_meta, a.community_dc
+                   a.community_site_meta, a.community_dc, a.community_at, a.community_reviewed_at
             FROM accounts a
             JOIN user_plant_links l ON l.account_id = a.id
             WHERE l.workspace_id = {ph}
@@ -768,6 +842,7 @@ def list_stored_accounts() -> list[StoredAccount]:
             return meta, dc, site_src, dc_src
 
         details = {r["id"]: _details(r) for r in rows}
+        suggestions = {r["id"]: _community_suggestion(r) if r["owner_workspace_id"] == scope else None for r in rows}
         return [
             StoredAccount(
                 id=r["id"],
@@ -780,6 +855,7 @@ def list_stored_accounts() -> list[StoredAccount]:
                 site_meta=details[r["id"]][0],
                 site_source=details[r["id"]][2],
                 dc_source=details[r["id"]][3],
+                suggestion=suggestions[r["id"]],
                 owner_workspace_id=r["owner_workspace_id"],
                 primary_sn=r["primary_sn"],
                 access_role="owner" if r["owner_workspace_id"] == scope else (r["link_role"] or "viewer"),
@@ -1639,6 +1715,65 @@ def put_weather_cache(cache_key: str, payload: dict[str, Any]) -> None:
                 f"INSERT INTO weather_cache (cache_key, payload, fetched_at) VALUES ({ph}, {ph}, {ph})",
                 (cache_key, json.dumps(payload), int(time.time())),
             )
+            if mode == "sqlite":
+                conn.commit()
+    except Exception:
+        pass
+
+
+# ---- Finished days of inverter readings, so each past day is fetched from FoxESS once and then read from here ----
+def _pack_series(series: dict[str, Any]) -> str:
+    import base64
+    import zlib
+    return base64.b64encode(zlib.compress(json.dumps(series, separators=(",", ":")).encode("utf8"), 6)).decode("ascii")
+
+
+def _unpack_series(text: str) -> dict[str, Any]:
+    import base64
+    import zlib
+    return json.loads(zlib.decompress(base64.b64decode(text)).decode("utf8"))
+
+
+def get_history_day(device_sn: str, day: str, variables: list[str]) -> dict[str, tuple[dict[str, Any], int]]:
+    """variable -> (series, fetched_at epoch seconds) for the variables stored for this device and day."""
+    if not variables:
+        return {}
+    try:
+        init_storage()
+        ph = _placeholder(get_storage_mode())
+        marks = ",".join([ph] * len(variables))
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT variable, payload, fetched_at FROM device_history WHERE device_sn = {ph} AND day = {ph} AND variable IN ({marks})",
+                (device_sn, day, *variables),
+            )
+            rows = cur.fetchall()
+        return {r["variable"]: (_unpack_series(r["payload"]), int(r["fetched_at"])) for r in rows}
+    except Exception:
+        return {}
+
+
+def put_history_day(device_sn: str, day: str, series_by_variable: dict[str, dict[str, Any]]) -> None:
+    """Keep every variable FoxESS returned for this day (an empty series too, so a quiet variable is not asked for again)."""
+    if not series_by_variable:
+        return
+    try:
+        init_storage()
+        mode = get_storage_mode()
+        ph = _placeholder(mode)
+        now = int(time.time())
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            for variable, series in series_by_variable.items():
+                cur.execute(
+                    f"DELETE FROM device_history WHERE device_sn = {ph} AND day = {ph} AND variable = {ph}",
+                    (device_sn, day, variable),
+                )
+                cur.execute(
+                    f"INSERT INTO device_history (device_sn, day, variable, payload, fetched_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph})",
+                    (device_sn, day, variable, _pack_series(series), now),
+                )
             if mode == "sqlite":
                 conn.commit()
     except Exception:

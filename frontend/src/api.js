@@ -86,6 +86,11 @@ export function updateAccount(accountId, payload) {
   return jsonRequest(`/api/accounts/${encodeURIComponent(accountId)}`, 'PUT', payload);
 }
 
+// The plant's owner answers what other users suggested for it: 'accept' or 'dismiss'.
+export function answerSuggestion(accountId, action) {
+  return jsonRequest(`/api/accounts/${encodeURIComponent(accountId)}/suggestion`, 'POST', { action });
+}
+
 export function deleteAccount(accountId) {
   return fetchJson(`/api/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE' });
 }
@@ -207,6 +212,11 @@ export function getAccountWeather(accountId, opts = {}) {
   }
   if (opts.refresh) params.set('refresh', 'true');
   return fetchJson(`/api/accounts/${encodeURIComponent(accountId)}/weather?${params.toString()}`);
+}
+
+// The plant's own typical output curve on its clear days (best days by capacity utilisation factor).
+export function getClearBenchmark(accountId, sn, date) {
+  return fetchJson(`/api/accounts/${encodeURIComponent(accountId)}/devices/${encodeURIComponent(sn)}/clear-benchmark?date=${encodeURIComponent(date)}`);
 }
 
 export function getDeviceFaults(accountId, sn, day) {

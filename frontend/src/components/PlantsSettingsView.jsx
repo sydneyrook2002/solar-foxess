@@ -2,7 +2,8 @@ import { Fragment, useState } from 'react';
 import { Activity, CheckCircle2, KeyRound, LogIn, LogOut, MapPin, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2, TriangleAlert, Users, Zap } from 'lucide-react';
 import { Card } from './PlantDashboard';
 import './dashboard.css';
-import { createAccount, deleteAccount, loginWithFoxess, testAccountConnection, updateAccount } from '../api';
+import { answerSuggestion, createAccount, deleteAccount, loginWithFoxess, testAccountConnection, updateAccount } from '../api';
+import { distanceKm } from '../geo';
 import SiteSetupEditor, { buildArraySpecSummary } from './SiteSetupEditor';
 
 export default function PlantsSettingsView({ accounts, onDataChanged, session, onLogout }) {
@@ -118,6 +119,23 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
     }
   };
 
+  const SUGGESTION_LABEL = { latitude: 'Latitude', longitude: 'Longitude', facingDeg: 'Panels face', tiltDeg: 'Tilt', mounting: 'Mounting', dcCapacityKwp: 'Panel size', panelCount: 'Panel count', panelWatts: 'Panel watts' };
+  const SHOWN_SUGGESTION = ['latitude', 'longitude', 'facingDeg', 'tiltDeg', 'mounting', 'dcCapacityKwp', 'panelCount', 'panelWatts'];
+  const showValue = (key, v) => (v == null ? 'not set' : key === 'dcCapacityKwp' ? `${v} kWp` : key === 'facingDeg' ? `${Math.round(v)}°` : key === 'tiltDeg' ? `${Math.round(v)}°` : key === 'latitude' || key === 'longitude' ? Number(v).toFixed(5) : key === 'mounting' ? (v === 'flush' ? 'on the roof sheets' : 'on a frame') : String(v));
+  const [reviewing, setReviewing] = useState('');
+  const answer = async (acc, action) => {
+    setReviewing(acc.id); setPlantError('');
+    try {
+      await answerSuggestion(acc.id, action);
+      setPlantSuccess(action === 'accept' ? `Done. ${acc.name} now uses these details, and everyone comparing it sees them as yours.` : 'Suggestion dismissed.');
+      await onDataChanged(true);
+    } catch (err) {
+      setPlantError(err.message);
+    } finally {
+      setReviewing('');
+    }
+  };
+
   const startEdit = (acc) => {
     setEditingId(acc.id);
     setEditName(acc.name || '');
@@ -229,6 +247,30 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
           <p>
             {[acc.siteMeta?.locationLabel || acc.plant?.city, acc.dcCapacityKwp && `${acc.dcCapacityKwp} kWp`, `${devices.length} inverter${devices.length === 1 ? '' : 's'}`, acc.error ? 'connection unavailable' : devices.length ? `${online} online` : 'none found'].filter(Boolean).join(' · ')}
           </p>
+          {(() => {
+            const m = acc.siteMeta;
+            if (m?.latitude == null || m?.longitude == null) return <p className="pd-plant-loc">No location pinned yet.</p>;
+            const others = accounts.filter((o) => o.id !== acc.id && o.siteMeta?.latitude != null).map((o) => ({ n: o.name, km: distanceKm(acc, o) })).filter((o) => o.km != null).sort((a, b) => a.km - b.km);
+            const near = others[0];
+            const fmt = (km) => (km < 1 ? `${Math.max(1, Math.round(km * 1000))} m` : `${km.toFixed(km < 10 ? 1 : 0)} km`);
+            return (
+              <p className="pd-plant-loc"><MapPin size={12} aria-hidden="true" /> {Number(m.latitude).toFixed(5)}, {Number(m.longitude).toFixed(5)}{near ? ` · ${fmt(near.km)} from ${near.n}` : ''}
+                {near && near.km < 0.05 && <span className="pd-plant-gap"> · almost the same spot as {near.n}: check the pin is on this plant's roof</span>}
+              </p>
+            );
+          })()}
+          {owner && acc.suggestion?.fields?.some((f) => SHOWN_SUGGESTION.includes(f.key)) && (
+            <div className="pd-suggest" role="group" aria-label={`Details others suggested for ${acc.name}`}>
+              <strong>Someone comparing {acc.name} suggested different details</strong>
+              <ul>{acc.suggestion.fields.filter((f) => SHOWN_SUGGESTION.includes(f.key)).map((f) => <li key={f.key}><span>{SUGGESTION_LABEL[f.key]}</span> <s>{showValue(f.key, f.mine)}</s> → <b>{showValue(f.key, f.suggested)}</b></li>)}</ul>
+              <p className="pd-foot">If you accept, these become your plant's details for everyone comparing it. If you dismiss, they are thrown away.</p>
+              <div className="pd-actions">
+                <button type="button" className="pd-btn primary" disabled={reviewing === acc.id} onClick={() => answer(acc, 'accept')}>Use these</button>
+                <button type="button" className="pd-btn" disabled={reviewing === acc.id} onClick={() => answer(acc, 'dismiss')}>Keep mine</button>
+                <button type="button" className="pd-btn" onClick={() => startEdit(acc)}>Edit first</button>
+              </div>
+            </div>
+          )}
           {gaps.length > 0 && <p className="pd-plant-gap"><TriangleAlert size={13} aria-hidden="true" /> Add {gaps.join(', ')} for {owner ? 'sharper insights' : 'fairer comparisons'}</p>}
         </div>
         <div className="pd-plant-actions">

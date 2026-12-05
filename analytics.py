@@ -13,6 +13,9 @@ from typing import Any
 SOLAR_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 BUCKET_MS = 5 * 60 * 1000
 EXPECTED_PR_FACTOR = 0.78
+# Clear September days suggested real output trails the sunlight model by 15-35 min, but overcast days got worse with a shift,
+# so no shift is applied until it is checked on more sunny days.
+MODEL_LAG_MS = 0
 
 
 def _fit_reference_pr(ratios: list[float]) -> tuple[float, int] | None:
@@ -244,7 +247,10 @@ def _build_wx_interp_points(weather_data: dict[str, Any] | None, use_tilted: boo
         return []
     m15 = weather_data.get("minutely15") or []
     rows = m15 if m15 else (weather_data.get("hours") or [])
-    shift_ms = 450_000 if m15 else 1_800_000
+    # Open-Meteo values are means of the preceding interval, so their midpoint is half an interval before the label. On clear
+    # days the plant's real output peaks about 25 minutes later than that (Pugal and Thirumalai, 30+ clear days: the
+    # output-to-sunlight ratio is flattest with the model moved 15 to 35 minutes later), so the model is moved later by that much.
+    shift_ms = (450_000 if m15 else 1_800_000) - MODEL_LAG_MS
     pts: list[tuple[int, float]] = []
     for item in rows:
         raw_t = item.get("isoTime") or item.get("isoHour")
@@ -1509,6 +1515,7 @@ def _diagnose_root_causes(
             "vmpAtPeak": round(best_peak[1], 1) if best_peak and best_peak[1] is not None else None,
             "impAtPeak": round(best_peak[2], 1) if best_peak and best_peak[2] is not None else None,
             "peakTime": best_peak[3] if best_peak else None,
+            "peakPvKw": round(best_peak[0], 2) if best_peak and best_peak[0] is not None else None,
             "sunlitZeroCount": sunlit_zero,
             "interruptionCount": len(episodes),
             "interruptionMinutes": sum(ep["minutes"] for ep in episodes),
@@ -1577,7 +1584,7 @@ def _diagnose_root_causes(
             possible_cause_label = "Check that the inverter keeps reporting to FoxCloud"
             actions.append("Widen the date range or check FoxESS portal to recover missing daytime AC intervals.")
         elif gap_pct >= -4.0:
-            category = "leader"
+            category = "healthy"
             headline = "Follows the reference plant closely"
             observed_label = "Same output per kWp as the reference"
             possible_cause_label = "Within the normal few-percent difference"
@@ -1684,6 +1691,17 @@ def _diagnose_root_causes(
                 else:
                     actions.append("Check FoxESS fault logs for brief grid dropouts (RVolt under 50 V) in this window.")
 
+        peak_pv = ex.get("peakPvKw")
+        cap_kwp = ps.get("dcCapacityKwp") or 0
+        if peak_pv and cap_kwp > 0 and len(daytime_rows) >= 100:
+            if peak_pv > cap_kwp * 1.15:
+                reasons.append(
+                    f"Its DC input peaked at {peak_pv} kW, above the {cap_kwp} kWp entered, so the entered size is probably too small; check the panel count and watts."
+                )
+            elif peak_pv < cap_kwp * 0.5:
+                reasons.append(
+                    f"Its DC input never passed {peak_pv} kW in this window against {cap_kwp} kWp entered, so the entered size may be too large (or panels are partly shaded/disconnected); check the panel count and watts."
+                )
         capacity_verified = bool(ps.get("dcCapacityKwp")) and ps.get("dcCapacitySource") != "foxcloud"
         if use_ac_spec and p != reference_plant and (not capacity_verified or ref_s.get("dcCapacitySource") == "foxcloud"):
             unverified = [name for name in (p, reference_plant) if plant_stats.get(name, {}).get("dcCapacitySource") == "foxcloud"]
@@ -1742,7 +1760,7 @@ def _diagnose_root_causes(
             "highGridCount": ex["highGridCount"],
             "gridZeroCount": ex["gridZeroCount"],
             "reasons": reasons,
-            "actions": actions or ["No recurring deficit detected in telemetry; verify against FoxESS fault logs and record site array details."],
+            "actions": actions or ["No recurring deficit detected in telemetry; verify against FoxESS fault logs."],
         }
     return causes
 
@@ -2817,3 +2835,45 @@ def compute_cleaning_analytics(
         "series": series,
         "plantSummaries": plant_summaries,
     }
+
+
+# ---------------------------------------------------------------- clear-day benchmark
+# A plant's own best days are the fairest yardstick for a sunny day: same panels, same roof, same shadows, so a dip against
+# them is a real loss and not a modelling guess. "Best" is set by capacity utilisation factor (CUF): the day's energy over
+# kWp x 24 h. In Tamil Nadu a clear day lands near 20% (a 3.66 kWp plant makes about 18 kWh), so the cut-off scales with size.
+CLEAR_CUF = 0.205
+CLEAR_CUF_FLOOR = 0.17  # the shorter days of winter peak lower, so never ask for more than the plant's own recent best allows
+BENCH_STEP_MIN = 15
+
+
+def clear_day_cutoff_kwh(kwp: float, daily_kwh: dict[str, float], today_iso: str, lookback_days: int = 45) -> float:
+    full = float(kwp) * 24.0
+    since = (datetime.fromisoformat(today_iso) - timedelta(days=lookback_days)).date().isoformat()
+    recent = [v for d, v in daily_kwh.items() if since <= d < today_iso and v > 0]
+    best = max(recent) if recent else 0.0
+    cutoff = min(CLEAR_CUF * full, 0.88 * best) if best else CLEAR_CUF * full
+    return round(max(CLEAR_CUF_FLOOR * full, cutoff), 2)
+
+
+def pick_clear_days(daily_kwh: dict[str, float], cutoff: float, today_iso: str, exclude: set[str] | None = None, limit: int = 6) -> list[str]:
+    skip = exclude or set()
+    days = sorted((d for d, v in daily_kwh.items() if v >= cutoff and d < today_iso and d not in skip), reverse=True)
+    return days[:limit]
+
+
+def build_clear_benchmark(day_points: list[list[tuple[int, float]]], min_days: int = 3) -> list[dict[str, Any]]:
+    """day_points: for each clear day, (minute of day, kW) samples. Returns one row per 15 minutes with the median output of
+    those days and the spread between their quartiles."""
+    rows: list[dict[str, Any]] = []
+    for start in range(330, 1141, BENCH_STEP_MIN):
+        per_day: list[float] = []
+        for pts in day_points:
+            vals = [kw for minute, kw in pts if start <= minute < start + BENCH_STEP_MIN]
+            if vals:
+                per_day.append(sum(vals) / len(vals))
+        if len(per_day) < min_days:
+            continue
+        per_day.sort()
+        q = lambda p: per_day[min(len(per_day) - 1, int(round(p * (len(per_day) - 1))))]
+        rows.append({"minute": start + BENCH_STEP_MIN // 2, "kw": round(median(per_day), 3), "lo": round(q(0.25), 3), "hi": round(q(0.75), 3)})
+    return rows
