@@ -35,7 +35,7 @@ function dayRows(drops) {
   const rows = [];
   for (let m = 9 * 60; m < 16 * 60; m += 5) {
     const d = drops.find((x) => m >= x.at && m < x.at + 15);
-    rows.push({ timestamp: begin + m * 60_000, pvPower: 3.3, generationPower: d ? 0.8 : 3.1, pv1Volt: d ? d.v : 300, pv1Current: d ? 3 : 10, RVolt: d ? d.rv : d === undefined ? 250 : 250 });
+    rows.push({ timestamp: begin + m * 60_000, pvPower: 3.3, generationPower: d ? 0.8 : 3.1, pv1Volt: d ? d.v : 300, pv1Current: d ? 3 : 10, RVolt: d ? d.rv : 252 });
   }
   return { begin, rows };
 }

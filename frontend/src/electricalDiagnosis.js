@@ -33,7 +33,7 @@ function dips(rows, begin, gWarn, gMax = 253, minDrop = 0.7) {
       let cls = 'unknown';
       if (outage) cls = 'outage';
       else if (pts[i].generationPower < 0.05 && rv != null && rv > 180 && volt >= gMax - 2) cls = 'trip';
-      else if (haveDc && dV >= 0.03 && iDrop >= 0.3 && volt >= gWarn) cls = 'trim';
+      else if (haveDc && dV >= 0.03 && iDrop >= 0.3 && volt >= gMax - 2) cls = 'trim';
       else if (haveDc && dV < 0.03 && iDrop >= 0.3) cls = 'cloud';
       // Without DC readings the grid can only be suspected when the voltage is right at the limit.
       const linked = cls === 'trim' || cls === 'trip' || (cls === 'unknown' && volt >= gMax - 2);
@@ -160,7 +160,7 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     const limited = effHigh != null && effLow != null && effLow - effHigh > 0.015;
     grid = {
       // At the limit is a watch item; it becomes an issue when clearly over it or when output visibly falls in those moments.
-      tone: vmaxGrid >= gMax + 3 || (vmaxGrid >= gMax && limited) ? 'issue' : 'watch',
+      tone: vmaxGrid >= gMax + 3 || (vmaxGrid >= gMax && limited) ? 'issue' : vmaxGrid >= gMax || limited ? 'watch' : 'info',
       title: `Grid voltage reached ${Math.round(vmaxGrid)} V`,
       detail: `${high.length} readings were at or above ${gWarn} V (limit about ${gMax} V, nominal ${gNom} V). ${limited ? `Conversion fell from ${Math.round(effLow * 100)}% to ${Math.round(effHigh * 100)}% in those moments, so the inverter is likely trimming output. ` : effHigh != null && effLow != null ? 'Conversion did not visibly drop in those moments. ' : 'There is not enough data to tell whether output suffered. '}Across five plants over a week, conversion stayed within about half a point from 235 V to 265 V, so high voltage by itself does not make the inverter convert less. What it can do is trip the inverter (a Grid Over Voltage fault), and the trip level differs between inverters. High midday voltage is set mostly by the grid around you: if it starts tripping the inverter, report it to the electricity board.`,
     };
@@ -195,7 +195,7 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     const top = [...repeats].sort((a, b) => b.days - a.days || b.size - a.size)[0];
     shade = { tone: 'watch', title: `Repeating dip around ${hhmm(top.ts)}`, detail: `Output fell by ${r1(top.size, 1)} kW at about ${hhmm(top.ts)} on ${top.days} of the last ${haveHistory + 1} days. ${top.cls === 'cloud' ? 'The string voltage stayed flat while its current fell, which is lost sunlight, not the inverter backing off.' : 'The grid voltage was below the warning level just before, so grid trimming is unlikely.'} Clouds do not keep time, so look at the roof around then for a fixed shadow (tree, wall, tank, neighbour).` };
   } else if (haveHistory >= 2) {
-    shade = { tone: 'info', title: 'No repeating sudden dip', detail: `Sudden dips${todayDips.length ? ` (${todayDips.length} ${when})` : ''} that were not caused by the grid did not line up with the same time on every previous day, or there were so many that lining up could be luck. That is what passing clouds look like. A fixed shadow would repeat at the same time every day, and usually only one or two dips would.` };
+    shade = { tone: 'good', title: 'No repeating sudden dip', detail: `Sudden dips${todayDips.length ? ` (${todayDips.length} ${when})` : ''} that were not caused by the grid did not line up with the same time on every previous day, or there were so many that lining up could be luck. That is what passing clouds look like. A fixed shadow would repeat at the same time every day, and usually only one or two dips would.` };
   } else {
     shade = { tone: 'info', title: 'Need another day to check shading', detail: 'Shade shows up as the same dip at the same clock time on several days. At least two earlier days are needed to tell, and they are not loaded for this date.' };
   }
