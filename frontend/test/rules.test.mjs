@@ -100,3 +100,35 @@ test('cloudy days do not count as sunny days', () => {
   const mixed = [...sunny(2), ...Array.from({ length: 6 }, (_, i) => ({ date: `2026-10-0${i + 1}`, kwh: 8 }))];
   assert.equal(plantConfidence({ account: verified, weather: { available: true }, series: mixed }).clear, 2);
 });
+
+// ---- shade: a dip must repeat on every earlier day and not be explainable by luck
+const SHADE_IST = 19_800_000;
+const SHADE_DAY = 86_400_000;
+function shadeDay(begin, dipMinutes) {
+  const rows = [];
+  for (let m = 6 * 60; m <= 18 * 60 + 30; m += 5) {
+    const dipping = dipMinutes.some((d) => m >= d && m < d + 10);
+    rows.push({ timestamp: begin + m * 60_000, generationPower: dipping ? 0.7 : 3, pvPower: dipping ? 0.8 : 3.1, pv1Volt: 300, pv1Current: dipping ? 2.7 : 10.3, RVolt: 232, RFreq: 50 });
+  }
+  return rows;
+}
+const shadeFor = (perDay) => {
+  const begin = Date.parse('2026-12-05T00:00:00Z') - SHADE_IST;
+  const rows = [...shadeDay(begin - 2 * SHADE_DAY, perDay[0]), ...shadeDay(begin - SHADE_DAY, perDay[1]), ...shadeDay(begin, perDay[2])];
+  const out = diagnoseElectrical({ rows, begin, device: {}, account: { dcCapacityKwp: 3.66 }, weather: null, faults: [], profile: { gridWarn: 245, gridMax: 253 } });
+  return out.find((x) => x.area === 'Shading');
+};
+test('one dip at the same time on all three days is a repeating shade', () => {
+  const s = shadeFor([[13 * 60 + 40], [13 * 60 + 35], [13 * 60 + 42]]);
+  assert.match(s.title, /Repeating dip/);
+});
+test('many dips a day that happen to line up once are cloud, not shade', () => {
+  const s = shadeFor([[9 * 60, 10 * 60 + 40, 11 * 60 + 50, 13 * 60 + 15, 14 * 60 + 50, 16 * 60], [9 * 60 + 25, 10 * 60 + 5, 12 * 60 + 40, 13 * 60 + 41, 15 * 60 + 30, 16 * 60 + 40], [10 * 60 + 15, 11 * 60 + 45, 12 * 60 + 38, 13 * 60 + 40, 15 * 60 + 5]]);
+  assert.doesNotMatch(s.title, /Repeating dip/);
+});
+test('grid just over the limit with no lost output is a watch, clearly over is an issue', () => {
+  const begin = Date.parse('2026-12-05T00:00:00Z') - SHADE_IST;
+  const at = (v) => diagnoseElectrical({ rows: shadeDay(begin, []).map((r, i) => ({ ...r, RVolt: i % 6 === 0 ? v : 232 })), begin, device: {}, account: { dcCapacityKwp: 3.66 }, weather: null, faults: [], profile: { gridWarn: 245, gridMax: 253 } }).find((x) => x.area === 'Grid');
+  assert.equal(at(253.2).tone, 'watch');
+  assert.equal(at(257).tone, 'issue');
+});

@@ -195,6 +195,17 @@ const timeAxis = (t, begin) => {
   return { type: 'time', min: begin, max: begin + DAY, interval: 4 * 3_600_000, ...ax.x, axisLabel: { ...ax.x.axisLabel, formatter: (v) => hhmm(v) } };
 };
 
+// Time axis trimmed to the hours that have data (an hour of margin), so a daylight curve fills the width.
+const fitTimeAxis = (t, begin, stamps) => {
+  const base = timeAxis(t, begin);
+  const xs = (stamps || []).filter((x) => Number.isFinite(x));
+  if (xs.length < 3) return base;
+  const hr = 3_600_000;
+  const lo = Math.max(begin, Math.floor((Math.min(...xs) - hr) / hr) * hr);
+  const hi = Math.min(begin + DAY, Math.ceil((Math.max(...xs) + hr) / hr) * hr);
+  return { ...base, min: lo, max: hi, interval: (hi - lo) > 10 * hr ? 2 * hr : hr };
+};
+
 const zoom = (t, { slider = true } = {}) => [
   { type: 'inside', filterMode: 'none', zoomOnMouseWheel: true, moveOnMouseMove: true, moveOnMouseWheel: false },
   ...(slider ? [{ type: 'slider', height: 24, bottom: 2, borderColor: 'transparent', backgroundColor: `${t.line}55`, fillerColor: `${t.accent}33`, handleSize: 22, textStyle: { color: t.muted, fontSize: 10 }, brushSelect: false }] : []),
@@ -661,7 +672,7 @@ function PowerCard({ data, date, profile = {} }) {
           return {
             grid: { left: 38, right: 10, top: 22, bottom: 40 },
             tooltip: { trigger: 'axis', formatter: (ps) => `<b>${hhmm(ps[0].value[0])}</b><br/>${ps.map((p) => `${p.marker} ${p.seriesName} <b>${p.value[1].toFixed(2)} kW</b>`).join('<br/>')}` },
-            xAxis: timeAxis(t, begin),
+            xAxis: fitTimeAxis(t, begin, ser.ac.map((p) => p[0])),
             yAxis: { type: 'value', min: 0, name: 'kW', nameTextStyle: { color: t.muted, fontSize: 11, align: 'right' }, ...ax.y },
             dataZoom: zoom(t),
             series: lines,
@@ -881,7 +892,7 @@ function BenchmarkCard({ data, account, device, date }) {
             return {
               grid: { left: 38, right: 10, top: 14, bottom: 26 },
               tooltip: { trigger: 'axis', formatter: (ps) => { const m = Math.round((ps[0].value[0] - begin) / 60_000); const c = res.cells.find((x) => x.minute === m); return `<b>${mm(m)}</b><br/>Today ${c?.actual != null ? c.actual.toFixed(2) + ' kW' : '–'}<br/>Best days ${c ? c.kw.toFixed(2) : '–'} kW`; } },
-              xAxis: timeAxis(t, begin),
+              xAxis: fitTimeAxis(t, begin, (res.cells || []).filter((c) => c.actual != null && c.actual > 0.02).map((c) => ts(c.minute))),
               yAxis: { type: 'value', min: 0, name: 'kW', nameTextStyle: { color: t.muted, fontSize: 11, align: 'right' }, ...ax.y },
               series: [
                 { name: 'low', type: 'line', stack: 'band', data: res.cells.map((c) => [ts(c.minute), c.lo]), showSymbol: false, lineStyle: { opacity: 0 }, silent: true, z: 0 },
@@ -908,28 +919,30 @@ function HeatCard({ data, date }) {
   const { begin, end } = useMemo(() => solarDateWindow(date), [date]);
   const pts = useMemo(() => (data.rows || []).filter((r) => r.timestamp >= begin && r.timestamp < end).map((r) => {
     const temp = num(r.invTemperation); const pv = num(r.pvPower); const ac = num(r.generationPower);
-    return temp > 0 && pv > 0.5 && ac != null ? { temp, eff: Math.min(100, (ac / pv) * 100), ac } : null;
+    return temp > 0 && pv > 0.5 && ac != null ? { temp, eff: Math.min(100, (ac / pv) * 100), ac, pv } : null;
   }).filter(Boolean), [data.rows, begin, end]);
-  if (!data.ready || pts.length < 12) return null;
+  // Inverters convert less efficiently at low load, and the morning is both cool and low-load. Judge heat only at 1 kW and above.
+  const loaded = useMemo(() => pts.filter((p) => p.pv >= 1), [pts]);
+  if (!data.ready || loaded.length < 12) return null;
   const mean = (a) => a.reduce((x, y) => x + y.eff, 0) / a.length;
-  const tmin = Math.min(...pts.map((p) => p.temp)); const tmax = Math.max(...pts.map((p) => p.temp));
-  const cool = pts.filter((p) => p.temp <= tmin + (tmax - tmin) / 3); const hot = pts.filter((p) => p.temp >= tmax - (tmax - tmin) / 3);
+  const tmin = Math.min(...loaded.map((p) => p.temp)); const tmax = Math.max(...loaded.map((p) => p.temp));
+  const cool = loaded.filter((p) => p.temp <= tmin + (tmax - tmin) / 3); const hot = loaded.filter((p) => p.temp >= tmax - (tmax - tmin) / 3);
   const have = tmax - tmin >= 8 && cool.length >= 5 && hot.length >= 5;
   const drop = have ? mean(cool) - mean(hot) : null;
-  const verdict = !have ? `The inverter only ranged from ${Math.round(tmin)} to ${Math.round(tmax)} °C today, too narrow to see an effect.`
+  const verdict = !have ? `The inverter only ranged from ${Math.round(tmin)} to ${Math.round(tmax)} °C at 1 kW and above today, too narrow to see an effect.`
     : drop > 2 ? `Conversion falls from ${mean(cool).toFixed(1)}% when cool to ${mean(hot).toFixed(1)}% when hot (${Math.round(tmax)} °C): heat is costing about ${drop.toFixed(1)} points. Give the inverter shade and airflow.`
-    : `Conversion stays near ${mean(pts).toFixed(1)}% from ${Math.round(tmin)} to ${Math.round(tmax)} °C, so heat is not costing output.`;
+    : `Conversion stays near ${mean(loaded).toFixed(1)}% from ${Math.round(tmin)} to ${Math.round(tmax)} °C (readings at 1 kW and above), so heat is not costing output.`;
   return (
     <Card title="Inverter heat vs conversion" icon={Thermometer} subtitle={verdict}
       help="Each dot is one reading: the inverter's temperature against how much of the panel power it turned into AC. Inverters lose a little more as they heat up and, when very hot, cut their output to protect themselves. A line that slopes down to the right means heat is hurting; a flat line means it is not.">
-      <Chart height={200} label="Inverter temperature against conversion efficiency" deps={[pts]} build={(t) => {
+      <Chart height={200} label="Inverter temperature against conversion efficiency" deps={[loaded]} build={(t) => {
         const ax = axisTheme(t);
         return {
           grid: { left: 40, right: 12, top: 12, bottom: 32 },
           tooltip: { formatter: (p) => `${Math.round(p.value[0])} °C · ${p.value[1].toFixed(1)}% converted` },
           xAxis: { type: 'value', name: '°C', nameLocation: 'middle', nameGap: 20, nameTextStyle: { color: t.muted, fontSize: 11 }, min: (v) => Math.floor(v.min - 2), ...ax.y, splitLine: { show: false } },
           yAxis: { type: 'value', name: '% converted', nameTextStyle: { color: t.muted, fontSize: 11, align: 'left' }, min: (v) => Math.max(0, Math.floor(v.min - 2)), max: 100, ...ax.y },
-          series: [{ type: 'scatter', symbolSize: 5, itemStyle: { color: t.accent, opacity: 0.6 }, data: pts.map((p) => [p.temp, p.eff]) }],
+          series: [{ type: 'scatter', symbolSize: 5, itemStyle: { color: t.accent, opacity: 0.6 }, data: loaded.map((p) => [p.temp, p.eff]) }],
         };
       }} />
     </Card>
@@ -1002,6 +1015,13 @@ function EnergyCard({ account, device, date, dayKwh = null }) {
   const mon = (i) => new Intl.DateTimeFormat('en-IN', { month: 'short', timeZone: 'UTC' }).format(Date.UTC(2020, i, 1));
   const labels = values.map((_, i) => (dim === 'day' ? `${String(i).padStart(2, '0')}` : dim === 'month' ? `${i + 1}` : mon(i)));
   const best = values.reduce((b, v, i) => (v != null && (b == null || v > values[b]) ? i : b), null);
+  // Hourly bars: skip the dark hours so the day fills the width.
+  const firstOn = dim === 'day' ? values.findIndex((v) => v != null && v > 0) : -1;
+  const lastOn = dim === 'day' ? values.reduce((l, v, i) => (v != null && v > 0 ? i : l), -1) : -1;
+  const lo = firstOn >= 0 ? Math.max(0, firstOn - 1) : 0;
+  const hi = firstOn >= 0 ? Math.min(values.length, lastOn + 2) : values.length;
+  const shownValues = values.slice(lo, hi);
+  const shownLabels = labels.slice(lo, hi);
   const nonzero = values.filter((v) => v != null && v > 0);
   const avg = nonzero.length > 2 ? nonzero.reduce((a, b2) => a + b2, 0) / nonzero.length : null;
   return (
@@ -1009,15 +1029,15 @@ function EnergyCard({ account, device, date, dayKwh = null }) {
       {r === undefined ? <Skeleton h={220} /> : !values.some((v) => v != null) ? <Empty>No report data for this period yet.</Empty> : (
         <>
           <p className="pd-kpi"><b>{f(dim === 'day' && dayKwh != null ? dayKwh : total, 1)}</b> kWh{best != null && <small> · best {dim === 'day' ? `${labels[best]}:00` : labels[best]} with {f(values[best], 1)} kWh</small>}{dim === 'day' && dayKwh != null && Math.abs(dayKwh - total) >= 0.3 && <small title="The hourly bars are rounded and run a little low; the day total comes from the inverter's daily counter."> · bars add to {f(total, 1)}</small>}</p>
-          <Chart height={220} label="Energy bars" deps={[values, dim]} build={(t) => {
+          <Chart height={220} label="Energy bars" deps={[values, dim, lo, hi]} build={(t) => {
             const ax = axisTheme(t);
             return {
-              grid: { left: 34, right: 6, top: 14, bottom: values.length > 14 ? 40 : 22 },
+              grid: { left: 34, right: 6, top: 14, bottom: shownValues.length > 14 ? 40 : 22 },
               tooltip: { trigger: 'axis', valueFormatter: (v) => (v == null ? 'No data' : `${f(v, 2)} kWh`) },
-              xAxis: { type: 'category', data: labels, ...ax.x },
+              xAxis: { type: 'category', data: shownLabels, ...ax.x },
               yAxis: { type: 'value', ...ax.y },
-              dataZoom: values.length > 14 ? zoom(t) : undefined,
-              series: [{ name: 'Energy', type: 'bar', data: values.map((v, i) => ({ value: v, itemStyle: { color: i === best ? t.accent : `${t.accent}99`, borderRadius: [5, 5, 0, 0] } })), barMaxWidth: 26,
+              dataZoom: shownValues.length > 14 ? zoom(t) : undefined,
+              series: [{ name: 'Energy', type: 'bar', data: shownValues.map((v, i) => ({ value: v, itemStyle: { color: i + lo === best ? t.accent : `${t.accent}99`, borderRadius: [5, 5, 0, 0] } })), barMaxWidth: 26,
                 markLine: avg ? { symbol: 'none', silent: true, label: { formatter: `avg ${avg.toFixed(1)}`, color: t.muted, fontSize: 10 }, lineStyle: { color: t.muted, type: 'dashed' }, data: [{ yAxis: avg }] } : undefined }],
             };
           }} />
@@ -1092,7 +1112,7 @@ function ElectricalCard({ data, date, device, account, diagnosis, profile = {} }
           grid: { left: 40, right: units.length > 1 ? 40 : 8, top: 18, bottom: 40 },
           dataZoom: zoom(t),
           tooltip: { trigger: 'axis', formatter: (ps) => `<b>${hhmm(ps[0].value[0])}</b><br/>${ps.map((p) => `${p.marker} ${p.seriesName} <b>${f(p.value[1], 2)}</b>`).join('<br/>')}` },
-          xAxis: timeAxis(t, begin),
+          xAxis: fitTimeAxis(t, begin, dayRows.filter((r) => nonnegative(r.generationPower) > 0.02).map((r) => r.timestamp)),
           yAxis: units.map((u, i) => ({ type: 'value', scale: true, ...ax.y, position: i ? 'right' : 'left', splitLine: i ? { show: false } : ax.y.splitLine, name: u, nameTextStyle: { color: t.muted, fontSize: 11 } })),
           series: series.map(([name, key, unit]) => ({
             name, type: 'line', yAxisIndex: units.indexOf(unit), showSymbol: false, smooth: 0.2, lineStyle: { width: 1.8 },

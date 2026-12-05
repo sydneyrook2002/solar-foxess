@@ -2680,13 +2680,20 @@ def compute_cleaning_analytics(
             if row["plants"][p].get("weatherPrPct") is not None
             and row["plants"][p]["weatherPrPct"] > 0
             and not row["plants"][p].get("faults")
+            and not row.get("isPartialDay")
         ]
+        # The sunlight estimate is least certain under heavy cloud, so those days should not decide a soiling verdict
+        # (kept only when too few other days remain).
+        _clear_pr = [pt for pt in pr_pts if (next((r.get("cloudPct") for r in series if r["date"] == pt[0]), None) or 0) < 80]
+        if len(_clear_pr) >= 8:
+            pr_pts = _clear_pr
         ratio_pts = [
             (row["date"], row["plants"][p]["ratioVsRefPct"])
             for row in series
             if row["plants"][p].get("ratioVsRefPct") is not None
             and row["plants"][p]["ratioVsRefPct"] > 0
             and not row["plants"][p].get("faults")
+            and not row.get("isPartialDay")
         ]
         kwh_pts = [
             (row["date"], row["plants"][p]["kwh"])
@@ -2791,7 +2798,9 @@ def compute_cleaning_analytics(
                 drift = round(((recent_avg - baseline_med) / baseline_med) * 100.0, 1) if baseline_med > 0 else None
                 post_wash_peak = baseline_med
                 decay_pct = drift
-                if drift is not None and drift <= -10.0:
+                # Dust builds slowly: every one of the last three days must sit clearly under the baseline, not just their average.
+                steady = baseline_med > 0 and all(v <= baseline_med * 0.95 for v in healthy[-3:])
+                if drift is not None and drift <= -10.0 and steady:
                     clean_recommended = True
                     rec_text = (
                         f"Dropped {abs(drift):.1f}% below clean-day median ({recent_avg}{unit_label} vs {baseline_med}{unit_label}, "

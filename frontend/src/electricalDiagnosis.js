@@ -152,16 +152,17 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     grid = {
       tone: pk >= gMax - 2 && (gridDips.length >= 6 || lostKwh >= 0.5) ? 'issue' : 'watch',
       title: gridDips.some((e) => e.signature || e.cls === 'trip') ? `High grid voltage is cutting your output (${gridDips.length} times)` : `Output dropped ${gridDips.length} times while grid voltage was high`,
-      detail: `${gridDips.length} sudden drops ${when} came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). The inverter trims power to push voltage back down, ${gridDips.every((e) => e.cls === 'trim' || e.cls === 'trip') ? 'The string voltage rose while its current fell each time, the signature of the inverter backing off, not of a cloud.' : gridDips.some((e) => e.cls === 'trim' || e.cls === 'trip') ? 'In some of them the string voltage rose while its current fell, which fits the inverter backing off.' : 'The string readings could not confirm the cause, so the grid is only a suspect.'} A plant on the same feeder dipping at the same minutes would add evidence. Roughly ${r1(lostKwh, 1)} kWh lost ${when}. If it keeps happening, report it to the electricity board.`,
+      detail: `${gridDips.length} sudden drops ${when} came right after grid voltage reached ${Math.round(Math.min(...gridDips.map((e) => e.volt)))} to ${Math.round(pk)} V (warning ${gWarn} V, limit about ${gMax} V). ${gridDips.every((e) => e.cls === 'trim' || e.cls === 'trip') ? 'The string voltage rose while its current fell each time, the signature of the inverter backing off, not of a cloud.' : gridDips.some((e) => e.cls === 'trim' || e.cls === 'trip') ? 'In some of them the string voltage rose while its current fell, which fits the inverter backing off.' : 'The string readings could not confirm the cause, so the grid is only a suspect.'} A plant on the same feeder dipping at the same minutes would add evidence. Roughly ${r1(lostKwh, 1)} kWh lost ${when}. If it keeps happening, report it to the electricity board.`,
     };
   } else if (high.length) {
     const effHigh = mean(eff.filter((x) => x.v >= gWarn).map((x) => x.e));
     const effLow = mean(eff.filter((x) => x.v != null && x.v < gWarn - 5).map((x) => x.e));
     const limited = effHigh != null && effLow != null && effLow - effHigh > 0.015;
     grid = {
-      tone: vmaxGrid >= gMax ? 'issue' : 'watch',
+      // At the limit is a watch item; it becomes an issue when clearly over it or when output visibly falls in those moments.
+      tone: vmaxGrid >= gMax + 3 || (vmaxGrid >= gMax && limited) ? 'issue' : 'watch',
       title: `Grid voltage reached ${Math.round(vmaxGrid)} V`,
-      detail: `${high.length} readings were at or above ${gWarn} V (limit about ${gMax} V, nominal ${gNom} V). ${limited ? `Conversion fell from ${Math.round(effLow * 100)}% to ${Math.round(effHigh * 100)}% in those moments, so the inverter is likely trimming output. ` : effHigh != null && effLow != null ? 'Conversion did not visibly drop in those moments. ' : 'There is not enough data to tell whether output suffered. '}High midday voltage is set mostly by the grid around you, not by this plant: if it starts costing energy, report it to the electricity board.`,
+      detail: `${high.length} readings were at or above ${gWarn} V (limit about ${gMax} V, nominal ${gNom} V). ${limited ? `Conversion fell from ${Math.round(effLow * 100)}% to ${Math.round(effHigh * 100)}% in those moments, so the inverter is likely trimming output. ` : effHigh != null && effLow != null ? 'Conversion did not visibly drop in those moments. ' : 'There is not enough data to tell whether output suffered. '}Across five plants over a week, conversion stayed within about half a point from 235 V to 265 V, so high voltage by itself does not make the inverter convert less. What it can do is trip the inverter (a Grid Over Voltage fault), and the trip level differs between inverters. High midday voltage is set mostly by the grid around you: if it starts tripping the inverter, report it to the electricity board.`,
     };
   } else {
     grid = !gv.length ? { tone: 'info', title: 'No grid readings for this day', detail: 'The inverter reported no grid voltage, so the grid cannot be checked.' } : { tone: 'good', title: vmaxGrid ? `Grid steady at ${Math.round(Math.min(...gv.map((x) => x.v)))} to ${Math.round(vmaxGrid)} V` : 'Grid readings normal', detail: `${fs.length ? `Frequency held between ${r1(Math.min(...fs), 2)} and ${r1(Math.max(...fs), 2)} Hz. ` : ''}Voltage stayed under the ${gWarn} V warning level, so the grid is not limiting your output.` };
@@ -177,14 +178,24 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
   const shadeOnly = (list) => list.filter((e) => !e.linked && !e.outage && (e.cls === 'cloud' || (e.cls === 'unknown' && e.voltKnown)));
   const todayDips = shadeOnly(allDips);
   const others = [1, 2].map((n) => shadeOnly(dips(rows, begin - n * DAY, gWarn, gMax, minDrop)).map((e) => e.ts + n * DAY));
-  const repeats = todayDips.map((e) => ({ ...e, days: 1 + others.filter((list) => list.some((t) => Math.abs(t - e.ts) <= 20 * 60_000)).length })).filter((e) => e.days >= 2);
-  const haveHistory = others.filter((_, i) => rows.some((r) => r.timestamp >= begin - (i + 1) * DAY && r.timestamp < begin - i * DAY)).length;
+  // A dip repeats only if it lines up (within 10 minutes) on EVERY earlier day, and only if that is unlikely to be luck. On a
+  // partly cloudy week a plant has 4 to 7 dips a day, so some dip will land near any given minute by chance: the chance is
+  // worked out from how many dips each day had and a repeat is reported only when it is under 5%.
+  const WINDOW = 10 * 60_000; const DAYLIGHT_MIN = 11.5 * 60;
+  const dayHasData = [1, 2].map((n) => rows.some((r) => r.timestamp >= begin - n * DAY && r.timestamp < begin - (n - 1) * DAY));
+  const haveHistory = dayHasData.filter(Boolean).length;
+  const used = others.filter((_, i) => dayHasData[i]);
+  const byChance = (n) => 1 - Math.pow(1 - (2 * WINDOW / 60_000) / DAYLIGHT_MIN, n);
+  const luck = Math.min(1, todayDips.length * used.reduce((p, list) => p * byChance(list.length), 1));
+  const repeats = haveHistory >= 2 && luck < 0.05
+    ? todayDips.map((e) => ({ ...e, days: 1 + used.filter((list) => list.some((t) => Math.abs(t - e.ts) <= WINDOW)).length })).filter((e) => e.days === used.length + 1)
+    : [];
   let shade;
   if (repeats.length) {
     const top = [...repeats].sort((a, b) => b.days - a.days || b.size - a.size)[0];
     shade = { tone: 'watch', title: `Repeating dip around ${hhmm(top.ts)}`, detail: `Output fell by ${r1(top.size, 1)} kW at about ${hhmm(top.ts)} on ${top.days} of the last ${haveHistory + 1} days. ${top.cls === 'cloud' ? 'The string voltage stayed flat while its current fell, which is lost sunlight, not the inverter backing off.' : 'The grid voltage was below the warning level just before, so grid trimming is unlikely.'} Clouds do not keep time, so look at the roof around then for a fixed shadow (tree, wall, tank, neighbour).` };
   } else if (haveHistory >= 2) {
-    shade = { tone: 'info', title: 'No repeating sudden dip', detail: `Sudden dips${todayDips.length ? ` (${todayDips.length} ${when})` : ''} that were not caused by the grid did not recur at the same time on previous days, which is what passing clouds look like. A fixed shadow would repeat daily.` };
+    shade = { tone: 'info', title: 'No repeating sudden dip', detail: `Sudden dips${todayDips.length ? ` (${todayDips.length} ${when})` : ''} that were not caused by the grid did not line up with the same time on every previous day, or there were so many that lining up could be luck. That is what passing clouds look like. A fixed shadow would repeat at the same time every day, and usually only one or two dips would.` };
   } else {
     shade = { tone: 'info', title: 'Need another day to check shading', detail: 'Shade shows up as the same dip at the same clock time on several days. At least two earlier days are needed to tell, and they are not loaded for this date.' };
   }

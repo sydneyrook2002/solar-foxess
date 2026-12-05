@@ -208,9 +208,10 @@ function Timeline({ diag, colorOf }) {
       <Chart height={300} label={`${key} over time`} onTime={(ts) => setMoment(ts)} deps={[diag, metric, JSON.stringify(hidden)]} build={(t) => {
         const ax = axisTheme(t);
         return {
-          grid: { left: 42, right: 12, top: 18, bottom: 42 },
+          grid: { left: 42, right: 12, top: 18, bottom: 62 },
           tooltip: { trigger: 'axis', formatter: (ps) => `<b>${stamp(ps[0].value[0])}</b><br/>${ps.map((p) => `${p.marker} ${p.seriesName} <b>${f(p.value[1], unit === 'Hz' ? 2 : 1)} ${unit}</b>`).join('<br/>')}` },
-          xAxis: { type: 'time', ...ax.x, axisLabel: { ...ax.x.axisLabel, formatter: (v) => stamp(v).slice(0, 5) === stamp(v).slice(0, 5) ? `${stamp(v).slice(0, 5)}\n${hhmm(v)}` : hhmm(v) } },
+          xAxis: { type: 'time', ...ax.x, axisLabel: { ...ax.x.axisLabel, hideOverlap: true, margin: 10, formatter: (v) => `${stamp(v).slice(0, 5)}
+${hhmm(v)}` } },
           yAxis: { type: 'value', scale: !['ac', 'dc', 'cur'].includes(metric), name: unit, nameTextStyle: { color: t.muted, fontSize: 11, align: 'right' }, ...ax.y },
           dataZoom: zoom(t),
           series: series.filter((s) => !hidden[s.n]).map((s, i, arr) => ({
@@ -313,7 +314,7 @@ function DaysAndBands({ diag, colorOf }) {
               return {
                 grid: { left: 40, right: 8, top: 18, bottom: 40 },
                 tooltip: { trigger: 'axis', valueFormatter: (v) => (v == null ? '–' : `${f(v, 0)}%`) },
-                xAxis: { type: 'category', data: bins.map((b) => b.bin.replace(' kW', '')), ...ax.x, axisLabel: { ...ax.x.axisLabel, rotate: 30 } },
+                xAxis: { type: 'category', data: bins.map((b) => b.bin.replace(' kW', '')), ...ax.x, axisLabel: { ...ax.x.axisLabel, hideOverlap: true } },
                 yAxis: { type: 'value', min: 0, ...ax.y },
                 series: names.map((n, i) => ({
                   name: n, type: 'line', smooth: 0.2, symbolSize: 6, lineStyle: { width: 2, color: colorOf(n) }, itemStyle: { color: colorOf(n) },

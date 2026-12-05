@@ -112,9 +112,9 @@ export function PairGap({ diag, colorOf }) {
           <Chart height={250} label="Energy gap by hour" deps={[hours]} build={(t) => {
             const ax = axisTheme(t);
             return {
-              grid: { left: 42, right: 8, top: 18, bottom: 56 },
+              grid: { left: 42, right: 8, top: 18, bottom: 72 },
               tooltip: { trigger: 'axis', valueFormatter: (v) => `${v >= 0 ? '+' : ''}${f(v, 2)} kWh` },
-              xAxis: { type: 'category', data: hours.map((h) => stamp(h.start)), ...ax.x, axisLabel: { ...ax.x.axisLabel, rotate: 40, interval: Math.max(0, Math.round(hours.length / 14) - 1) } },
+              xAxis: { type: 'category', data: hours.map((h) => stamp(h.start)), ...ax.x, axisLabel: { ...ax.x.axisLabel, hideOverlap: true, interval: 'auto', formatter: (v) => String(v).replace(' ', '\n') } },
               yAxis: { type: 'value', name: 'kWh', nameTextStyle: { color: t.muted, fontSize: 11, align: 'right' }, ...ax.y },
               dataZoom: zoom(t),
               series: [{ name: `${ref} minus ${focus}`, type: 'bar', barMaxWidth: 16, data: hours.map((h) => ({ value: h.referenceKwh - h.peerKwh, itemStyle: { color: h.referenceKwh - h.peerKwh >= 0 ? colorOf(ref) : colorOf(focus), borderRadius: [3, 3, 0, 0] } })) }],
