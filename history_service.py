@@ -1,0 +1,159 @@
+"""Readings and reports from FoxESS, read from the database first.
+
+A finished day (see sun.solar_day_final) is fetched from FoxESS once, saved, and never fetched again; today is fetched live and shared for
+a few minutes. Every function here follows the same order: memory, then database, then FoxESS (through foxess_gateway, labelled with why).
+No routes. The route handlers in server.py call these.
+"""
+
+from __future__ import annotations
+
+import calendar
+import contextlib
+import time
+from datetime import datetime, timedelta
+from typing import Any
+
+from analytics import SOLAR_TIMEZONE
+from cache import get_cached, run_in_pool, set_cached
+from config import CACHE_TTL_SECONDS
+from foxess_gateway import foxess, foxess_purpose
+from storage import StoredAccount, get_history_day, get_history_days, put_history_day
+from sun import is_daytime, solar_day_final
+from windows import local_ms, period_end
+
+
+@contextlib.contextmanager
+def fetch_purpose(finished: bool):
+    """Label a FoxESS call: a finished day is a one-time "past-day" fetch, anything else is "today-live"."""
+    with foxess_purpose("past-day" if finished else "today-live"):
+        yield
+
+
+def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """variable -> series for one solar day. A finished day is read from the database; only what it lacks is fetched
+    from FoxESS (and kept). Today is always fetched live, since it is still changing."""
+    day_start = int(datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=SOLAR_TIMEZONE).timestamp())
+    day_end = day_start + 86_400
+    now = time.time()
+    final_ts = solar_day_final(day_iso)
+    finished = now >= final_ts
+    stored = (prefetched if prefetched is not None else get_history_day(sn, day_iso, variables)) if finished else {}
+    out: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    live_key = None
+    if not finished:
+        # Today is still changing, but FoxESS only reports every 5 minutes. Every screen and every period (today, 3 days, 7 days)
+        # shares one copy for four minutes instead of each asking FoxESS again.
+        live_key = f"live-day:{sn}:{day_iso}:{','.join(variables)}"
+        shared = get_cached(live_key, ttl=240)
+        if shared is not None:
+            return shared
+    for v in variables:
+        hit = stored.get(v)
+        # Kept only if fetched after the day's data stopped changing; otherwise fetch it once more and keep that.
+        if hit and hit[1] >= final_ts:
+            out[v] = hit[0]
+        else:
+            missing.append(v)
+    if missing:
+        client = foxess(acc)
+        with fetch_purpose(finished):
+            res = client.get_history_data(sn=sn, variables=missing, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
+        got = {s.get("variable"): s for item in (res if isinstance(res, list) else []) for s in item.get("datas", [])}
+        fresh = {v: got.get(v) or {"variable": v, "unit": "", "name": v, "data": []} for v in missing}
+        out.update(fresh)
+        # A blank answer for the whole day is not kept (it may be a hiccup, and asking again is cheap); a day with
+        # any data is, including variables that are quiet that day.
+        # A day that is a few days old and still empty is genuinely empty (before the plant existed or was installed): keep that too,
+        # or every longer view would ask FoxESS about those days again and again.
+        long_gone = day_end <= now - 2 * 86_400
+        if finished and (any(v.get("data") for v in fresh.values()) or long_gone):
+            put_history_day(sn, day_iso, fresh)
+    if live_key is not None:
+        set_cached(live_key, out)
+    return out
+
+
+def days_series(acc: StoredAccount, sn: str, days: list[str], variables: list[str]) -> list[dict[str, dict[str, Any]]]:
+    """history_day_series for several days, with every finished day read from the database in ONE query (a trip to the
+    database costs ~200 ms from Render, so one per day made a week-long page wait seconds)."""
+    now = time.time()
+    done = [d for d in days if now >= solar_day_final(d)]
+    stored_days = get_history_days(sn, done, variables) if done else {}
+    return run_in_pool(lambda d: history_day_series(acc, sn, d, variables, stored_days.get(d, {}) if d in done else None), days, 3)
+
+
+def history_range(acc: StoredAccount, sn: str, begin_ms: int, end_ms: int, variables: list[str]) -> list[dict[str, Any]]:
+    """The series for a window, built from whole days that come from the database (see history_day_series)."""
+    first = datetime.fromtimestamp(begin_ms / 1000, SOLAR_TIMEZONE).date()
+    last = datetime.fromtimestamp(end_ms / 1000, SOLAR_TIMEZONE).date()
+    days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
+    merged: dict[str, dict[str, Any]] = {}
+    for series_map in days_series(acc, sn, days, variables):
+        for v, series in series_map.items():
+            slot = merged.setdefault(v, {**{k: val for k, val in series.items() if k != "data"}, "data": []})
+            for pt in series.get("data", []):
+                ms = local_ms(pt.get("time", ""))
+                if ms is not None and begin_ms <= ms <= end_ms:
+                    slot["data"].append(pt)
+    return [merged[v] for v in variables if v in merged]
+
+
+def report_raw(acc: StoredAccount, sn: str, dimension: str, year: int, month: int | None, day: int | None, variables: list[str] | None = None) -> Any:
+    """An energy report (day, month or year). A finished period is read from the database for good; the running one briefly."""
+    store_key = f"rep:{dimension}:{year}-{month or 0}-{day or 0}"
+    var = ",".join(variables or ["default"])
+    hit = get_history_day(sn, store_key, [var]).get(var)
+    night = not is_daytime()
+    running_fresh = 6 * 3600 if night else (CACHE_TTL_SECONDS if dimension == "day" else 900)  # after dark nothing changes
+    final = solar_day_final(f"{year:04d}-{month or 1:02d}-{day or 1:02d}") if dimension == "day" else period_end(dimension, year, month, day) + 3600
+    if hit and (hit[1] >= final or time.time() - hit[1] < running_fresh):
+        return hit[0]["res"]
+    client = foxess(acc)
+    with fetch_purpose(time.time() >= final):
+        res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
+    put_history_day(sn, store_key, {var: {"variable": var, "res": res}})
+    return res
+
+
+def fault_history_raw(acc: StoredAccount, sn: str, day_iso: str) -> Any:
+    """Fault records for one day. A finished day is read from the database for good; today is always live."""
+    final_ts = solar_day_final(day_iso)
+    finished = time.time() >= final_ts
+    hit = get_history_day(sn, day_iso, ["faults"]).get("faults") if finished else None
+    if hit and hit[1] >= final_ts:
+        return hit[0]["raw"]
+    with fetch_purpose(finished):
+        raw = foxess(acc).get_fault_history(sn, day_iso)
+    if finished:
+        put_history_day(sn, day_iso, {"faults": {"variable": "faults", "raw": raw}})
+    return raw
+
+
+def fetch_monthly_daily_kwh(acc_cfg: StoredAccount, sn: str, year: int, month: int, refresh: bool = False, *, fail_on_error: bool = False, stored: dict[str, Any] | None = None) -> dict[str, float]:
+    cache_key = f"daily-report:{acc_cfg.id}:{sn}:{year}:{month:02d}"
+    cached = get_cached(cache_key, force_refresh=refresh, ttl=1800)
+    if cached is not None:
+        return cached
+    # A finished month is read from the database for good; the running month is kept for half an hour.
+    store_key = f"report:{year:04d}-{month:02d}"
+    if not refresh:
+        hit = (stored if stored is not None else get_history_day(sn, store_key, ["generation"])).get("generation")
+        if hit:
+            month_end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=SOLAR_TIMEZONE).timestamp()
+            if hit[1] >= month_end + 86_400 or time.time() - hit[1] < 1800:
+                return set_cached(cache_key, hit[0]["days"])
+    client = foxess(acc_cfg)
+    daily_map: dict[str, float] = {}
+    try:
+        res = client.get_report(sn=sn, dimension="month", year=year, month=month, variables=["generation"])
+        if isinstance(res, list) and res:
+            for idx, val in enumerate(res[0].get("values", [])[:calendar.monthrange(year, month)[1]], start=1):
+                if isinstance(val, (int, float)) and val > 0:
+                    daily_map[f"{year:04d}-{month:02d}-{idx:02d}"] = round(float(val), 3)
+    except Exception:
+        if fail_on_error:
+            raise
+        return {}
+    put_history_day(sn, store_key, {"generation": {"variable": "generation", "days": daily_map}})
+    return set_cached(cache_key, daily_map)

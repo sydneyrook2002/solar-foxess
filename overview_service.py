@@ -1,0 +1,474 @@
+"""The overview: every plant's live state, built from FoxESS and the database.
+
+`overview_compute` answers "what is happening now" for the whole workspace. After dark, or while a stored copy is still fresh, it
+is served from the database with no FoxESS call. Otherwise `fetch_account_snapshot` builds one plant from small steps, each of which
+asks FoxESS only through foxess_gateway (which labels the call and enforces "no live reads for an offline inverter").
+
+Steps of one plant, in order: empty skeleton, device list, plant details and modules (owner only), API quota, then per device the live
+reading, today's generation, device detail and scheduler, which are added into the plant totals; finally capacity, specific yield,
+primary device, efficiency and rounding. No routes here.
+"""
+
+from __future__ import annotations
+
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from datetime import datetime
+from typing import Any
+
+from accounts_store import invalidate_accounts_cache, load_accounts
+from analytics import SOLAR_TIMEZONE, resolve_site_profile
+from cache import get_cached, overview_lock, peek_cached, set_cached, swr, cached_foxess_read
+from config import DEVICE_METADATA_SECONDS, LIVE_CACHE_SECONDS, RUNNING_ON_RENDER
+from foxess_client import call_stats as foxess_call_stats
+from foxess_gateway import FoxessConnection, foxess
+from storage import (
+    OWNER_WORKSPACE,
+    StoredAccount,
+    get_settings,
+    get_storage_mode,
+    get_weather_cache,
+    put_weather_cache,
+    update_account_primary_sn,
+    workspace_id,
+)
+from sun import day_window_hours, is_daytime, update_site_center
+
+_TOTAL_KEYS_TO_ROUND = (
+    "dcCapacityKwp", "inverterCapacityKw", "pvPower", "generationPower", "loadsPower", "feedinPower",
+    "gridConsumptionPower", "todayGeneration", "monthGeneration", "cumulativeGeneration",
+)
+
+
+# ---- one plant, step by step -------------------------------------------------------------------------------------
+
+def extract_metric_map(real_datas: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    metrics: dict[str, dict[str, Any]] = {}
+    for item in real_datas:
+        var = item.get("variable")
+        if var:
+            metrics[var] = {"name": item.get("name", var), "value": item.get("value"), "unit": item.get("unit", "")}
+    return metrics
+
+
+def empty_account_data(acc: StoredAccount) -> dict[str, Any]:
+    """The plant as it looks before anything is read: configured facts and zeroed totals."""
+    return {
+        "id": acc.id,
+        "name": acc.name,
+        "baseUrl": acc.base_url,
+        "dcCapacityKwp": acc.dc_capacity_kwp,
+        "arraySpec": acc.array_spec,
+        "siteMeta": acc.site_meta,
+        "siteSource": getattr(acc, "site_source", None),
+        "dcSource": getattr(acc, "dc_source", None),
+        "suggestion": getattr(acc, "suggestion", None),
+        "keyPreview": acc.key_preview,
+        "accessRole": acc.access_role,
+        "canEdit": acc.can_edit,
+        "isPrimary": acc.is_primary,
+        "status": "ok",
+        "error": None,
+        "plant": None,
+        "modules": [],
+        "apiQuota": None,
+        "devices": [],
+        "totals": {
+            "deviceCount": 0,
+            "onlineCount": 0,
+            "dcCapacityKwp": acc.dc_capacity_kwp,
+            "inverterCapacityKw": 0.0,
+            "pvPower": 0.0,
+            "generationPower": 0.0,
+            "loadsPower": 0.0,
+            "feedinPower": 0.0,
+            "gridConsumptionPower": 0.0,
+            "todayGeneration": None,
+            "monthGeneration": None,
+            "cumulativeGeneration": None,
+            "specificYieldToday": None,
+            "specificYieldMonth": None,
+            "efficiencyPct": None,
+            "avgSoc": None,
+            "pv1Volt": None,
+            "pv1Current": None,
+            "pv1Power": None,
+            "rVolt": None,
+            "rCurrent": None,
+            "rFreq": None,
+            "invTemp": None,
+            "boostTemp": None,
+            "ambientTemp": None,
+            "faultCount": 0,
+        },
+    }
+
+
+def load_devices(acc: StoredAccount, client: FoxessConnection) -> list[dict[str, Any]]:
+    """The plant's inverters (kept in the database copy for a while). A comparison plant only shows its own device."""
+    devices_resp = cached_foxess_read(f"devices:{acc.id}", 900, client.list_devices)
+    raw_devices = devices_resp.get("data", []) if isinstance(devices_resp, dict) else []
+    if not acc.can_edit:
+        raw_devices = [device for device in raw_devices if acc.primary_sn and device.get("deviceSN") == acc.primary_sn]
+    return raw_devices
+
+
+def load_plant_metadata(acc: StoredAccount, client: FoxessConnection, account_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Exact DC kWp, city, timezone and install date from FoxCloud, plus the logger modules. Owner plants only."""
+    plant_details_by_id: dict[str, dict[str, Any]] = {}
+    if not acc.can_edit:
+        return plant_details_by_id
+    try:
+        plant_list_resp = cached_foxess_read(f"plants:{acc.id}", DEVICE_METADATA_SECONDS, client.get_plant_list)
+        plant_items = plant_list_resp.get("data", []) if isinstance(plant_list_resp, dict) else []
+        for p_item in plant_items[:3]:
+            sid = p_item.get("stationID")
+            if not sid:
+                continue
+            try:
+                p_det = cached_foxess_read(f"plant:{acc.id}:{sid}", DEVICE_METADATA_SECONDS, lambda: client.get_plant_detail(sid))
+                if isinstance(p_det, dict):
+                    plant_details_by_id[sid] = {
+                        "stationID": sid,
+                        "stationName": p_det.get("stationName") or p_item.get("name"),
+                        "capacityKwp": p_det.get("capacity"),
+                        "city": p_det.get("city"),
+                        "country": p_det.get("country"),
+                        "address": p_det.get("address"),
+                        "postcode": p_det.get("postcode"),
+                        "timezone": p_det.get("timezone") or p_item.get("ianaTimezone"),
+                        "createDate": p_det.get("createDate"),
+                        "vppControl": p_item.get("vppControl"),
+                    }
+            except Exception:
+                plant_details_by_id[sid] = {
+                    "stationID": sid,
+                    "stationName": p_item.get("name"),
+                    "timezone": p_item.get("ianaTimezone"),
+                }
+        if plant_details_by_id:
+            account_data["plant"] = next(iter(plant_details_by_id.values()))
+    except Exception:
+        pass
+    try:
+        mod_resp = cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list)
+        if isinstance(mod_resp, dict):
+            account_data["modules"] = mod_resp.get("data", [])
+    except Exception:
+        pass
+    return plant_details_by_id
+
+
+def load_quota(acc: StoredAccount, client: FoxessConnection, account_data: dict[str, Any], force_refresh: bool) -> None:
+    """Every linked plant's key has its own daily allowance, so the owner and the people comparing can all see it."""
+    try:
+        quota_key = f"quota:{acc.id}"
+        quota_resp = client.get_access_count() if force_refresh else cached_foxess_read(quota_key, 600, client.get_access_count)
+        if force_refresh and quota_resp is not None:
+            set_cached(quota_key, quota_resp)
+        if isinstance(quota_resp, dict):
+            account_data["apiQuota"] = quota_resp
+    except Exception as exc:
+        account_data["apiQuotaError"] = str(exc)[:160]
+
+
+def read_live(client: FoxessConnection, sn: str, online: bool) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
+    """Today's live reading. An offline inverter is never asked (the gateway records the skip)."""
+    real_entry: dict[str, Any] = {}
+    real_datas: list[dict[str, Any]] = []
+    real_error: str | None = None
+    if sn and client.allow_live("get_real_time_data", online):
+        try:
+            real_res = client.get_real_time_data(sn=sn, variables=None)
+            if isinstance(real_res, list) and real_res:
+                real_entry = real_res[0]
+                real_datas = real_entry.get("datas", [])
+        except Exception as exc:
+            real_error = str(exc)
+    return real_entry, real_datas, real_error
+
+
+def read_generation(client: FoxessConnection, sn: str) -> dict[str, Any]:
+    if not sn:
+        return {}
+    try:
+        gen_res = client.get_generation(sn=sn)
+        if isinstance(gen_res, dict):
+            return {
+                k: (round(float(v), 2) if k in ("today", "month", "cumulative") and isinstance(v, (int, float)) else v)
+                for k, v in gen_res.items()
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def read_device_detail(acc: StoredAccount, client: FoxessConnection, sn: str) -> dict[str, Any]:
+    if not sn:
+        return {}
+    try:
+        det_res = cached_foxess_read(f"device:{acc.id}:{sn}", DEVICE_METADATA_SECONDS, lambda: client.get_device_detail(sn=sn))
+        if isinstance(det_res, dict):
+            return det_res
+    except Exception:
+        pass
+    return {}
+
+
+def read_scheduler(acc: StoredAccount, client: FoxessConnection, sn: str, detail_data: dict[str, Any]) -> dict[str, Any] | None:
+    if sn and isinstance(detail_data.get("function"), dict) and detail_data["function"].get("scheduler"):
+        try:
+            sched_res = cached_foxess_read(f"scheduler:{acc.id}:{sn}", 900, lambda: client.get_scheduler(sn=sn))
+            if isinstance(sched_res, dict):
+                return sched_res
+        except Exception:
+            pass
+    return None
+
+
+def _num(metric_map: dict[str, dict[str, Any]], var_names: list[str]) -> float:
+    for vn in var_names:
+        val = metric_map.get(vn, {}).get("value")
+        if isinstance(val, (int, float)):
+            return float(val)
+    return 0.0
+
+
+def _opt_num(metric_map: dict[str, dict[str, Any]], var_name: str) -> float | None:
+    val = metric_map.get(var_name, {}).get("value")
+    return float(val) if isinstance(val, (int, float)) else None
+
+
+def add_device_to_totals(
+    totals: dict[str, Any],
+    metric_map: dict[str, dict[str, Any]],
+    generation_data: dict[str, Any],
+    detail_data: dict[str, Any],
+    soc_values: list[float],
+) -> None:
+    """Add one inverter's readings into the plant totals. The first inverter also supplies the single-string readings."""
+    cap = detail_data.get("capacity")
+    if isinstance(cap, (int, float)):
+        totals["inverterCapacityKw"] += float(cap)
+
+    totals["pvPower"] += _num(metric_map, ["pvPower"])
+    totals["generationPower"] += _num(metric_map, ["generationPower"])
+    totals["loadsPower"] += _num(metric_map, ["loadsPower"])
+    totals["feedinPower"] += _num(metric_map, ["feedinPower"])
+    totals["gridConsumptionPower"] += _num(metric_map, ["gridConsumptionPower"])
+
+    fault_raw = metric_map.get("currentFaultCount", {}).get("value")
+    try:
+        totals["faultCount"] += int(fault_raw or 0)
+    except (TypeError, ValueError):
+        pass
+
+    if totals["pv1Volt"] is None:
+        totals["pv1Volt"] = _opt_num(metric_map, "pv1Volt")
+        totals["pv1Current"] = _opt_num(metric_map, "pv1Current")
+        totals["pv1Power"] = _opt_num(metric_map, "pv1Power")
+        totals["rVolt"] = _opt_num(metric_map, "RVolt")
+        totals["rCurrent"] = _opt_num(metric_map, "RCurrent")
+        totals["rFreq"] = _opt_num(metric_map, "RFreq")
+        totals["invTemp"] = _opt_num(metric_map, "invTemperation")
+        totals["boostTemp"] = _opt_num(metric_map, "boostTemperation")
+        totals["ambientTemp"] = _opt_num(metric_map, "ambientTemperation")
+
+    soc_val = metric_map.get("SoC", {}).get("value")
+    if isinstance(soc_val, (int, float)):
+        soc_values.append(float(soc_val))
+
+    for source_key, total_key in (("today", "todayGeneration"), ("month", "monthGeneration"), ("cumulative", "cumulativeGeneration")):
+        value = generation_data.get(source_key)
+        if isinstance(value, (int, float)) and value >= 0:
+            totals[total_key] = (totals[total_key] or 0.0) + float(value)
+
+
+def device_entry(
+    dev: dict[str, Any], detail_data: dict[str, Any], real_entry: dict[str, Any], real_error: str | None, real_datas: list[dict[str, Any]],
+    metric_map: dict[str, dict[str, Any]], generation_data: dict[str, Any], scheduler_data: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "deviceSN": dev.get("deviceSN", ""),
+        "deviceType": dev.get("deviceType"),
+        "stationName": dev.get("stationName"),
+        "stationID": dev.get("stationID") or detail_data.get("stationID"),
+        "moduleSN": dev.get("moduleSN"),
+        "status": dev.get("status"),
+        "hasBattery": dev.get("hasBattery"),
+        "hasPV": dev.get("hasPV"),
+        "lastUpdateTime": real_entry.get("time"),
+        "realTimeError": real_error,
+        "variables": real_datas,
+        "metricMap": metric_map,
+        "generation": generation_data,
+        "detail": detail_data,
+        "scheduler": scheduler_data,
+        "rawDevice": dev,
+    }
+
+
+def resolve_dc_capacity(acc: StoredAccount, account_data: dict[str, Any]) -> float | None:
+    """The plant's DC size: what was configured, else FoxCloud's own figure (unverified), else the panel array description."""
+    plant_dc_kwp = None
+    if isinstance(account_data.get("plant"), dict):
+        cap_val = account_data["plant"].get("capacityKwp")
+        if isinstance(cap_val, (int, float)) and cap_val > 0:
+            plant_dc_kwp = float(cap_val)
+
+    site_prof = resolve_site_profile(acc.site_meta, acc.array_spec)
+    effective_dc_kwp = acc.dc_capacity_kwp or plant_dc_kwp or site_prof.get("specCapacityKwp")
+    dc_source = "configured" if acc.dc_capacity_kwp else "foxcloud" if plant_dc_kwp else "array-spec" if site_prof.get("specCapacityKwp") else None
+    if site_prof.get("specCapacityKwp") and acc.dc_capacity_kwp is None:
+        effective_dc_kwp = site_prof["specCapacityKwp"]
+        dc_source = "array-spec"
+    if effective_dc_kwp:
+        account_data["dcCapacitySource"] = dc_source  # "foxcloud" means unverified: FoxCloud's own plant size
+        account_data["dcCapacityKwp"] = effective_dc_kwp
+        account_data["totals"]["dcCapacityKwp"] = effective_dc_kwp
+    return effective_dc_kwp
+
+
+def apply_specific_yield(totals: dict[str, Any], effective_dc_kwp: float | None) -> None:
+    """kWh per kWp for today and this month."""
+    if effective_dc_kwp and effective_dc_kwp > 0:
+        for yield_key, generation_key in (("specificYieldToday", "todayGeneration"), ("specificYieldMonth", "monthGeneration")):
+            if totals[generation_key] is not None:
+                totals[yield_key] = round(totals[generation_key] / effective_dc_kwp, 2)
+
+
+def remember_primary_device(acc: StoredAccount, devices: list[dict[str, Any]]) -> None:
+    """A plant with no chosen main inverter gets its first one saved, so a comparison viewer always shows the same device."""
+    if devices and not acc.primary_sn:
+        first_sn = devices[0].get("deviceSN")
+        if first_sn:
+            try:
+                update_account_primary_sn(acc.id, first_sn)
+                invalidate_accounts_cache(all_workspaces=True)
+            except Exception:
+                pass
+
+
+def apply_efficiency(totals: dict[str, Any], devices: list[dict[str, Any]]) -> None:
+    """DC to AC efficiency, only for a single inverter without a battery (otherwise the two sides are not comparable)."""
+    if len(devices) == 1 and devices[0]["hasBattery"] is False and devices[0]["detail"].get("batteryList") == []:
+        metrics = devices[0]["metricMap"]
+        pv_p = metrics.get("pvPower", {}).get("value")
+        gen_p = metrics.get("generationPower", {}).get("value")
+        if isinstance(pv_p, (int, float)) and pv_p >= 0.2 and isinstance(gen_p, (int, float)) and 0 <= gen_p <= pv_p:
+            totals["efficiencyPct"] = round(gen_p / pv_p * 100, 1)
+
+
+def round_totals(totals: dict[str, Any]) -> None:
+    for key in _TOTAL_KEYS_TO_ROUND:
+        if totals[key] is not None:
+            totals[key] = round(totals[key], 3)
+
+
+def fetch_account_snapshot(acc: StoredAccount, force_refresh: bool = False) -> dict[str, Any]:
+    """One plant: configured facts, FoxCloud details, quota and every device's live state, with totals."""
+    account_data = empty_account_data(acc)
+    try:
+        client = foxess(acc)
+        raw_devices = load_devices(acc, client)
+    except Exception as exc:
+        account_data["status"] = "error"
+        account_data["error"] = str(exc)
+        return account_data
+
+    load_plant_metadata(acc, client, account_data)
+    load_quota(acc, client, account_data, force_refresh)
+
+    totals = account_data["totals"]
+    soc_values: list[float] = []
+    for dev in raw_devices:
+        sn = dev.get("deviceSN", "")
+        online = dev.get("status") == 1
+        totals["deviceCount"] += 1
+        if online:
+            totals["onlineCount"] += 1
+        real_entry, real_datas, real_error = read_live(client, sn, online)
+        generation_data = read_generation(client, sn)
+        detail_data = read_device_detail(acc, client, sn)
+        metric_map = extract_metric_map(real_datas)
+        add_device_to_totals(totals, metric_map, generation_data, detail_data, soc_values)
+        scheduler_data = read_scheduler(acc, client, sn, detail_data)
+        account_data["devices"].append(device_entry(dev, detail_data, real_entry, real_error, real_datas, metric_map, generation_data, scheduler_data))
+
+    if soc_values:
+        totals["avgSoc"] = round(sum(soc_values) / len(soc_values), 1)
+    effective_dc_kwp = resolve_dc_capacity(acc, account_data)
+    apply_specific_yield(totals, effective_dc_kwp)
+    remember_primary_device(acc, account_data["devices"])
+    apply_efficiency(totals, account_data["devices"])
+    round_totals(totals)
+    return account_data
+
+
+# ---- the whole workspace -----------------------------------------------------------------------------------------
+
+def overview_any_age() -> dict[str, Any]:
+    """The plant list (names, devices, sizes, locations) of the last overview, however old.
+
+    History, comparison and cleaning work only need that structure, not the live reading, so they must not make
+    FoxESS calls just because the two-minute live reading expired.
+    """
+    cached = peek_cached("overview")
+    return cached if cached is not None else get_overview_data(refresh=False)
+
+
+def live_ttl() -> int:
+    """How long a live reading stays fresh: 2 minutes in daylight, 30 minutes after dark, when nothing is changing."""
+    return LIVE_CACHE_SECONDS if is_daytime() else 1800
+
+
+def get_overview_data(refresh: bool = False) -> dict[str, Any]:
+    if refresh:
+        return overview_compute(True)
+    # A reading up to 10 minutes old is shown at once and refreshed behind the scenes; the page labels the reading time.
+    # overview_compute stores its own result, so the wrapper does not.
+    return swr("overview", live_ttl(), max(600, live_ttl() * 4), lambda: overview_compute(False), cacheable=lambda r: False, warm=LIVE_CACHE_SECONDS - 10)
+
+
+def overview_compute(refresh: bool) -> dict[str, Any]:
+    with overview_lock():
+        cached = get_cached("overview", ttl=30 if refresh else live_ttl())
+        if cached is not None:
+            return {**cached, "cached": True}
+
+        # A restart empties memory, but the last overview is kept in the database: after dark (or while it is still
+        # fresh) it is served from there with no FoxESS call at all.
+        if not refresh:
+            stored = get_weather_cache(f"overview-snapshot:{workspace_id.get()}")
+            if stored is not None:
+                snap, saved_at = stored
+                age = time.time() - saved_at
+                if age < live_ttl() or (not is_daytime() and age < 18 * 3600):
+                    update_site_center(snap.get("accounts", []))
+                    return set_cached("overview", {**snap, "cached": True, "fromStore": True})
+
+        accounts = load_accounts()
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            jobs = [executor.submit(copy_context().run, fetch_account_snapshot, a, refresh) for a in accounts]
+            snapshots = [job.result() for job in jobs]
+        update_site_center(snapshots)
+        result = {
+            "fetchedAt": datetime.now(SOLAR_TIMEZONE).isoformat(timespec="seconds"),
+            "dayWindow": {"startHour": round(day_window_hours()[0], 2), "endHour": round(day_window_hours()[1], 2)},
+            "cacheTtlSeconds": LIVE_CACHE_SECONDS,
+            "foxessCalls": {"lastHour": foxess_call_stats(3600), "last24h": foxess_call_stats(86400)["total"]},
+            "settings": {
+                **get_settings(),
+                "temporaryStorage": RUNNING_ON_RENDER and get_storage_mode() == "sqlite",
+                "persistent": get_storage_mode() == "postgres",
+            },
+            "accounts": snapshots,
+            "cached": False,
+            "legacyVault": workspace_id.get() == OWNER_WORKSPACE and get_storage_mode() == "sqlite",
+        }
+        try:
+            put_weather_cache(f"overview-snapshot:{workspace_id.get()}", result)
+        except Exception:
+            pass
+        return set_cached("overview", result)

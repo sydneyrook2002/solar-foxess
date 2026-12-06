@@ -4,6 +4,8 @@ from unittest.mock import patch
 
 import foxess_gateway
 import cache as cache_mod
+import history_service
+import overview_service
 import server
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 import sun
@@ -95,10 +97,10 @@ class RestartAtNightMakesNoFoxessCalls(unittest.TestCase):
         import server
         snap = {"fetchedAt": "x", "accounts": [{"name": "Pugal", "siteMeta": {}}], "settings": {}}
         calls = []
-        with patch.object(server, "get_weather_cache", return_value=(snap, int(__import__("time").time()) - 3 * 3600)), \
-             patch.object(server, "_is_daytime", return_value=False), \
-             patch.object(server, "_fetch_account_snapshot", side_effect=lambda *a, **k: calls.append(1)), \
-             patch.object(server, "load_accounts", side_effect=lambda: calls.append(1) or []):
+        with patch.object(overview_service, "get_weather_cache", return_value=(snap, int(__import__("time").time()) - 3 * 3600)), \
+             patch.object(overview_service, "is_daytime", return_value=False), \
+             patch.object(overview_service, "fetch_account_snapshot", side_effect=lambda *a, **k: calls.append(1)), \
+             patch.object(overview_service, "load_accounts", side_effect=lambda: calls.append(1) or []):
             server._clear_cache()
             res = server._overview_compute(False)
         self.assertTrue(res.get("fromStore"))
@@ -112,7 +114,7 @@ class DaySavedAfterSunsetIsFinal(unittest.TestCase):
         evening = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=server.SOLAR_TIMEZONE).timestamp() + 20.5 * 3600
         self.assertLess(server._solar_day_final(day), evening)
         series = {"variable": "pvPower", "data": [{"time": f"{day} 12:00:00", "value": 1}]}
-        with patch.object(server, "get_history_day", return_value={"pvPower": (series, int(evening))}), \
+        with patch.object(history_service, "get_history_day", return_value={"pvPower": (series, int(evening))}), \
              patch.object(foxess_gateway, "FoxESSClient", side_effect=AssertionError("must not call FoxESS")):
             acc = type("A", (), {"api_key": "k", "base_url": "u"})()
             out = server._history_day_series(acc, "SN", day, ["pvPower"])

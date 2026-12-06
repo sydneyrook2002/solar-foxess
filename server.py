@@ -138,6 +138,20 @@ from cache import (
     warmer_loop as _warmer_loop,
 )
 
+# Readings and reports (database first, then FoxESS) live in history_service.py.
+from history_service import (
+    days_series as _days_series,
+    fault_history_raw as _fault_history_raw,
+    fetch_monthly_daily_kwh as _fetch_monthly_daily_kwh,
+    history_day_series as _history_day_series,
+    history_range as _history_range,
+    report_raw as _report_raw,
+)
+
+# The overview (every plant's live state) lives in overview_service.py.
+import overview_service
+from overview_service import live_ttl as _live_ttl, overview_any_age as _overview_any_age, overview_compute as _overview_compute
+
 # Usage records live in usage.py; the old private names stay so the rest of this file reads as before.
 import usage
 from usage import (
@@ -282,318 +296,6 @@ def _start_warmer() -> None:
     if os.environ.get("SOLAR_WARMER") == "1" or (os.environ.get("RENDER") and os.environ.get("SOLAR_WARMER") != "0"):
         Thread(target=_warmer_loop, daemon=True, name="cache-warmer").start()
         Thread(target=_usage_flush_loop, daemon=True, name="usage-flush").start()
-
-
-def _extract_metric_map(real_datas: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    metrics: dict[str, dict[str, Any]] = {}
-    for item in real_datas:
-        var = item.get("variable")
-        if var:
-            metrics[var] = {
-                "name": item.get("name", var),
-                "value": item.get("value"),
-                "unit": item.get("unit", ""),
-            }
-    return metrics
-
-
-def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> dict[str, Any]:
-    account_data: dict[str, Any] = {
-        "id": acc.id,
-        "name": acc.name,
-        "baseUrl": acc.base_url,
-        "dcCapacityKwp": acc.dc_capacity_kwp,
-        "arraySpec": acc.array_spec,
-        "siteMeta": acc.site_meta,
-        "siteSource": getattr(acc, "site_source", None),
-        "dcSource": getattr(acc, "dc_source", None),
-        "suggestion": getattr(acc, "suggestion", None),
-        "keyPreview": acc.key_preview,
-        "accessRole": acc.access_role,
-        "canEdit": acc.can_edit,
-        "isPrimary": acc.is_primary,
-        "status": "ok",
-        "error": None,
-        "plant": None,
-        "modules": [],
-        "apiQuota": None,
-        "devices": [],
-        "totals": {
-            "deviceCount": 0,
-            "onlineCount": 0,
-            "dcCapacityKwp": acc.dc_capacity_kwp,
-            "inverterCapacityKw": 0.0,
-            "pvPower": 0.0,
-            "generationPower": 0.0,
-            "loadsPower": 0.0,
-            "feedinPower": 0.0,
-            "gridConsumptionPower": 0.0,
-            "todayGeneration": None,
-            "monthGeneration": None,
-            "cumulativeGeneration": None,
-            "specificYieldToday": None,
-            "specificYieldMonth": None,
-            "efficiencyPct": None,
-            "avgSoc": None,
-            "pv1Volt": None,
-            "pv1Current": None,
-            "pv1Power": None,
-            "rVolt": None,
-            "rCurrent": None,
-            "rFreq": None,
-            "invTemp": None,
-            "boostTemp": None,
-            "ambientTemp": None,
-            "faultCount": 0,
-        },
-    }
-
-    try:
-        client = foxess(acc)
-        devices_resp = _cached_foxess_read(f"devices:{acc.id}", 900, client.list_devices)
-        raw_devices = devices_resp.get("data", []) if isinstance(devices_resp, dict) else []
-        if not acc.can_edit:
-            raw_devices = [device for device in raw_devices if acc.primary_sn and device.get("deviceSN") == acc.primary_sn]
-    except Exception as exc:
-        account_data["status"] = "error"
-        account_data["error"] = str(exc)
-        return account_data
-
-    # Enrich with plant metadata (exact DC kWp capacity, city, timezone, install date), logger modules, and API quota
-    plant_details_by_id: dict[str, dict[str, Any]] = {}
-    if acc.can_edit:
-        try:
-            plant_list_resp = _cached_foxess_read(f"plants:{acc.id}", DEVICE_METADATA_SECONDS, client.get_plant_list)
-            plant_items = plant_list_resp.get("data", []) if isinstance(plant_list_resp, dict) else []
-            for p_item in plant_items[:3]:
-                sid = p_item.get("stationID")
-                if not sid:
-                    continue
-                try:
-                    p_det = _cached_foxess_read(f"plant:{acc.id}:{sid}", DEVICE_METADATA_SECONDS, lambda: client.get_plant_detail(sid))
-                    if isinstance(p_det, dict):
-                        plant_details_by_id[sid] = {
-                            "stationID": sid,
-                            "stationName": p_det.get("stationName") or p_item.get("name"),
-                            "capacityKwp": p_det.get("capacity"),
-                            "city": p_det.get("city"),
-                            "country": p_det.get("country"),
-                            "address": p_det.get("address"),
-                            "postcode": p_det.get("postcode"),
-                            "timezone": p_det.get("timezone") or p_item.get("ianaTimezone"),
-                            "createDate": p_det.get("createDate"),
-                            "vppControl": p_item.get("vppControl"),
-                        }
-                except Exception:
-                    plant_details_by_id[sid] = {
-                        "stationID": sid,
-                        "stationName": p_item.get("name"),
-                        "timezone": p_item.get("ianaTimezone"),
-                    }
-            if plant_details_by_id:
-                account_data["plant"] = next(iter(plant_details_by_id.values()))
-        except Exception:
-            pass
-
-        try:
-            mod_resp = _cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list)
-            if isinstance(mod_resp, dict):
-                account_data["modules"] = mod_resp.get("data", [])
-        except Exception:
-            pass
-
-    # Every linked plant's key has its own daily allowance, so the owner and the people comparing can all see it.
-    # Comparison keys are read less often so that looking never eats into someone else's allowance.
-    try:
-        quota_key = f"quota:{acc.id}"
-        quota_resp = client.get_access_count() if force_refresh else _cached_foxess_read(quota_key, 600, client.get_access_count)
-        if force_refresh and quota_resp is not None:
-            _set_cached(quota_key, quota_resp)
-        if isinstance(quota_resp, dict):
-            account_data["apiQuota"] = quota_resp
-    except Exception as exc:
-        account_data["apiQuotaError"] = str(exc)[:160]
-
-    soc_values: list[float] = []
-
-    for dev in raw_devices:
-        sn = dev.get("deviceSN", "")
-        dev_status = dev.get("status")
-        account_data["totals"]["deviceCount"] += 1
-        if dev_status == 1:
-            account_data["totals"]["onlineCount"] += 1
-
-        real_entry: dict[str, Any] = {}
-        real_datas: list[dict[str, Any]] = []
-        real_error: str | None = None
-        if sn and client.allow_live("get_real_time_data", dev_status == 1):  # an offline inverter has nothing live to report
-            try:
-                real_res = client.get_real_time_data(sn=sn, variables=None)
-                if isinstance(real_res, list) and real_res:
-                    real_entry = real_res[0]
-                    real_datas = real_entry.get("datas", [])
-            except Exception as exc:
-                real_error = str(exc)
-
-        generation_data: dict[str, Any] = {}
-        if sn:
-            try:
-                gen_res = client.get_generation(sn=sn)
-                if isinstance(gen_res, dict):
-                    generation_data = {
-                        k: (round(float(v), 2) if k in ("today", "month", "cumulative") and isinstance(v, (int, float)) else v)
-                        for k, v in gen_res.items()
-                    }
-            except Exception:
-                generation_data = {}
-
-        detail_data: dict[str, Any] = {}
-        if sn:
-            try:
-                det_res = _cached_foxess_read(f"device:{acc.id}:{sn}", DEVICE_METADATA_SECONDS, lambda: client.get_device_detail(sn=sn))
-                if isinstance(det_res, dict):
-                    detail_data = det_res
-            except Exception:
-                detail_data = {}
-
-        metric_map = _extract_metric_map(real_datas)
-
-        def _num(var_names: list[str]) -> float:
-            for vn in var_names:
-                val = metric_map.get(vn, {}).get("value")
-                if isinstance(val, (int, float)):
-                    return float(val)
-            return 0.0
-
-        def _opt_num(var_name: str) -> float | None:
-            val = metric_map.get(var_name, {}).get("value")
-            return float(val) if isinstance(val, (int, float)) else None
-
-        cap = detail_data.get("capacity")
-        if isinstance(cap, (int, float)):
-            account_data["totals"]["inverterCapacityKw"] += float(cap)
-
-        account_data["totals"]["pvPower"] += _num(["pvPower"])
-        account_data["totals"]["generationPower"] += _num(["generationPower"])
-        account_data["totals"]["loadsPower"] += _num(["loadsPower"])
-        account_data["totals"]["feedinPower"] += _num(["feedinPower"])
-        account_data["totals"]["gridConsumptionPower"] += _num(["gridConsumptionPower"])
-
-        fault_raw = metric_map.get("currentFaultCount", {}).get("value")
-        try:
-            account_data["totals"]["faultCount"] += int(fault_raw or 0)
-        except (TypeError, ValueError):
-            pass
-
-        if account_data["totals"]["pv1Volt"] is None:
-            account_data["totals"]["pv1Volt"] = _opt_num("pv1Volt")
-            account_data["totals"]["pv1Current"] = _opt_num("pv1Current")
-            account_data["totals"]["pv1Power"] = _opt_num("pv1Power")
-            account_data["totals"]["rVolt"] = _opt_num("RVolt")
-            account_data["totals"]["rCurrent"] = _opt_num("RCurrent")
-            account_data["totals"]["rFreq"] = _opt_num("RFreq")
-            account_data["totals"]["invTemp"] = _opt_num("invTemperation")
-            account_data["totals"]["boostTemp"] = _opt_num("boostTemperation")
-            account_data["totals"]["ambientTemp"] = _opt_num("ambientTemperation")
-
-        soc_val = metric_map.get("SoC", {}).get("value")
-        if isinstance(soc_val, (int, float)):
-            soc_values.append(float(soc_val))
-
-        for source_key, total_key in (("today", "todayGeneration"), ("month", "monthGeneration"), ("cumulative", "cumulativeGeneration")):
-            value = generation_data.get(source_key)
-            if isinstance(value, (int, float)) and value >= 0:
-                totals = account_data["totals"]
-                totals[total_key] = (totals[total_key] or 0.0) + float(value)
-
-        scheduler_data: dict[str, Any] | None = None
-        if sn and isinstance(detail_data.get("function"), dict) and detail_data["function"].get("scheduler"):
-            try:
-                sched_res = _cached_foxess_read(f"scheduler:{acc.id}:{sn}", 900, lambda: client.get_scheduler(sn=sn))
-                if isinstance(sched_res, dict):
-                    scheduler_data = sched_res
-            except Exception:
-                scheduler_data = None
-
-        account_data["devices"].append(
-            {
-                "deviceSN": sn,
-                "deviceType": dev.get("deviceType"),
-                "stationName": dev.get("stationName"),
-                "stationID": dev.get("stationID") or detail_data.get("stationID"),
-                "moduleSN": dev.get("moduleSN"),
-                "status": dev_status,
-                "hasBattery": dev.get("hasBattery"),
-                "hasPV": dev.get("hasPV"),
-                "lastUpdateTime": real_entry.get("time"),
-                "realTimeError": real_error,
-                "variables": real_datas,
-                "metricMap": metric_map,
-                "generation": generation_data,
-                "detail": detail_data,
-                "scheduler": scheduler_data,
-                "rawDevice": dev,
-            }
-        )
-
-    if soc_values:
-        account_data["totals"]["avgSoc"] = round(sum(soc_values) / len(soc_values), 1)
-
-    plant_dc_kwp = None
-    if isinstance(account_data.get("plant"), dict):
-        cap_val = account_data["plant"].get("capacityKwp")
-        if isinstance(cap_val, (int, float)) and cap_val > 0:
-            plant_dc_kwp = float(cap_val)
-
-    site_prof = resolve_site_profile(acc.site_meta, acc.array_spec)
-    effective_dc_kwp = acc.dc_capacity_kwp or plant_dc_kwp or site_prof.get("specCapacityKwp")
-    dc_source = "configured" if acc.dc_capacity_kwp else "foxcloud" if plant_dc_kwp else "array-spec" if site_prof.get("specCapacityKwp") else None
-    if site_prof.get("specCapacityKwp") and acc.dc_capacity_kwp is None:
-        effective_dc_kwp = site_prof["specCapacityKwp"]
-        dc_source = "array-spec"
-    if effective_dc_kwp:
-        account_data["dcCapacitySource"] = dc_source  # "foxcloud" means unverified: FoxCloud's own plant size
-        account_data["dcCapacityKwp"] = effective_dc_kwp
-        account_data["totals"]["dcCapacityKwp"] = effective_dc_kwp
-
-    totals = account_data["totals"]
-    if effective_dc_kwp and effective_dc_kwp > 0:
-        for yield_key, generation_key in (("specificYieldToday", "todayGeneration"), ("specificYieldMonth", "monthGeneration")):
-            if totals[generation_key] is not None:
-                totals[yield_key] = round(totals[generation_key] / effective_dc_kwp, 2)
-
-    devices = account_data["devices"]
-    if devices and not acc.primary_sn:
-        first_sn = devices[0].get("deviceSN")
-        if first_sn:
-            try:
-                update_account_primary_sn(acc.id, first_sn)
-                invalidate_accounts_cache(all_workspaces=True)
-            except Exception:
-                pass
-    if len(devices) == 1 and devices[0]["hasBattery"] is False and devices[0]["detail"].get("batteryList") == []:
-        metrics = devices[0]["metricMap"]
-        pv_p = metrics.get("pvPower", {}).get("value")
-        gen_p = metrics.get("generationPower", {}).get("value")
-        if isinstance(pv_p, (int, float)) and pv_p >= 0.2 and isinstance(gen_p, (int, float)) and 0 <= gen_p <= pv_p:
-            totals["efficiencyPct"] = round(gen_p / pv_p * 100, 1)
-
-    for key in (
-        "dcCapacityKwp",
-        "inverterCapacityKw",
-        "pvPower",
-        "generationPower",
-        "loadsPower",
-        "feedinPower",
-        "gridConsumptionPower",
-        "todayGeneration",
-        "monthGeneration",
-        "cumulativeGeneration",
-    ):
-        if account_data["totals"][key] is not None:
-            account_data["totals"][key] = round(account_data["totals"][key], 3)
-
-    return account_data
 
 
 class AccountPayload(BaseModel):
@@ -1094,71 +796,9 @@ def post_restore_vault(payload: VaultRestorePayload) -> dict[str, Any]:
     return res
 
 
-def _overview_any_age() -> dict[str, Any]:
-    """The plant list (names, devices, sizes, locations) of the last overview, however old.
-
-    History, comparison and cleaning work only need that structure, not the live reading, so they must not make
-    FoxESS calls just because the two-minute live reading expired.
-    """
-    cached = peek_cached("overview")
-    return cached if cached is not None else get_overview(refresh=False)
-
-
-def _live_ttl() -> int:
-    """How long a live reading stays fresh: 2 minutes in daylight, 30 minutes after dark, when nothing is changing."""
-    return LIVE_CACHE_SECONDS if _is_daytime() else 1800
-
-
 @app.get("/api/overview")
 def get_overview(refresh: bool = Query(False)) -> dict[str, Any]:
-    if refresh:
-        return _overview_compute(True)
-    # A reading up to 10 minutes old is shown at once and refreshed behind the scenes; the page labels the reading time.
-    # _overview_compute stores its own result, so the wrapper does not.
-    return _swr("overview", _live_ttl(), max(600, _live_ttl() * 4), lambda: _overview_compute(False), cacheable=lambda r: False, warm=LIVE_CACHE_SECONDS - 10)
-
-
-def _overview_compute(refresh: bool) -> dict[str, Any]:
-    with _overview_lock():
-        cached = _get_cached("overview", ttl=30 if refresh else _live_ttl())
-        if cached is not None:
-            return {**cached, "cached": True}
-
-        # A restart empties memory, but the last overview is kept in the database: after dark (or while it is still
-        # fresh) it is served from there with no FoxESS call at all.
-        if not refresh:
-            stored = get_weather_cache(f"overview-snapshot:{workspace_id.get()}")
-            if stored is not None:
-                snap, saved_at = stored
-                age = time.time() - saved_at
-                if age < _live_ttl() or (not _is_daytime() and age < 18 * 3600):
-                    _update_site_center(snap.get("accounts", []))
-                    return _set_cached("overview", {**snap, "cached": True, "fromStore": True})
-
-        accounts = load_accounts()
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            jobs = [executor.submit(copy_context().run, _fetch_account_snapshot, a, refresh) for a in accounts]
-            snapshots = [job.result() for job in jobs]
-        _update_site_center(snapshots)
-        result = {
-            "fetchedAt": datetime.now(SOLAR_TIMEZONE).isoformat(timespec="seconds"),
-            "dayWindow": {"startHour": round(_day_window_hours()[0], 2), "endHour": round(_day_window_hours()[1], 2)},
-            "cacheTtlSeconds": LIVE_CACHE_SECONDS,
-            "foxessCalls": {"lastHour": foxess_call_stats(3600), "last24h": foxess_call_stats(86400)["total"]},
-            "settings": {
-                **get_settings(),
-                "temporaryStorage": RUNNING_ON_RENDER and get_storage_mode() == "sqlite",
-                "persistent": get_storage_mode() == "postgres",
-            },
-            "accounts": snapshots,
-            "cached": False,
-            "legacyVault": workspace_id.get() == OWNER_WORKSPACE and get_storage_mode() == "sqlite",
-        }
-        try:
-            put_weather_cache(f"overview-snapshot:{workspace_id.get()}", result)
-        except Exception:
-            pass
-        return _set_cached("overview", result)
+    return overview_service.get_overview_data(refresh)
 
 
 @app.get("/api/variables")
@@ -1213,107 +853,6 @@ def get_device_report(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return _set_cached(cache_key, {"dimension": dimension, "year": y, "month": m, "day": d, "data": data})
-
-
-def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-    """variable -> series for one solar day. A finished day is read from the database; only what it lacks is fetched
-    from FoxESS (and kept). Today is always fetched live, since it is still changing."""
-    day_start = int(datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=SOLAR_TIMEZONE).timestamp())
-    day_end = day_start + 86_400
-    now = time.time()
-    final_ts = _solar_day_final(day_iso)
-    finished = now >= final_ts
-    stored = (prefetched if prefetched is not None else get_history_day(sn, day_iso, variables)) if finished else {}
-    out: dict[str, dict[str, Any]] = {}
-    missing: list[str] = []
-    live_key = None
-    if not finished:
-        # Today is still changing, but FoxESS only reports every 5 minutes. Every screen and every period (today, 3 days, 7 days)
-        # shares one copy for four minutes instead of each asking FoxESS again.
-        live_key = f"live-day:{sn}:{day_iso}:{','.join(variables)}"
-        shared = _get_cached(live_key, ttl=240)
-        if shared is not None:
-            return shared
-    for v in variables:
-        hit = stored.get(v)
-        # Kept only if fetched after the day's data stopped changing; otherwise fetch it once more and keep that.
-        if hit and hit[1] >= final_ts:
-            out[v] = hit[0]
-        else:
-            missing.append(v)
-    if missing:
-        client = foxess(acc)
-        with foxess_purpose("past-day" if finished else "today-live"):
-            res = client.get_history_data(sn=sn, variables=missing, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
-        got = {s.get("variable"): s for item in (res if isinstance(res, list) else []) for s in item.get("datas", [])}
-        fresh = {v: got.get(v) or {"variable": v, "unit": "", "name": v, "data": []} for v in missing}
-        out.update(fresh)
-        # A blank answer for the whole day is not kept (it may be a hiccup, and asking again is cheap); a day with
-        # any data is, including variables that are quiet that day.
-        # A day that is a few days old and still empty is genuinely empty (before the plant existed or was installed): keep that too,
-        # or every longer view would ask FoxESS about those days again and again.
-        long_gone = day_end <= now - 2 * 86_400
-        if finished and (any(v.get("data") for v in fresh.values()) or long_gone):
-            put_history_day(sn, day_iso, fresh)
-    if live_key is not None:
-        _set_cached(live_key, out)
-    return out
-
-
-def _days_series(acc: AccountConfig, sn: str, days: list[str], variables: list[str]) -> list[dict[str, dict[str, Any]]]:
-    """_history_day_series for several days, with every finished day read from the database in ONE query (a trip to the
-    database costs ~200 ms from Render, so one per day made a week-long page wait seconds)."""
-    now = time.time()
-    done = [d for d in days if now >= _solar_day_final(d)]
-    stored_days = get_history_days(sn, done, variables) if done else {}
-    return _run_in_pool(lambda d: _history_day_series(acc, sn, d, variables, stored_days.get(d, {}) if d in done else None), days, 3)
-
-
-def _history_range(acc: AccountConfig, sn: str, begin_ms: int, end_ms: int, variables: list[str]) -> list[dict[str, Any]]:
-    """The series for a window, built from whole days that come from the database (see _history_day_series)."""
-    first = datetime.fromtimestamp(begin_ms / 1000, SOLAR_TIMEZONE).date()
-    last = datetime.fromtimestamp(end_ms / 1000, SOLAR_TIMEZONE).date()
-    days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
-    merged: dict[str, dict[str, Any]] = {}
-    for series_map in _days_series(acc, sn, days, variables):
-        for v, series in series_map.items():
-            slot = merged.setdefault(v, {**{k: val for k, val in series.items() if k != "data"}, "data": []})
-            for pt in series.get("data", []):
-                ms = _local_ms(pt.get("time", ""))
-                if ms is not None and begin_ms <= ms <= end_ms:
-                    slot["data"].append(pt)
-    return [merged[v] for v in variables if v in merged]
-
-
-def _report_raw(acc: AccountConfig, sn: str, dimension: str, year: int, month: int | None, day: int | None, variables: list[str] | None = None) -> Any:
-    """An energy report (day, month or year). A finished period is read from the database for good; the running one briefly."""
-    store_key = f"rep:{dimension}:{year}-{month or 0}-{day or 0}"
-    var = ",".join(variables or ["default"])
-    hit = get_history_day(sn, store_key, [var]).get(var)
-    night = not _is_daytime()
-    running_fresh = 6 * 3600 if night else (CACHE_TTL_SECONDS if dimension == "day" else 900)  # after dark nothing changes
-    final = _solar_day_final(f"{year:04d}-{month or 1:02d}-{day or 1:02d}") if dimension == "day" else _period_end(dimension, year, month, day) + 3600
-    if hit and (hit[1] >= final or time.time() - hit[1] < running_fresh):
-        return hit[0]["res"]
-    client = foxess(acc)
-    with foxess_purpose("past-day" if time.time() >= final else "today-live"):
-        res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
-    put_history_day(sn, store_key, {var: {"variable": var, "res": res}})
-    return res
-
-
-def _fault_history_raw(acc: AccountConfig, sn: str, day_iso: str) -> Any:
-    """Fault records for one day. A finished day is read from the database for good; today is always live."""
-    final_ts = _solar_day_final(day_iso)
-    finished = time.time() >= final_ts
-    hit = get_history_day(sn, day_iso, ["faults"]).get("faults") if finished else None
-    if hit and hit[1] >= final_ts:
-        return hit[0]["raw"]
-    with foxess_purpose("past-day" if finished else "today-live"):
-        raw = foxess(acc).get_fault_history(sn, day_iso)
-    if finished:
-        put_history_day(sn, day_iso, {"faults": {"variable": "faults", "raw": raw}})
-    return raw
 
 
 @app.get("/api/accounts/{account_id}/devices/{sn}/history")
@@ -1486,7 +1025,7 @@ def _account_weather_compute(account_id: str, hours: int, start_date: str | None
     acc = get_account_or_404(account_id)
     # A finished day needs no live reading, so it must not trigger FoxESS calls; only a window that includes today does.
     includes_today = not start_date or (end_date or start_date) >= datetime.now(SOLAR_TIMEZONE).date().isoformat()
-    overview = get_overview(refresh=False) if includes_today else _overview_any_age()
+    overview = overview_service.get_overview_data(refresh=False) if includes_today else _overview_any_age()
     acc_list = overview.get("accounts", [])
     acc_snap = next((a for a in acc_list if a["id"] == account_id), None)
     if not acc_snap:
@@ -1836,35 +1375,6 @@ def compare_monthly_drift(
             "plants": plants_out,
         },
     )
-
-
-def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: int, refresh: bool = False, *, fail_on_error: bool = False, stored: dict[str, Any] | None = None) -> dict[str, float]:
-    cache_key = f"daily-report:{acc_cfg.id}:{sn}:{year}:{month:02d}"
-    cached = _get_cached(cache_key, force_refresh=refresh, ttl=1800)
-    if cached is not None:
-        return cached
-    # A finished month is read from the database for good; the running month is kept for half an hour.
-    store_key = f"report:{year:04d}-{month:02d}"
-    if not refresh:
-        hit = (stored if stored is not None else get_history_day(sn, store_key, ["generation"])).get("generation")
-        if hit:
-            month_end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=SOLAR_TIMEZONE).timestamp()
-            if hit[1] >= month_end + 86_400 or time.time() - hit[1] < 1800:
-                return _set_cached(cache_key, hit[0]["days"])
-    client = foxess(acc_cfg)
-    daily_map: dict[str, float] = {}
-    try:
-        res = client.get_report(sn=sn, dimension="month", year=year, month=month, variables=["generation"])
-        if isinstance(res, list) and res:
-            for idx, val in enumerate(res[0].get("values", [])[:calendar.monthrange(year, month)[1]], start=1):
-                if isinstance(val, (int, float)) and val > 0:
-                    daily_map[f"{year:04d}-{month:02d}-{idx:02d}"] = round(float(val), 3)
-    except Exception:
-        if fail_on_error:
-            raise
-        return {}
-    put_history_day(sn, store_key, {"generation": {"variable": "generation", "days": daily_map}})
-    return _set_cached(cache_key, daily_map)
 
 
 _BENCH_DAY_CACHE: dict[tuple[str, str, str], list[tuple[int, float]]] = {}

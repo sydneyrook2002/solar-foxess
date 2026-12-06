@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import foxess_gateway
 import cache as cache_mod
+import history_service
 import server
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 import storage
@@ -72,7 +73,7 @@ class HistoryStoreTest(unittest.TestCase):
                     today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
                     n = len(calls)
                     # Daytime: today is never saved, and is shared for four minutes only (FoxESS reports every five).
-                    with patch.object(server, "_solar_day_final", lambda d: time.time() + 3600):
+                    with patch.object(history_service, "solar_day_final", lambda d: time.time() + 3600):
                         server._history_day_series(acc, "SN9", today, ["generationPower"])
                         server._history_day_series(acc, "SN9", today, ["generationPower"])
                         self.assertEqual(len(calls), n + 1)
@@ -80,7 +81,7 @@ class HistoryStoreTest(unittest.TestCase):
                         server._history_day_series(acc, "SN9", today, ["generationPower"])
                         self.assertEqual(len(calls), n + 2)
                     # After the solar day is over today is final: fetched once, then read from the database for good.
-                    with patch.object(server, "_solar_day_final", lambda d: time.time() - 10):
+                    with patch.object(history_service, "solar_day_final", lambda d: time.time() - 10):
                         server._history_day_series(acc, "SN9", today, ["generationPower"])
                         k = len(calls)
                         cache_mod._cache.clear()
