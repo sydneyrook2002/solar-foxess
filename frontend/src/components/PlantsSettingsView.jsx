@@ -35,6 +35,9 @@ function UsageCard() {
           {Object.entries(today.byPlant || {}).map(([plant, n]) => <li key={plant}><strong>{plant}</strong><span> {n}</span></li>)}
         </ul>
       )}
+      {Object.keys(usage?.days?.[0]?.weather || {}).length > 0 && (
+        <p className="pd-foot">Sunlight data requests today: {Object.entries(usage.days[0].weather).map(([k, n]) => `${k} ${n}`).join(' · ')}</p>
+      )}
       {days.length > 1 && <p className="pd-foot">Last days: {days.slice(1).map((d) => `${d.day.slice(5)}: ${d.total}`).join(' · ')}</p>}
     </Card>
   );

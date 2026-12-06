@@ -33,7 +33,23 @@ def get_last_weather_error() -> str | None:
     return _last_wx_error
 
 
+_WX_CALLS: list[tuple[float, str, str]] = []
+_WX_CALLS_LOCK = Lock()
+
+
+def drain_weather_calls() -> list[tuple[float, str, str]]:
+    """Requests sent to the weather providers since the last call: (time, endpoint, provider)."""
+    with _WX_CALLS_LOCK:
+        out = list(_WX_CALLS)
+        _WX_CALLS.clear()
+    return out
+
+
 def _http_get_json(base_url: str, params: dict[str, Any], timeout: float = 9.0) -> dict[str, Any]:
+    host = urllib.parse.urlparse(base_url)
+    with _WX_CALLS_LOCK:
+        _WX_CALLS.append((time.time(), host.path.strip("/").split("/")[-1] or host.netloc, "NASA POWER" if "nasa" in host.netloc else "Open-Meteo"))
+        del _WX_CALLS[:-2000]
     url = f"{base_url}?{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(
         url,
@@ -245,6 +261,54 @@ def _store_days(base: str, payload: dict[str, Any], today_ist: date) -> None:
             continue
         batch[f"v4d:{base}:{day_iso}"] = {"final": bool(is_past and satellite), "meta": meta, **parts}
     _day_cache_put_many(batch)  # one connection for every day
+
+
+def store_contributed_weather(
+    latitude: float, longitude: float, tilt_deg: float | None, compass_facing_deg: float | None,
+    hours: list[dict[str, Any]], minutely15: list[dict[str, Any]], tilted: bool,
+) -> int:
+    """Keep sunlight data a browser fetched from Open-Meteo, for when the server's own address is refused.
+    Stored per day under the same key the server's own fetch uses, so every page and plant picks it up. Returns days kept."""
+    use_tilted = bool(tilted and tilt_deg is not None and compass_facing_deg is not None and tilt_deg >= 0)
+    om_az = compass_to_open_meteo_azimuth(compass_facing_deg) if use_tilted else 0.0
+    tilt_val = round(float(tilt_deg), 1) if use_tilted else 0.0
+    day_base = f"{float(latitude):.4f},{float(longitude):.4f}:{use_tilted}:{tilt_val}:{om_az}"
+    clean_hours = []
+    for h in hours:
+        iso = str(h.get("isoHour", ""))
+        if len(iso) < 16 or not iso[:4].isdigit():
+            continue
+        def num(key, lo, hi):
+            v = h.get(key)
+            return float(v) if isinstance(v, (int, float)) and lo <= v <= hi else None
+        clean_hours.append({
+            "isoHour": iso[:13].replace("T", " ") + ":00", "date": iso[:10], "hour": int(iso[11:13]),
+            "ghiWm2": num("ghiWm2", 0, 1500), "gtiWm2": num("gtiWm2", 0, 1500) if use_tilted else None,
+            "tilted": bool(use_tilted and num("gtiWm2", 0, 1500) is not None),
+            "directWm2": num("directWm2", 0, 1500), "diffuseWm2": num("diffuseWm2", 0, 1500),
+            "cloudPct": num("cloudPct", 0, 100), "tempC": num("tempC", -60, 70),
+        })
+    clean_m15 = []
+    for m in minutely15:
+        iso = str(m.get("isoTime", ""))
+        if len(iso) < 16 or not iso[:4].isdigit():
+            continue
+        g = m.get("ghiWm2"); t = m.get("gtiWm2")
+        clean_m15.append({
+            "isoTime": iso.replace("T", " "), "date": iso[:10], "hour": int(iso[11:13]),
+            "ghiWm2": float(g) if isinstance(g, (int, float)) and 0 <= g <= 1500 else None,
+            "gtiWm2": float(t) if use_tilted and isinstance(t, (int, float)) and 0 <= t <= 1500 else None,
+        })
+    if not clean_hours:
+        return 0
+    payload = {
+        "source": "Open-Meteo (via browser)", "tiltedPlane": any(h["tilted"] for h in clean_hours),
+        "tiltDeg": tilt_val if use_tilted else None, "compassFacingDeg": compass_facing_deg if use_tilted else None,
+        "hours": clean_hours, "minutely15": clean_m15,
+    }
+    before = len({h["date"] for h in clean_hours})
+    _store_days(day_base, payload, datetime.now(SOLAR_TIMEZONE).date())
+    return before
 
 
 def fetch_hourly_solar_weather(

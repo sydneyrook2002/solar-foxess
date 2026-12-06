@@ -47,7 +47,7 @@ from api_key import FoxESSAuthError, retrieve_or_create_foxess_api_key
 from foxess_client import call_stats as foxess_call_stats, drain_pending_calls, foxess_purpose, register_key_label
 from foxess_client import FoxESSClient, FoxESSError
 NEIGHBOUR_KM = float(os.environ.get("SOLAR_NEIGHBOUR_KM", "1.0"))
-from weather_client import fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi, get_last_weather_error, resolve_location_query
+from weather_client import store_contributed_weather, drain_weather_calls, fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi, get_last_weather_error, resolve_location_query
 from storage import (
     add_foxess_usage,
     get_weather_cache,
@@ -346,7 +346,7 @@ def _warm_once() -> None:
         # Nobody is looking: spend no FoxESS or Open-Meteo calls at all.
         if now - _workspace_activity.get(e["ws"], -1e9) > WARM_WHILE_ACTIVE_SECONDS:
             continue
-        if busy or (age is not None and age < e["warm"] * (6 if night else 1)):
+        if busy or (age is not None and age < e["warm"] * (6 if night else 1)) or now < e.get("fail_until", 0):
             continue
         with _cache_lock:
             _swr_inflight.add(scoped_key)
@@ -355,7 +355,10 @@ def _warm_once() -> None:
             result = e["compute"]()
             if e["cacheable"](result):
                 _set_cached(e["key"], result)
+        except HTTPException:
+            _swr_registry.pop(scoped_key, None)  # a request that is simply invalid (e.g. a future date) is never worth retrying
         except Exception:  # noqa: BLE001
+            e["fail_until"] = time.monotonic() + 600  # back off instead of retrying every 30 seconds
             logging.getLogger("uvicorn.error").exception("warmer failed for %s", e["key"])
         finally:
             workspace_id.reset(token)
@@ -375,6 +378,9 @@ def _warmer_loop() -> None:
 
 def _flush_usage() -> None:
     rows: dict[tuple[str, str, str, str], int] = {}
+    for ts, host, label in drain_weather_calls():
+        day = datetime.fromtimestamp(ts, SOLAR_TIMEZONE).date().isoformat()
+        rows[(day, label, "weather", host)] = rows.get((day, label, "weather", host), 0) + 1
     for ts, path, purpose, plant in drain_pending_calls():
         day = datetime.fromtimestamp(ts, SOLAR_TIMEZONE).date().isoformat()
         key = (day, plant, purpose, path.rsplit("/", 1)[-1])
@@ -399,7 +405,10 @@ def get_foxess_usage_report(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]
     rows = get_foxess_usage(since)
     per_day: dict[str, dict[str, Any]] = {}
     for r in rows:
-        d = per_day.setdefault(r["day"], {"day": r["day"], "total": 0, "byPurpose": {}, "byPlant": {}})
+        d = per_day.setdefault(r["day"], {"day": r["day"], "total": 0, "byPurpose": {}, "byPlant": {}, "weather": {}})
+        if r["purpose"] == "weather":  # sunlight-provider requests are counted apart from FoxESS calls
+            d["weather"][r["plant"]] = d["weather"].get(r["plant"], 0) + r["n"]
+            continue
         d["total"] += r["n"]
         d["byPurpose"][r["purpose"]] = d["byPurpose"].get(r["purpose"], 0) + r["n"]
         d["byPlant"][r["plant"]] = d["byPlant"].get(r["plant"], 0) + r["n"]
@@ -806,6 +815,32 @@ class AccountUpdatePayload(BaseModel):
     clearArraySpec: bool = False
     siteMeta: dict[str, Any] | None = None
     clearSiteMeta: bool = False
+
+
+class WeatherContribution(BaseModel):
+    latitude: float
+    longitude: float
+    tiltDeg: float | None = None
+    facingDeg: float | None = None
+    tilted: bool = False
+    hours: list[dict[str, Any]] = Field(default_factory=list, max_length=24 * 70)
+    minutely15: list[dict[str, Any]] = Field(default_factory=list, max_length=96 * 70)
+
+
+@app.post("/api/weather/contribute")
+def contribute_weather(payload: WeatherContribution) -> dict[str, Any]:
+    """The browser asked Open-Meteo itself (the server's address is refused) and hands the answer over. Accepted only for a
+    place one of this workspace's own plants is pinned at, and only plausible values are kept."""
+    def pinned(a: Any) -> bool:
+        m = a.site_meta or {}
+        try:
+            return abs(float(m["latitude"]) - payload.latitude) < 0.0006 and abs(float(m["longitude"]) - payload.longitude) < 0.0006
+        except (KeyError, TypeError, ValueError):
+            return False
+    if not any(pinned(a) for a in load_accounts()):
+        raise HTTPException(status_code=400, detail="Sunlight data is only accepted for a place one of your plants is pinned at.")
+    kept = store_contributed_weather(payload.latitude, payload.longitude, payload.tiltDeg, payload.facingDeg, payload.hours, payload.minutely15, payload.tilted)
+    return {"daysKept": kept}
 
 
 class FoxESSLoginPayload(BaseModel):

@@ -1,9 +1,10 @@
 import { isNearby } from '../geo';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, ArrowLeftRight, BarChart3, CalendarDays, Check, Cloud, Download, Gauge, Medal, Plus, Settings2, Sparkles, Sunrise, TowerControl, TriangleAlert, Users, Zap,
 } from 'lucide-react';
-import { getDiagnostics, getExportUrl } from '../api';
+import { getDiagnostics, getExportUrl, postWeatherContribution } from '../api';
+import { contributeWeather } from '../weatherContribute';
 import { isDaylightIST, toSolarDatetimeInput } from '../solarTime';
 import { Card, Chart, Empty, InsightsCard, More, Retry, Segmented, Skeleton, axisTheme, zoom } from './PlantDashboard';
 import { DayChannels, LongTerm, Moment, MomentHint, PairGap, PlantCards, Scorecard } from './CompareDetails';
@@ -32,6 +33,7 @@ function rangeFor(period, custom) {
 function useDiagnostics({ ids, reference, period, custom, guide, active, version }) {
   const [res, setRes] = useState({ key: null });
   const [tick, setTick] = useState(0);
+  const contributed = useRef({});
   const [start, end] = useMemo(() => rangeFor(period, custom), [period, custom, version, tick]);
   // A range that ended more than an hour ago cannot change, so a new overview reading must not re-fetch it.
   const live = isDaylightIST() && end >= toSolarDatetimeInput(new Date(Date.now() - 3_600_000));
@@ -43,7 +45,18 @@ function useDiagnostics({ ids, reference, period, custom, guide, active, version
     if (!active || !(start < end)) return undefined;
     let alive = true; let attempt = 0; let timer;
     const run = () => getDiagnostics({ startDate: start, endDate: end, referenceId: reference, accountIds: ids, voltThreshold: guide })
-      .then((diag) => alive && setRes({ key, baseKey, diag }))
+      .then((diag) => {
+        if (!alive) return;
+        setRes({ key, baseKey, diag });
+        // The server's sunlight provider refused it: ask from this browser, hand the answer over, and read the comparison again once.
+        const sites = Object.values(diag?.plants || {}).map((p) => ({ ...(p.siteMeta || {}), dcCapacityKwp: p.dcCapacityKwp }))
+          .filter((m) => Number.isFinite(Number(m.latitude)) && Number.isFinite(Number(m.longitude)) && Number(m.dcCapacityKwp) > 0);
+        const down = sites.length > 0 && Object.keys(diag.plants).every((n) => !diag.weather?.plants?.[n]?.weatherOwn);
+        if (down && !contributed.current[key]) {
+          contributed.current[key] = true;
+          contributeWeather(sites, start.slice(0, 10), end.slice(0, 10), postWeatherContribution).then((kept) => { if (kept && alive) run(); }).catch(() => {});
+        }
+      })
       .catch((err) => {
         if (!alive) return;
         if (attempt < 2) { attempt += 1; timer = setTimeout(run, 3000 * attempt); } else setRes((cur) => ({ key, baseKey, diag: cur.baseKey === baseKey ? cur.diag : null, error: err?.message || 'Comparison request failed.' }));
@@ -154,14 +167,44 @@ function Leaderboard({ diag, colorOf, onOpenSettings, onOpenPlant }) {
   // Rank by each plant's output against ITS OWN sunlight model, so a plant under a clearer sky or of a different size does not win by luck.
   const score = (n) => { const w = diag.weather?.plants?.[n]; return w?.weatherOwn && w.actualVsExpectedPct != null && diag.plants[n]?.dcCapacityKwp ? w.actualVsExpectedPct : null; };
   const all = Object.keys(diag.plants).map((n) => ({ n, s: score(n), c: diag.comparison?.plants?.[n], rc: diag.rootCauses?.[n], spec: diag.devices?.[n]?.parsedSpec, p: diag.plants[n], tilted: diag.weather?.plants?.[n]?.tilted }));
+  const hasPlace = (r) => Number.isFinite(Number(r.p.siteMeta?.latitude)) && Number.isFinite(Number(r.p.siteMeta?.longitude)) && Number(r.p.dcCapacityKwp) > 0;
+  // Plants that do have a place and a size but got no sky score: the sunlight provider is not answering (daily limit or outage).
+  // Say that, and still rank them by kWh per kWp over the same matched intervals instead of showing nothing.
+  const skyDown = all.some((r) => r.s == null && hasPlace(r));
+  const fallback = skyDown ? all.filter((r) => r.s == null && hasPlace(r) && Number.isFinite(Number(r.c?.specificYield))) : [];
   const ranked = all.filter((r) => r.s != null).sort((a, b) => b.s - a.s);
-  const unranked = all.filter((r) => r.s == null);
+  const byYield = fallback.map((r) => ({ ...r, y: Number(r.c.specificYield) })).sort((a, b) => b.y - a.y);
+  const unranked = all.filter((r) => r.s == null && !fallback.includes(r));
   const refScore = score(ref);
   const max = Math.max(...ranked.map((r) => r.s), 100);
   return (
     <Card title="Who is doing best for its own sky" icon={Medal} span="2" subtitle="Each plant's output against the sunlight at its own location"
       help="Every plant is judged against what the sunlight at its own place should give it, using its own size, so a bigger plant or a sunnier town does not win by luck. 100% means the plant made what its sunlight model expects. A plant without a location or size cannot be judged this way, so it is listed separately instead of being ranked.">
-      {ranked.length === 0 && <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> No plant has both a location and a size yet, so none can be ranked fairly.</p>}
+      {ranked.length === 0 && byYield.length === 0 && (all.some((r) => !hasPlace(r))
+        ? <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> Add a location and a size for a plant to rank it fairly.</p>
+        : <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> Sunlight data is not available right now, and there is not enough matched output in this period to rank by kWh per kWp. Try a longer period.</p>)}
+      {byYield.length > 0 && (
+        <>
+          <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> There is no usable sunlight score for this period (too early in the day for a fair ratio, or the weather service is not answering), so these plants are ranked by kWh per kWp over the same time. Different roof directions will differ here.</p>
+          <ol className="pd-rank">
+            {byYield.map((r, i) => (
+              <li key={r.n}>
+                <span className="pd-rank-n" style={{ background: `${colorOf(r.n)}22`, color: colorOf(r.n) }}>{i + 1}</span>
+                <div className="pd-rank-main">
+                  <div className="pd-rank-head">
+                    {onOpenPlant ? <button type="button" className="pd-linkname" onClick={() => onOpenPlant(r.n)}>{r.n}</button> : <strong>{r.n}</strong>}
+                    {r.spec?.facingCardinal && <span className="pd-tag">{r.spec.facingCardinal} {Math.round(r.spec.facingDeg)}°</span>}
+                    {r.p.dcCapacityKwp && <span className="pd-tag">{r.p.dcCapacityKwp} kWp</span>}
+                    {r.n === ref && <span className="pd-tag" data-tone="accent">Reference</span>}
+                  </div>
+                  <span className="pd-track"><i style={{ width: `${Math.max(3, (r.y / byYield[0].y) * 100)}%`, background: colorOf(r.n) }} /></span>
+                </div>
+                <div className="pd-rank-val"><b>{f(r.y, 2)}</b><small>kWh/kWp</small></div>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
       <ol className="pd-rank">
         {ranked.map((r, i) => {
           const gap = refScore != null && r.n !== ref ? r.s - refScore : null;
@@ -186,7 +229,7 @@ function Leaderboard({ diag, colorOf, onOpenSettings, onOpenPlant }) {
       </ol>
       {unranked.length > 0 && (
         <div className="pd-unranked">
-          <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> Not ranked: {unranked.map((r) => r.n).join(', ')}. {unranked.length > 1 ? 'They need' : 'It needs'} a location and a panel size before {unranked.length > 1 ? 'they' : 'it'} can be judged against {unranked.length > 1 ? 'their' : 'its'} own sky.</p>
+          <p className="pd-note"><TriangleAlert size={14} aria-hidden="true" /> Not ranked: {unranked.map((r) => r.n).join(', ')}. {unranked.some((r) => !hasPlace(r)) ? `${unranked.length > 1 ? 'They need' : 'It needs'} a location and a panel size before ${unranked.length > 1 ? 'they' : 'it'} can be judged against ${unranked.length > 1 ? 'their' : 'its'} own sky.` : 'Not enough matched output in this period yet.'}</p>
           <ul className="pd-rank-un">{unranked.map((r) => <li key={r.n}><strong>{r.n}</strong><small>{f(r.c?.specificYield, 2)} kWh/kWp matched, no sky model</small></li>)}</ul>
           {onOpenSettings && <button className="pd-linkbtn" onClick={onOpenSettings}>Add plant details</button>}
         </div>

@@ -132,3 +132,49 @@ class MetadataComesFromDatabaseFirst(unittest.TestCase):
             got = server._cached_foxess_read("devices:test-y", 900, lambda: {"data": [2]})
         self.assertEqual(got, {"data": [2]})
         self.assertEqual(saved, ["fx:devices:test-y"])
+
+
+class SunlightRequestsAreCounted(unittest.TestCase):
+    def test_weather_requests_are_queued_with_their_provider(self):
+        import weather_client as wc
+        wc.drain_weather_calls()
+        with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            try:
+                wc._http_get_json("https://api.open-meteo.com/v1/forecast", {"a": 1})
+            except OSError:
+                pass
+        got = wc.drain_weather_calls()
+        self.assertEqual([(h, p) for _t, h, p in got], [("forecast", "Open-Meteo")])
+
+    def test_a_failing_warm_entry_backs_off_instead_of_retrying_every_pass(self):
+        calls = []
+        def boom():
+            calls.append(1)
+            raise RuntimeError("x")
+        key = (server.OWNER_WORKSPACE, "k-fail")
+        server._swr_registry[key] = {"ws": server.OWNER_WORKSPACE, "key": "k-fail", "compute": boom, "cacheable": lambda r: True, "warm": 1, "seen": time.monotonic()}
+        server._workspace_activity[server.OWNER_WORKSPACE] = time.monotonic()
+        try:
+            with patch.object(server, "_is_daytime", return_value=True):
+                server._warm_once(); server._warm_once()
+        finally:
+            server._swr_registry.pop(key, None)
+        self.assertEqual(len(calls), 1)
+
+
+class BrowserContributedSunlightIsUsedByTheServer(unittest.TestCase):
+    def test_contributed_days_are_stored_under_the_servers_own_key_and_junk_is_dropped(self):
+        import weather_client as wc
+        stored = {}
+        hours = [{"isoHour": f"2026-12-05T{h:02d}:00", "ghiWm2": 500 if h == 12 else 0, "gtiWm2": 520 if h == 12 else 0, "cloudPct": 10, "tempC": 28} for h in range(24)]
+        hours.append({"isoHour": "garbage"})
+        hours[3]["ghiWm2"] = 99999  # implausible: kept as missing, not as a number
+        with patch.object(wc, "_day_cache_put_many", side_effect=lambda b: stored.update(b)):
+            days = wc.store_contributed_weather(11.6726, 78.0524, 15.0, 213.0, hours, [], True)
+        self.assertEqual(days, 1)
+        key = "v4d:11.6726,78.0524:True:15.0:33.0:2026-12-05"
+        self.assertIn(key, stored)
+        day = stored[key]
+        self.assertEqual(len(day["hours"]), 24)
+        self.assertIsNone(day["hours"][3]["ghiWm2"])
+        self.assertEqual(day["hours"][12]["gtiWm2"], 520.0)

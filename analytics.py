@@ -353,6 +353,9 @@ def _compute_time_of_day_alignment(
     }
 
 
+MIN_SUN_FOR_RATIO_KWH_M2 = 1.0
+
+
 def _evaluate_irradiance_fit(
     wx_by_iso_hr: dict[str, dict[str, Any]],
     hourly_actual_for_plant: dict[str, list[float]],
@@ -394,12 +397,15 @@ def _evaluate_irradiance_fit(
         if ac_kwh is not None and dc_capacity_kwp and dc_capacity_kwp > 0 and daytime_irrad_kwh_m2 > 0
         else None
     )
+    # Under 1 kWh/m² of sunlight (the first hours of a day) the ratio swings wildly: dawn readings gave 160%. Say nothing instead.
+    too_little_sun = daytime_irrad_kwh_m2 < MIN_SUN_FOR_RATIO_KWH_M2
     actual_vs_expected_pct = (
         round((ac_kwh / expected_ac) * 100.0, 1)
-        if ac_kwh is not None and expected_ac and expected_ac > 0
+        if ac_kwh is not None and expected_ac and expected_ac > 0 and not too_little_sun
         else None
     )
     return {
+        "tooLittleSun": too_little_sun,
         "ghiPearsonR": pearson_corr(xs_irrad, ys_kw),
         "solarSamples": len(xs_irrad),
         "performanceRatioPct": pr_pct,

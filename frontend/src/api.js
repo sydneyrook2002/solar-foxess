@@ -141,6 +141,10 @@ export function getCompareMonthly({ accountIds = [], year = null, refresh = fals
   return fetchJson(`/api/compare/monthly?${params.toString()}`);
 }
 
+export function postWeatherContribution(body) {
+  return fetchJson('/api/weather/contribute', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+
 export function getUsage(days = 7) {
   return fetchJson(`/api/usage?days=${days}`, {}, 30_000);
 }
