@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 import threading
+from contextvars import ContextVar as _ContextVarEarly
 import time
 import uuid
 from contextvars import ContextVar
@@ -257,11 +258,30 @@ def _normalized_db_url() -> str:
 
 
 def get_storage_mode() -> str:
+    """Where the data durably lives: "postgres" when DATABASE_URL is set, else "sqlite"."""
     if _normalized_db_url():
         if psycopg is None:
             raise RuntimeError("DATABASE_URL requires psycopg. Install requirements.txt.")
         return "postgres"
     return "sqlite"
+
+
+# Set while preparing Neon itself: SQL then targets Postgres even though normal work goes to the local file.
+_FORCE_REMOTE: "_ContextVarEarly[bool]" = _ContextVarEarly("force_remote", default=False)
+
+
+def _engine_mode() -> str:
+    """The SQL dialect and database that queries run against right now.
+
+    With local-first storage (DATABASE_URL set) every query runs on the local SQLite file and local_first.py copies writes to
+    Neon, so this is "sqlite" even though get_storage_mode() (where data durably lives) is "postgres"."""
+    mode = get_storage_mode()
+    if mode == "postgres" and not _FORCE_REMOTE.get():
+        import local_first
+
+        if local_first.enabled():
+            return "sqlite"
+    return mode
 
 
 _pool: list[tuple[Any, float]] = []
@@ -382,8 +402,11 @@ def _open_postgres() -> Any:
             time.sleep(0.4)
 
 
+_outbox_ready: set[str] = set()
+
+
 def _connect():
-    if get_storage_mode() == "postgres":
+    if _engine_mode() == "postgres":
         while True:
             with _pool_lock:
                 item = _pool.pop() if _pool else None
@@ -402,8 +425,15 @@ def _connect():
                 except Exception:  # noqa: BLE001
                     pass
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(SQLITE_PATH))
+    conn = sqlite3.connect(str(SQLITE_PATH), timeout=30)
     conn.row_factory = sqlite3.Row
+    if get_storage_mode() == "postgres":  # local-first: queue committed writes for Neon
+        import local_first
+
+        if str(SQLITE_PATH) not in _outbox_ready:
+            local_first.ensure_local_tables(conn)
+            _outbox_ready.add(str(SQLITE_PATH))
+        return local_first.wrap(conn)
     return conn
 
 
@@ -435,6 +465,10 @@ def init_storage() -> None:
     with _schema_lock:
         if not _schema_ready:
             _initialize_storage()
+            if get_storage_mode() == "postgres":  # local-first: prepare Neon and pull before anyone is served from the local copy
+                import local_first
+
+                local_first.start()
             _schema_ready = True
 
 
@@ -447,7 +481,7 @@ def check_storage() -> None:
 def _initialize_storage() -> None:
     """Create tables if missing and seed from .env/config env when empty."""
     load_project_env()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     conn = _connect()
     try:
         cur = conn.cursor()
@@ -923,7 +957,7 @@ def resolve_community_suggestion(account_id: str, action: str) -> bool:
     """The owner answers what others suggested. 'accept' makes the suggestion the owner's own record (so everyone who
     compares this plant now follows it); 'dismiss' throws the suggestion away. Returns False if the plant is not this user's."""
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     scope = workspace_id.get()
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -955,7 +989,7 @@ def resolve_community_suggestion(account_id: str, action: str) -> bool:
 
 def list_stored_accounts() -> list[StoredAccount]:
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     scope = workspace_id.get()
     conn = _connect()
@@ -1025,7 +1059,7 @@ def list_stored_accounts() -> list[StoredAccount]:
 def set_link_overrides(account_id: str, *, site_meta: dict[str, Any] | None, dc_capacity_kwp: float | None) -> bool:
     """Save this user's own details for a plant they only view. Passing None clears that override."""
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     meta = normalize_site_meta(site_meta)
     with closing(_connect()) as conn:
@@ -1058,7 +1092,7 @@ def contribute_plant_details(
     because of the daily limit) or None when the plant is not linked to this user.
     """
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     scope = workspace_id.get()
     new_meta = None if clear_site_meta else normalize_site_meta(site_meta)
@@ -1134,7 +1168,7 @@ def update_account_primary_sn(account_id: str, primary_sn: str | None) -> None:
     if not clean_sn:
         return
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     with closing(_connect()) as conn:
         cur = conn.cursor()
@@ -1160,7 +1194,7 @@ def create_or_link_stored_account(
     claim_by_sn: bool = False,
 ) -> StoredAccount:
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     scope = workspace_id.get()
     clean_name = name.strip()
@@ -1338,7 +1372,7 @@ def update_stored_account(
     clear_site_meta: bool = False,
 ) -> StoredAccount | None:
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     conn = _connect()
     try:
@@ -1408,7 +1442,7 @@ def update_stored_account(
 def delete_or_unlink_stored_account(account_id: str) -> str | None:
     """Owner deletes canonical plant + links/logs; comparison viewer only unlinks their view."""
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     scope = workspace_id.get()
     conn = _connect()
@@ -1436,7 +1470,7 @@ def delete_stored_account(account_id: str) -> bool:
 
 def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     scope = workspace_id.get()
     with closing(_connect()) as conn:
@@ -1481,7 +1515,7 @@ def list_cleaning_logs(account_id: str | None = None) -> list[dict[str, Any]]:
 
 def create_cleaning_log(account_id: str, cleaned_date: str, note: str | None = None, wash_time: str = "evening") -> dict[str, Any]:
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     scope = workspace_id.get()
     clean_date = cleaned_date.strip()[:10]
@@ -1516,7 +1550,7 @@ def create_cleaning_log(account_id: str, cleaned_date: str, note: str | None = N
 
 def delete_cleaning_log(log_id: str) -> bool:
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     scope = workspace_id.get()
     with closing(_connect()) as conn:
@@ -1548,7 +1582,7 @@ def get_settings() -> dict[str, Any]:
         if scope == OWNER_WORKSPACE:
             cur.execute("SELECT key, value FROM settings")
         else:
-            ph = _placeholder(get_storage_mode())
+            ph = _placeholder(_engine_mode())
             cur.execute(f"SELECT key, value FROM workspace_settings WHERE workspace_id = {ph}", (scope,))
         raw = {r["key"]: r["value"] for r in cur.fetchall()}
         return {
@@ -1570,7 +1604,7 @@ def update_settings(
     co2_kg_per_kwh: float | None = None,
 ) -> dict[str, Any]:
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     updates: dict[str, str] = {}
     if currency_symbol is not None and currency_symbol.strip():
@@ -1637,7 +1671,7 @@ def export_config_snapshot() -> dict[str, Any]:
 
 def import_config_snapshot(payload: dict[str, Any], replace: bool = False) -> dict[str, Any]:
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
 
     s = payload.get("settings") or {}
@@ -1693,7 +1727,7 @@ def import_config_snapshot(payload: dict[str, Any], replace: bool = False) -> di
 def get_login_record(username: str, scope: str | None = None):
     """Resolve a login and its workspace, optionally pinned to a signed session scope."""
     init_storage()
-    ph = _placeholder(get_storage_mode())
+    ph = _placeholder(_engine_mode())
     with closing(_connect()) as conn:
         cur = conn.cursor()
         if scope in (None, OWNER_WORKSPACE):
@@ -1711,7 +1745,7 @@ def get_login_record(username: str, scope: str | None = None):
 
 def workspace_account_count(scope: str) -> int:
     init_storage()
-    ph = _placeholder(get_storage_mode())
+    ph = _placeholder(_engine_mode())
     with closing(_connect()) as conn:
         cur = conn.cursor()
         cur.execute(f"SELECT COUNT(*) AS cnt FROM accounts WHERE workspace_id = {ph}", (scope,))
@@ -1735,7 +1769,7 @@ def upsert_foxess_workspace_login(
         raise ValueError("FoxESS username and password are required.")
 
     init_storage()
-    mode = get_storage_mode()
+    mode = _engine_mode()
     ph = _placeholder(mode)
     pw_hash = _hash_password(password)
 
@@ -1810,7 +1844,7 @@ def restore_vault_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     users = payload.get("users") or []
     if isinstance(users, list) and users:
         init_storage()
-        mode = get_storage_mode()
+        mode = _engine_mode()
         ph = _placeholder(mode)
         conn = _connect()
         try:
@@ -1844,7 +1878,7 @@ def restore_vault_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 def get_weather_cache(cache_key: str) -> tuple[dict[str, Any], int] | None:
     try:
         init_storage()
-        ph = _placeholder(get_storage_mode())
+        ph = _placeholder(_engine_mode())
         with closing(_connect()) as conn:
             cur = conn.cursor()
             cur.execute(f"SELECT payload, fetched_at FROM weather_cache WHERE cache_key = {ph}", (cache_key,))
@@ -1861,7 +1895,7 @@ def get_weather_cache(cache_key: str) -> tuple[dict[str, Any], int] | None:
 def put_weather_cache(cache_key: str, payload: dict[str, Any]) -> None:
     try:
         init_storage()
-        mode = get_storage_mode()
+        mode = _engine_mode()
         ph = _placeholder(mode)
         with closing(_connect()) as conn:
             cur = conn.cursor()
@@ -1896,7 +1930,7 @@ def get_history_day(device_sn: str, day: str, variables: list[str]) -> dict[str,
         return {}
     try:
         init_storage()
-        ph = _placeholder(get_storage_mode())
+        ph = _placeholder(_engine_mode())
         marks = ",".join([ph] * len(variables))
         with closing(_connect()) as conn:
             cur = conn.cursor()
@@ -1916,7 +1950,7 @@ def get_history_days(device_sn: str, days: list[str], variables: list[str]) -> d
         return {}
     try:
         init_storage()
-        ph = _placeholder(get_storage_mode())
+        ph = _placeholder(_engine_mode())
         vmarks = ",".join([ph] * len(variables))
         dmarks = ",".join([ph] * len(days))
         with closing(_connect()) as conn:
@@ -1940,7 +1974,7 @@ def put_history_day(device_sn: str, day: str, series_by_variable: dict[str, dict
         return
     try:
         init_storage()
-        mode = get_storage_mode()
+        mode = _engine_mode()
         ph = _placeholder(mode)
         now = int(time.time())
         with closing(_connect()) as conn:
@@ -1965,7 +1999,7 @@ def get_weather_cache_many(keys: list[str]) -> dict[str, tuple[dict[str, Any], i
         return {}
     try:
         init_storage()
-        ph = _placeholder(get_storage_mode())
+        ph = _placeholder(_engine_mode())
         marks = ",".join([ph] * len(keys))
         with closing(_connect()) as conn:
             cur = conn.cursor()
@@ -1982,7 +2016,7 @@ def put_weather_cache_many(items: dict[str, dict[str, Any]]) -> None:
         return
     try:
         init_storage()
-        mode = get_storage_mode()
+        mode = _engine_mode()
         ph = _placeholder(mode)
         now = int(time.time())
         keys = list(items)
@@ -2018,7 +2052,7 @@ def add_foxess_usage(rows: dict[tuple[str, str, str, str], int]) -> None:
         return
     try:
         init_storage()
-        mode = get_storage_mode()
+        mode = _engine_mode()
         ph = _placeholder(mode)
         with closing(_connect()) as conn:
             cur = conn.cursor()
@@ -2037,7 +2071,7 @@ def add_foxess_usage(rows: dict[tuple[str, str, str, str], int]) -> None:
 def get_foxess_usage(since_day: str) -> list[dict[str, Any]]:
     try:
         init_storage()
-        ph = _placeholder(get_storage_mode())
+        ph = _placeholder(_engine_mode())
         with closing(_connect()) as conn:
             cur = conn.cursor()
             cur.execute(f"SELECT day, plant, purpose, endpoint, n FROM foxess_usage WHERE day >= {ph} ORDER BY day DESC", (since_day,))
@@ -2052,7 +2086,7 @@ def add_usage_log(rows: dict[tuple[str, str, str, str, str], dict[str, int]]) ->
         return
     try:
         init_storage()
-        mode = get_storage_mode()
+        mode = _engine_mode()
         ph = _placeholder(mode)
         with closing(_connect()) as conn:
             cur = conn.cursor()
@@ -2075,7 +2109,7 @@ def add_usage_log(rows: dict[tuple[str, str, str, str, str], dict[str, int]]) ->
 def get_usage_log(since_day: str) -> list[dict[str, Any]]:
     try:
         init_storage()
-        ph = _placeholder(get_storage_mode())
+        ph = _placeholder(_engine_mode())
         with closing(_connect()) as conn:
             cur = conn.cursor()
             cur.execute(

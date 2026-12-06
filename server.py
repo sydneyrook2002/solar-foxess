@@ -546,7 +546,10 @@ def get_foxess_usage_report(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]
     for r in by_reason.values():
         if total_today >= 50 and r["today"] / total_today >= 0.7:
             warnings.append(f"'{r['reason']}' caused {round(100 * r['today'] / total_today)}% of today's FoxESS calls.")
+    import local_first
+
     return {
+        "sync": local_first.status(),
         "byReason": sorted(by_reason.values(), key=lambda x: -x["calls"]),
         "db": sorted(db_by_reason.values(), key=lambda x: -x["ms"]),
         "quota": sorted(quota.values(), key=lambda x: -x["usedPct"]),
@@ -559,6 +562,14 @@ def get_foxess_usage_report(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]
             "metadata": "Device list, plant details and quota. Kept in memory for up to an hour.",
         },
     }
+
+
+@app.on_event("shutdown")
+def _flush_local_first_on_exit() -> None:
+    """A deploy stops the server: send whatever is still queued for Neon so nothing is lost."""
+    import local_first
+
+    local_first.stop()
 
 
 @app.get("/api/usage/recent")

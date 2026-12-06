@@ -35,6 +35,12 @@ function UsageCard() {
           {Object.entries(today.byPlant || {}).map(([plant, n]) => <li key={plant}><strong>{plant}</strong><span> {n}</span></li>)}
         </ul>
       )}
+      {usage?.sync?.enabled && (
+        <p className="pd-foot">
+          Local copy of the database: {usage.sync.pending ? `${usage.sync.pending} change(s) waiting to reach Neon` : 'everything is saved to Neon'}
+          {usage.sync.last_error ? ` · last problem: ${usage.sync.last_error}` : ''}
+        </p>
+      )}
       {(usage?.warnings || []).length > 0 && (
         <ul className="pd-quotas">
           {usage.warnings.map((w) => <li key={w}><TriangleAlert size={14} aria-hidden="true" /> <strong>{w}</strong></li>)}
