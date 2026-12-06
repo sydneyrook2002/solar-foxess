@@ -7,8 +7,10 @@ Read this first. It says where things live, which way imports may point, and how
 ```
 routes/            thin HTTP handlers, one APIRouter per area; parse, call a service, return
 schemas.py         request bodies (Pydantic)
-*_service.py       build the payloads: overview, history, weather, compare, benchmark, cleaning, diagnostics
+*_service.py       build the payloads: overview, history, weather, compare, benchmark, cleaning, diagnostics, orientation
 solar_model/       the solar model: pure functions (no database, no FoxESS, no HTTP)
+                   healthy.py (physics reference for a healthy plant), geometry.py (sun position, tilted sunlight, glass reflection), bifacial.py (assumed rear gain),
+                   orientation.py + profile.py (roof-angle fit, hour-by-hour profile), yield_by_angle.py (best roof direction)
 diagnostics/       side-by-side diagnostics statistics: pure functions
 cache.py           memory cache, stale-while-revalidate, the activity-gated warmer
 foxess_gateway.py  the one door to FoxESS (log, count, policy)      foxess_client.py  signing, rate limit, endpoints

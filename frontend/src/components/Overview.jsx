@@ -1,32 +1,67 @@
 import { isNearby } from '../geo';
-import { useState } from 'react';
+import { sunTimes } from '../siteProfile';
+import { useEffect, useState } from 'react';
+import { getDeviceFaults } from '../api';
 import { ChevronDown, Zap } from 'lucide-react';
 import PlantDashboard from './PlantDashboard';
 
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
 const fmt = (v, d = 1) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: d, minimumFractionDigits: d }));
 
+// What the overview readings alone say about one plant. Daylight is the plant's own sun (45 minutes either side are left out, where
+// output is too low to judge), not a fixed clock window: "Done for now" must only appear once the day is really over.
+function readState(a) {
+  const t = a.totals || {};
+  const now = num(t.generationPower); const today = num(t.todayGeneration); const kwp = num(a.dcCapacityKwp);
+  const online = (a.devices || []).some((d) => d.status === 1);
+  const faults = num(t.faultCount) ?? 0;
+  const stamp = String(a.devices?.[0]?.lastUpdateTime || '');
+  const lastTs = Date.parse(stamp.replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(stamp) ? '' : '+05:30'));
+  const stale = Number.isFinite(lastTs) && Date.now() - lastTs > 30 * 60_000;
+  const hourIst = new Date(Date.now() + 19_800_000).getUTCHours();
+  const lat = num(a.siteMeta?.latitude); const lon = num(a.siteMeta?.longitude);
+  const sun = lat != null && lon != null ? sunTimes(new Date(Date.now() + 19_800_000).toISOString().slice(0, 10), lat, lon) : null;
+  const daylight = sun ? Date.now() > sun.sunrise + 45 * 60_000 && Date.now() < sun.sunset - 45 * 60_000 : hourIst >= 9 && hourIst < 16;
+  // No grid voltage means a power cut: the inverter stops by design and restarts about a minute after the grid is back.
+  const gridDown = online && num(t.rVolt) != null && num(t.rVolt) < 50;
+  const sn = a.devices?.[0]?.deviceSN || a.devices?.[0]?.sn || null;
+  return { now, today, kwp, online, faults, stale, daylight, gridDown, idle: !(now != null && now > 0.02), sn, stamp };
+}
+
 // Every plant at a glance: tap one to open its full page below.
 function FleetStrip({ accounts, selectedId, onSelect }) {
   const [shut, setShut] = useState(() => { try { return localStorage.getItem('solar.fleet.shut') === '1'; } catch { return false; } });
   const toggle = () => setShut((v) => { try { localStorage.setItem('solar.fleet.shut', v ? '0' : '1'); } catch { /* ignore */ } return !v; });
   const ordered = [...accounts].sort((x, y) => (Number(y.canEdit !== false) - Number(x.canEdit !== false)) || (Number(!!y.isPrimary) - Number(!!x.isPrimary)));
-  const rows = ordered.map((a) => {
-    const t = a.totals || {};
-    const now = num(t.generationPower); const today = num(t.todayGeneration); const kwp = num(a.dcCapacityKwp);
-    const online = (a.devices || []).some((d) => d.status === 1);
-    const faults = num(t.faultCount) ?? 0;
-    const lu = String(a.devices?.[0]?.lastUpdateTime || '');
-    const lastTs = Date.parse(lu.replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(lu) ? '' : '+05:30'));
-    const stale = Number.isFinite(lastTs) && Date.now() - lastTs > 30 * 60_000;
-    const hourIst = new Date(Date.now() + 19_800_000).getUTCHours();
-    // What the readings alone can honestly say. It is a status, not a performance score: judging output needs the
-    // plant's own sky, which the Compare and plant pages do.
-    const daylight = hourIst >= 9 && hourIst < 16;
-    const status = faults > 0 ? { tone: 'bad', label: `${faults} fault${faults === 1 ? '' : 's'}` }
+  // Plants that are idle in daylight with no live fault: ask for today's fault log, because a short grid cut has already
+  // cleared from the live count while the inverter is still restarting. One read per plant per new telemetry report.
+  const [recent, setRecent] = useState({});
+  const states = ordered.map((a) => ({ a, ...readState(a) }));
+  const wanted = states.filter((x) => x.daylight && x.idle && x.online && x.faults === 0 && !x.gridDown && x.sn);
+  const wantedKey = wanted.map((x) => `${x.a.id}:${x.sn}:${x.stamp}`).join('|');
+  useEffect(() => {
+    let live = true;
+    const day = new Date(Date.now() + 19_800_000).toISOString().slice(0, 10);
+    wanted.forEach((x) => {
+      getDeviceFaults(x.a.id, x.sn, day).then((res) => {
+        const last = (res?.events || []).reduce((m, e) => (e.timestamp > (m?.timestamp || 0) ? e : m), null);
+        if (live) setRecent((r) => ({ ...r, [x.a.id]: last ? { ts: last.timestamp, message: last.message || `fault ${last.code}` } : null }));
+      }).catch(() => {});
+    });
+    return () => { live = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wantedKey]);
+  const rows = states.map(({ a, now, today, kwp, online, faults, daylight, gridDown, idle, stale }) => {
+    const ev = recent[a.id];
+    const at = ev ? new Date(ev.ts + 19_800_000).toISOString().slice(11, 16) : null;
+    const cut = ev && Date.now() - ev.ts < 20 * 60_000;
+    const status = gridDown ? { tone: 'bad', label: faults > 0 ? `Grid down · ${faults} fault${faults === 1 ? '' : 's'}` : 'Grid down' }
+      : faults > 0 ? { tone: 'bad', label: `${faults} fault${faults === 1 ? '' : 's'}` }
       : daylight && (!online || stale) ? { tone: 'warn', label: 'No data in daylight' }
-      : now != null && now > 0.02 ? { tone: 'good', label: 'Producing' }
+      : !idle ? { tone: 'good', label: 'Producing' }
+      : daylight && ev ? { tone: 'warn', label: cut ? `${ev.message} at ${at}, restarting` : `Stopped since ${ev.message} at ${at}` }
       : daylight && (today ?? 0) < 0.05 ? { tone: 'warn', label: 'Not producing in daylight' }
+      : daylight ? { tone: 'warn', label: 'Stopped, sun is up' }
       : { tone: 'idle', label: today != null && today > 0.05 ? 'Done for now' : 'Idle' };
     const flag = !kwp ? 'Needs details' : null;
     return { status, flag, a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };

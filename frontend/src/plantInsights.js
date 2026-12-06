@@ -17,7 +17,7 @@ export function partStatus(p, isToday = true) {
   return d.getUTCHours() * 60 + d.getUTCMinutes() >= Number(m[3]) * 60 + Number(m[4]) ? 'done' : 'live';
 }
 
-export function buildInsights({ isToday = true, date, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis, lean }) {
+export function buildInsights({ isToday = true, date, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis, lean, orient }) {
   const noise = Math.max(5, Math.round(soil?.model?.noise ?? 8));
   const out = [];
   const t = account.totals || {};
@@ -55,11 +55,16 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     const inside = Math.abs(dev) <= noise;
     const fitted = weather.calibration?.status === 'fitted';
     // Only a plant-fitted baseline can justify an 'issue'; the default 78% factor is too rough for that.
-    const tone = dev >= -noise ? 'good' : dev >= -(noise + 12) || !fitted ? 'watch' : 'issue';
+    const refPr = Number(weather.referencePrFactor); const ownPr = Number(weather.expectedPrFactor);
+    // The plant's fitted efficiency already contains any permanent loss (shade, a weak string), so agreeing with it proves nothing about
+    // the plant. When that baseline is far under a healthy plant's, say so instead of calling the day 'in line with the model'.
+    const lowBase = fitted && refPr > 0 && ownPr > 0 && ownPr < 0.85 * refPr;
+    const baseTone = dev >= -noise ? 'good' : dev >= -(noise + 12) || !fitted ? 'watch' : 'issue';
+    const tone = lowBase && baseTone === 'good' ? 'watch' : baseTone;
     out.push({
       key: 'sky', tone, rank: tone === 'issue' ? 0 : 5,
-      title: inside ? 'In line with the sunlight model' : dev > 0 ? `${pct(dev)} above the sunlight model` : `${pct(-dev)} below the sunlight model`,
-      body: `${kwh(weather.actualAcKwh)} ${isToday ? 'so far ' : ''}against ${kwh(weather.expectedAcKwh)} the model expects. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.`,
+      title: lowBase && inside ? `In line with its own usual level, which is only ${pct(100 * ownPr / refPr)} of a healthy plant's` : inside ? 'In line with the sunlight model' : dev > 0 ? `${pct(dev)} above the sunlight model` : `${pct(-dev)} below the sunlight model`,
+      body: `${kwh(weather.actualAcKwh)} ${isToday ? 'so far ' : ''}against ${kwh(weather.expectedAcKwh)} the model expects. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.${lowBase ? ` That level is this plant's own fitted ${pct(100 * ownPr)} PR; the sunlight model gives a healthy plant of this size ${pct(100 * refPr)}, so a steady loss is already built into what this plant is compared with.` : ''}`,
       learn: {
         what: `The model turns satellite-measured sunlight at your location into expected energy, using your configured panel size, direction and tilt. ${isToday ? 'So far it says' : 'It says'} ${kwh(weather.expectedAcKwh)}; the plant made ${kwh(weather.actualAcKwh)}. ${weather?.calibration?.status && !['browser-fallback', 'default'].includes(weather.calibration.status) ? MODEL_NOTE_CAL : MODEL_NOTE_DEFAULT}`,
         why: inside ? `The difference is smaller than this plant's normal day-to-day swing (about ±${noise}%), so it carries no signal either way.`
@@ -211,7 +216,12 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
   const nbSrv = anchorVal != null && anchorVal <= 85 ? anchorVal : null;
   const nbLow = nbLow0 || nbSrv != null;
   const nbLevel = nbLow0 ? fg.medianPct : nbSrv;
-  const refVal = sv && sv.clearDays >= 3 ? sv.vsReferencePct : null;
+  // ONE healthy-plant yardstick: the plant's fitted efficiency against what a healthy plant of this size converts (the weather model's
+  // reference, on the same sunlight as the plant's own expectation, rear gain included). The server's clear-day figure rests on other
+  // sunlight, so it is only a fallback for a plant with no fitted baseline of its own.
+  const wOwn = Number(weather?.expectedPrFactor); const wRef = Number(weather?.referencePrFactor);
+  const refValW = weather?.calibration?.status === 'fitted' && wOwn > 0 && wRef > 0 ? 100 * wOwn / wRef : null;
+  const refVal = refValW ?? (sv && sv.clearDays >= 3 ? sv.vsReferencePct : null);
   const refLow = refVal != null && refVal <= 85;
   if (sv?.fleetWideLow && sv.referencePrPct != null) {
     out.push({
@@ -230,16 +240,19 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     const level = Math.min(...[nbLow ? nbLevel : null, refLow ? refVal : null].filter((v) => v != null));
     const direction = profile?.facingLabel ? ` This roof is entered as facing ${profile.facingLabel}${profile.tiltDeg != null ? ` at ${Math.round(profile.tiltDeg)}° tilt` : ''}.` : '';
     const both = nbLow && refLow;
-    const leanOff = lean && (lean.med >= 1.5 || lean.med <= 0.67);
-    const afternoonStrong = leanOff && lean.med >= 1;
-    const leanX = leanOff ? (afternoonStrong ? lean.med : 1 / lean.med).toFixed(1) : null;
+    // Where in the day the plant falls short is judged against ITS OWN roof's sunlight model (entered angle), never against plants that
+    // face another way.
+    const windows = orient?.hourProfile?.lowWindows || [];
+    const leanOff = windows.length > 0;
+    const afternoonStrong = leanOff && windows[0].to <= 12;   // the low hours are in the morning
+    const hh = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
     const cause = leanOff
-      ? ` The shape of its day tells where to look: next to the other plants it makes about ${leanX} times ${afternoonStrong ? 'more in the afternoon than in the morning' : 'more in the morning than in the afternoon'}. ${afternoonStrong ? 'Its afternoon is close to normal, so the panels and inverter can deliver; the missing output is in the morning. That points to the roof leaning more west than the direction entered in Settings, or something shading it from the east in the morning.' : 'Its morning is close to normal, so the panels and inverter can deliver; the missing output is in the afternoon. That points to the roof leaning more east than the direction entered in Settings, or something shading it from the west in the afternoon.'}`
+      ? ` Against this roof's own sunlight model it is consistently low at ${windows.map((w) => `${hh(w)} (about ${w.medianPct}% of its usual level, low on ${w.lowDays} of ${w.days} days)`).join(' and ')}, while the rest of the day is close to normal, so the panels and inverter can deliver. ${orient.angleFits ? 'A roof leaning another way would explain that, so either the direction entered in Settings is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${windows.some((w) => w.days < 8) ? ` Only ${Math.min(...windows.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`
       : '';
     out.push({
       key: 'fleet', tone: level <= 70 ? 'issue' : 'watch', rank: 0,
-      title: `Converting only ${pct(level)} as much of its sunlight as the other plants`,
-      body: `${nbLow0 ? `Against the plants near it, its performance ratio was ${pct(fg.medianPct)} of theirs (below 85% on ${fg.belowDays} of the last ${fg.days} full days). ` : nbSrv != null ? `On the same days it makes ${pct(nbSrv)} of what ${(sv.anchorPlants || []).join(' and ')} make from the same sky (their output measures the real sunlight on the roof), over ${sv.anchorDays} days. ` : ''}${refVal != null ? `Against the fleet reference (the strong end of the fleet, ${pct(sv.referencePrPct)} PR on days with up to ${sv.referenceCloudLimit}% cloud, ${sv.referenceConfidence} confidence) it makes ${pct(refVal)}. ` : ''}${both ? 'The two agree. ' : ''}Clouds cancel out in both, so this is about this plant or its setup.${cause}`,
+      title: refVal != null ? `Making only ${pct(refVal)} of what the sunlight model gives a healthy plant of this size` : `Converting only ${pct(level)} as much of its sunlight as the plants near it`,
+      body: `${nbLow0 ? `Against the plants near it, its performance ratio was ${pct(fg.medianPct)} of theirs (below 85% on ${fg.belowDays} of the last ${fg.days} full days). ` : nbSrv != null ? `On the same days it makes ${pct(nbSrv)} of what ${(sv.anchorPlants || []).join(' and ')} make from the same sky (their output measures the real sunlight on the roof), over ${sv.anchorDays} days. ` : ''}${refVal != null ? `${refValW != null ? `Its own fitted efficiency is ${pct(100 * wOwn)} PR; the sunlight model gives a healthy plant of this size ${pct(100 * wRef)} (from sunlight on the roof, cell temperature, wiring and inverter losses), so it makes ${pct(refVal)} of that. ` : `Against a healthy plant of its size in the sunlight model (${pct(sv.referencePrPct)} PR, ${sv.referenceConfidence} confidence) it makes ${pct(refVal)}. `}` : ''}${both ? 'The two agree. ' : ''}Clouds cancel out in both, so this is about this plant or its setup.${cause}`,
       learn: {
         what: `Its performance ratio (energy made against the sunlight it received) is compared two ways: with the plants that share its sky on the same days, and with a fixed reference taken from all plants on clear days.${direction} The other checks on this page compare the plant with its own normal, so a shortfall that has always been there looks normal to them. These two do not.`,
         why: 'A permanent gap this large usually means one of: the roof direction or tilt is not what is entered, a fixed shadow (look at the Shade tracker, which also checks the direction), a weak or disconnected string (compare the PV current with the others), an export limit or cap, or the panel count or size entered is wrong.',
@@ -247,17 +260,18 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
       },
     });
   }
-  if (lean && (lean.med >= 1.5 || lean.med <= 0.67)) {
-    const aft = lean.med >= 1;
-    const x = (aft ? lean.med : 1 / lean.med).toFixed(1);
+  const lowWins = orient?.hourProfile?.lowWindows || [];
+  if (lowWins.length) {
+    const hh = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
+    const morning = lowWins[0].to <= 12;
     out.push({
       key: 'roofdir', tone: 'watch', rank: 1,
-      title: aft ? 'Morning output is far below the other plants, afternoon is normal' : 'Afternoon output is far below the other plants, morning is normal',
-      body: `Over ${lean.n} days this roof makes about ${x} times more in the ${aft ? 'afternoon than in the morning' : 'morning than in the afternoon'} than the plants next to it. A shadow can only lower output, so the usual cause is the roof direction or tilt entered in Settings, or a fixed shadow on the ${aft ? 'east' : 'west'} side.`,
+      title: `${lowWins.map(hh).join(' and ')} runs below the sunlight model on most days`,
+      body: `Against the sunlight model for this roof as entered in Settings, ${lowWins.map((w) => `${hh(w)} makes about ${w.medianPct}% of this plant's usual level (low on ${w.lowDays} of ${w.days} days)`).join(' and ')}. A dip that comes at the same hours every day is not cloud. ${orient.angleFits ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
       learn: {
-        what: 'The morning and afternoon share of each day is compared with the reference plants, in any weather, so cloud cancels out.',
-        why: `The ${aft ? 'afternoon' : 'morning'} is normal, so the panels, strings and inverter can deliver. The ${aft ? 'morning' : 'afternoon'} is what is missing.`,
-        action: `Check the real compass direction and slope of the roof against Settings, and look ${aft ? 'east' : 'west'} for trees, tanks or walls.`,
+        what: 'Every hour of the day is compared with what the sunlight model says this roof should give at that hour, on all of its finished days, in any weather. Other plants are not used: roofs that face another way follow a different shape.',
+        why: 'The rest of the day is close to normal, so the panels, strings and inverter can deliver. A shadow can only lower output, so the usual causes are a fixed shadow at those hours or a roof direction or tilt that differs from Settings.',
+        action: `Look ${morning ? 'east' : 'west'} at that hour for trees, tanks or walls, and check the roof's real compass direction and slope against Settings.`,
       },
     });
   }

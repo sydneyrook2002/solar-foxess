@@ -18,6 +18,8 @@ from cache import get_cached, set_cached, swr
 from history_service import fetch_monthly_daily_kwh, history_range
 from overview_service import get_overview_data, overview_any_age
 from storage import list_cleaning_logs
+from solar_model.healthy import healthy_pr
+from solar_model.bifacial import albedo_of, mean_gain, resolve_mounting, with_rear_gain
 from weather_client import fetch_hourly_solar_weather, get_last_weather_error
 from windows import resolve_window
 
@@ -46,6 +48,14 @@ def latest_wash_before(account_id: str, cutoff: date) -> date | None:
     return found
 
 
+def plant_rear_gain_inputs(profile: dict) -> tuple[float | None, str | None, float, bool]:
+    """(tilt, mounting, roof reflectance, reflectance assumed?) for the bifacial rear gain. Mounting None when not known: no gain is applied."""
+    mounting = resolve_mounting(profile.get("mounting"), profile.get("slopePreset"))
+    albedo, assumed = albedo_of(profile.get("roofSurface"))
+    return profile.get("tiltDeg"), mounting, albedo, assumed
+
+
+
 def plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profile: dict):
     # Pinned to the first 14 days after the latest wash so the baseline is clean-panel efficiency and does not
     # drift down with the dust; with no wash logged it falls back to the 14 days before the viewed day.
@@ -71,6 +81,8 @@ def plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profi
     )
     if not weather:
         return None, {"status": "weather-unavailable"}
+    tilt_deg, mounting, albedo, _ = plant_rear_gain_inputs(profile)
+    weather = with_rear_gain(weather, tilt_deg, mounting, albedo)   # the fitted efficiency is then front-side only, comparable between plants
 
     generation = {}
     report_unavailable = False
@@ -136,6 +148,9 @@ def account_weather_compute(account_id: str, hours: int, start_date: str | None,
         weather_data = None
         wx_err = str(exc)
 
+    tilt_deg, mounting, albedo, albedo_assumed = plant_rear_gain_inputs(profile)
+    weather_data = with_rear_gain(weather_data, tilt_deg, mounting, albedo)
+
     # Fetch lightweight AC/PV series for Expected vs Actual & PR in Overview
     history_series: list[dict[str, Any]] = []
     devs = acc_snap.get("devices") or []
@@ -162,6 +177,13 @@ def account_weather_compute(account_id: str, hours: int, start_date: str | None,
             calibration_diagnostics = {"status": "calibration-unavailable"}
     elif not weather_data or not weather_data.get("tiltedPlane"):
         calibration_diagnostics = {"status": "weather-unavailable"}
+    # What a healthy plant converts comes from the sunlight model alone (sunlight on the roof, cell temperature, wiring and inverter
+    # losses), never from other plants: a sick or shaded neighbour must not lower the yardstick. A plant with too few clean days of its
+    # own (a recent wash restarts the count) is held to that healthy figure instead of a made-up 78%.
+    healthy = (healthy_pr(weather_data, profile.get("latitude"), profile.get("longitude"), profile.get("tiltDeg"), profile.get("facingDeg"))
+               if weather_data and dc_kwp else None)
+    reference = (healthy, 0) if healthy else None
+    borrowed = (healthy, 0) if (not calibration and healthy) else None
     summary = summarize_single_plant_weather(
         history_series,
         weather_data,
@@ -171,10 +193,28 @@ def account_weather_compute(account_id: str, hours: int, start_date: str | None,
         begin_ms=begin_ms,
         end_ms=end_ms,
         today_generation_kwh=today_gen if begin_dt.date() == end_dt.date() == datetime.now(SOLAR_TIMEZONE).date() else None,
-        calibration=calibration,
+        calibration=calibration or borrowed,
+        pr_note=(f"This plant has too few clean days of its own yet, so its expected output uses {healthy:.0%} PR, what the sunlight model gives "
+                 "a healthy plant (sunlight on the roof, cell temperature, wiring and inverter losses).") if borrowed else None,
     )
     if summary and summary.get("available"):
         summary["calibration"] = calibration_diagnostics
+        gain = mean_gain(weather_data)
+        summary["bifacial"] = {
+            "mounting": mounting, "roofSurface": profile.get("roofSurface"), "albedoAssumed": albedo_assumed,
+            "meanGainPct": round(gain * 100, 1) if gain is not None else None,
+        }
+        if reference and summary.get("expectedFullDayAcKwh") and summary.get("expectedPrFactor"):
+            summary["referencePrFactor"] = reference[0]
+            summary["referenceBasis"] = "sunlight model"
+            summary["referenceFullDayAcKwh"] = round(summary["expectedFullDayAcKwh"] * reference[0] / summary["expectedPrFactor"], 2)
+            # The parts of the day are judged against a healthy plant too (not the plant's own fitted baseline, which already holds its faults,
+            # so about 100% of it is automatic). The shape between the parts is unchanged; only the level it is held against moves.
+            scale = reference[0] / summary["expectedPrFactor"]
+            for part in summary.get("timeOfDay") or []:
+                if part.get("expectedAvgKw"):
+                    part["expectedAvgKw"] = round(part["expectedAvgKw"] * scale, 2)
+                    part["vsExpectedPct"] = round(100.0 * part["actualAvgKw"] / part["expectedAvgKw"], 1) if part["expectedAvgKw"] >= 0.08 else None
         if weather_data and weather_data.get("stale"):
             # Old sunlight data served because Open-Meteo refused us: say so, with its age, and do not keep it so the next try can recover.
             summary["stale"] = True

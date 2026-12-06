@@ -6,6 +6,7 @@ import math
 from datetime import datetime
 from typing import Any
 
+from solar_model.geometry import MIN_CLEAR_SKY_WM2, clear_sky_ghi, sky_cover_pct, sun_position
 from solar_model.reference import EXPECTED_PR_FACTOR, MODEL_LAG_MS
 from solar_model.site import resolve_site_profile
 from solar_model.stats import pearson_corr
@@ -334,6 +335,30 @@ def _correlate_weather(
     }
 
 
+def _place_of(weather_data: dict[str, Any], profile: dict[str, Any]) -> tuple[float, float] | None:
+    loc = weather_data.get("location") or {}
+    lat = profile.get("latitude") if profile.get("latitude") is not None else loc.get("latitude")
+    lon = profile.get("longitude") if profile.get("longitude") is not None else loc.get("longitude")
+    return (float(lat), float(lon)) if lat is not None and lon is not None else None
+
+
+def _mean_sky_cover(hours: list[dict[str, Any]], place: tuple[float, float] | None) -> int | None:
+    """Share of the clear-sky sunlight that did not arrive over these hours (energy-weighted, daylight only), from measured sunlight."""
+    if place is None:
+        return None
+    got = clear = 0.0
+    for h in hours:
+        if h.get("ghiWm2") is None or not h.get("date"):
+            continue
+        y, m, d = (int(x) for x in str(h["date"])[:10].split("-"))
+        cos_z, _ = sun_position(place[0], place[1], datetime(y, m, d).date(), h["hour"] - 0.5)
+        cs = clear_sky_ghi(cos_z)
+        if cs >= MIN_CLEAR_SKY_WM2:
+            clear += cs
+            got += min(max(0.0, float(h["ghiWm2"])), cs)
+    return round(100.0 * (1.0 - got / clear)) if clear > 0 else None
+
+
 def summarize_single_plant_weather(
     history_series: list[dict[str, Any]],
     weather_data: dict[str, Any] | None,
@@ -345,6 +370,7 @@ def summarize_single_plant_weather(
     end_ms: int | None = None,
     today_generation_kwh: float | None = None,
     calibration: tuple[float, int] | None = None,
+    pr_note: str | None = None,
 ) -> dict[str, Any] | None:
     """Summarize Open-Meteo sunlight, Expected AC vs Actual AC, PR, and hourly irradiance for Overview."""
     profile = resolve_site_profile(site_meta, array_spec)
@@ -477,6 +503,7 @@ def summarize_single_plant_weather(
         else None
     )
 
+    place = _place_of(weather_data, profile)
     hourly_out = []
     for h in wx_hours:
         irrad_v = _irrad_val(h)
@@ -486,9 +513,12 @@ def summarize_single_plant_weather(
             "hour": h["hour"],
             "ghiWm2": round(h["ghiWm2"]) if h.get("ghiWm2") is not None else None,
             "gtiWm2": round(h["gtiWm2"]) if h.get("gtiWm2") is not None else None,
+            "gtiFrontWm2": round(h["gtiFrontWm2"]) if h.get("gtiFrontWm2") is not None else None,   # before the bifacial rear gain, when one is counted
             "irradianceWm2": round(irrad_v) if irrad_v is not None else None,
             "expectedKw": round(eff_cap * (irrad_v / 1000.0) * expected_pr, 3) if eff_cap and irrad_v is not None else None,
             "cloudPct": round(h["cloudPct"]) if h.get("cloudPct") is not None else None,
+            # Cloud seen in the measured sunlight (None at dawn and dusk); the forecast "cloudPct" above can contradict it.
+            "skyCoverPct": (sky_cover_pct(h.get("ghiWm2"), place[0], place[1], datetime.strptime(str(h["date"])[:10], "%Y-%m-%d").date(), h["hour"]) if place and h.get("date") else None),
             "tempC": round(h["tempC"], 1) if h.get("tempC") is not None else None,
         })
 
@@ -530,6 +560,7 @@ def summarize_single_plant_weather(
         "horizontalIrradiationKwhM2": horiz_irrad,
         "peakWm2": round(max(irrad_vals)) if irrad_vals else None,
         "meanCloudPct": round(sum(cloud_vals) / len(cloud_vals)) if cloud_vals else None,
+        "meanSkyCoverPct": _mean_sky_cover(so_far_hours, place),
         "meanTempC": round(sum(temp_vals) / len(temp_vals), 1) if temp_vals else None,
         "actualAcKwh": round(paired_energy, 2) if paired_count else actual_ac_kwh,
         "weatherMatchedIntervals": paired_count,
@@ -540,7 +571,7 @@ def summarize_single_plant_weather(
         "solarCorrelationR": fit["ghiPearsonR"],
         "alignedSamples": align_5m["alignedSamples"],
         "timeOfDay": align_5m["timeOfDay"],
-        "prBasisNote": (
+        "prBasisNote": pr_note or (
             f"Plant baseline fitted at {expected_pr:.0%} PR over {calibration_days} prior complete days."
             if calibration_days else "Generic weather estimate uses an assumed 78% performance ratio. This plant has insufficient calibration data."
         ),

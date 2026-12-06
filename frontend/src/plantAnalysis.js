@@ -8,20 +8,30 @@ const TEN_MINUTES = 10 * 60_000;
 
 export function analyzePlantPeriods(rows, now) {
   const { begin } = solarDayWindow(now);
-  const bucketsFor = (start, stop) => {
-    const buckets = new Map();
-    for (const row of rows) {
-      const power = acPower(row);
-      if (row.timestamp >= start && row.timestamp < stop && power !== null) {
-        buckets.set(Math.floor((row.timestamp - start) / sampleInterval), { time: row.timestamp, power });
-      }
-    }
-    return buckets;
-  };
   const latest = rows.findLast((row) => row.timestamp >= begin && row.timestamp <= now && acPower(row) !== null);
   if (!latest) return null;
-  const today = bucketsFor(begin, latest.timestamp + 1);
-  const yesterday = bucketsFor(begin - DAY, latest.timestamp - DAY + 1);
+  // Today's readings and yesterday's, in time order. Each of today's intervals is set against the SAME clock window yesterday, with
+  // yesterday's power read between its two nearest readings, so both days cover exactly the same minutes. (Pairing readings by slot
+  // only overlapped the two days' intervals partly, because the loggers report at different seconds, and added up about half the energy.)
+  const series = (start, stop) => rows
+    .filter((row) => row.timestamp >= start && row.timestamp < stop && acPower(row) !== null)
+    .map((row) => ({ time: row.timestamp, power: acPower(row) }))
+    .sort((x, y) => x.time - y.time);
+  const today = series(begin, latest.timestamp + 1);
+  const yesterday = series(begin - DAY, latest.timestamp - DAY + 1);
+  const powerAt = (list, t) => {
+    let lo = 0;
+    let hi = list.length - 1;
+    if (!list.length || t < list[0].time || t > list[hi].time) return null;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].time <= t) lo = mid; else hi = mid;
+    }
+    const a = list[lo];
+    const b = list[hi];
+    if (b.time - a.time > sampleInterval * 1.5) return null;
+    return b.time === a.time ? a.power : a.power + (b.power - a.power) * (t - a.time) / (b.time - a.time);
+  };
   let todayKwh = 0;
   let yesterdayKwh = 0;
   let intervals = 0;
@@ -29,32 +39,21 @@ export function analyzePlantPeriods(rows, now) {
   let first = null;
   let last = null;
   const pairs = [];
-  const intervalEnergy = (a, b, start, stop) => {
-    const slope = (b.power - a.power) / (b.time - a.time);
-    const middle = (start + stop) / 2;
-    return (a.power + slope * (middle - a.time)) * (stop - start) / HOUR;
-  };
-  for (const [index, sample] of today) {
-    const next = today.get(index + 1);
-    if (!next || next.time - sample.time > sampleInterval * 1.5) continue;
+  for (let i = 0; i + 1 < today.length; i++) {
+    const a = today[i];
+    const b = today[i + 1];
+    if (b.time - a.time > sampleInterval * 1.5) continue;
     possible++;
-    const prior = yesterday.get(index);
-    const priorNext = yesterday.get(index + 1);
-    if (!prior || !priorNext || priorNext.time - prior.time > sampleInterval * 1.5) continue;
-    const start = Math.max(sample.time, prior.time + DAY);
-    const stop = Math.min(next.time, priorNext.time + DAY);
-    if (stop <= start) continue;
-    const currentEnergy = intervalEnergy(sample, next, start, stop);
-    const priorEnergy = intervalEnergy(prior, priorNext, start - DAY, stop - DAY);
+    const q0 = powerAt(yesterday, a.time - DAY);
+    const q1 = powerAt(yesterday, b.time - DAY);
+    if (q0 === null || q1 === null) continue;
+    const hours = (b.time - a.time) / HOUR;
+    const currentEnergy = (a.power + b.power) / 2 * hours;
+    const priorEnergy = (q0 + q1) / 2 * hours;
     intervals++;
-    first ??= start;
-    last = stop;
-    pairs.push({
-      today: [start, stop],
-      yesterday: [start - DAY, stop - DAY],
-      todayKwh: currentEnergy,
-      yesterdayKwh: priorEnergy,
-    });
+    first ??= a.time;
+    last = b.time;
+    pairs.push({ today: [a.time, b.time], yesterday: [a.time - DAY, b.time - DAY], todayKwh: currentEnergy, yesterdayKwh: priorEnergy });
     todayKwh += currentEnergy;
     yesterdayKwh += priorEnergy;
   }

@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from accounts_store import load_accounts
 from schemas import WeatherContribution
 from weather_client import store_contributed_weather
+import orientation_service
 import weather_service
 
 router = APIRouter()
@@ -38,3 +39,9 @@ def get_account_weather(
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
     return weather_service.get_account_weather_data(account_id, hours, start_date, end_date, refresh)
+
+
+@router.get("/api/accounts/{account_id}/orientation-check")
+def get_orientation_check(account_id: str, days: int = Query(14, ge=3, le=21), refresh: bool = Query(False)) -> dict[str, Any]:
+    """Does the roof angle entered for this plant match its real output over the last finished days?"""
+    return orientation_service.orientation_check_data(account_id, days, refresh)

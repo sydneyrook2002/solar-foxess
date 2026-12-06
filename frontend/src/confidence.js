@@ -1,5 +1,7 @@
 // How far to trust this plant's verdicts. It is a plain count of what the plant has: details that are verified and
-// enough sunny days to know its own best output. More data raises it on its own; the steps say what would raise it now.
+// enough finished days of output set against the measured sunlight. It does NOT wait for the plant's own sunny days: a plant with
+// shade or a fault never reaches them, and the sunlight model is the anchor, not the plant's own best. More days raise it on its own.
+const SOLID_DAYS = 10;
 const DAY_FLOOR_CUF = 0.17;
 
 export function clearDayCount(series = [], kwp) {
@@ -24,12 +26,12 @@ export function plantConfidence({ account = {}, weather, series = [] }) {
   if (!hasPlace) steps.push('pin the location');
   if (hasPlace && !hasAim) steps.push('set the direction and tilt');
   if (fromOthers) steps.push("get the owner to confirm the plant's details");
-  if (hasSize && clear < 6) steps.push(`wait for more sunny days (${clear} so far, 6 make it solid)`);
+  if (hasSize && days < SOLID_DAYS) steps.push(`more finished days make the hour-by-hour checks firmer (${days} so far, ${SOLID_DAYS} make it solid)`);
   if (hasPlace && !sunlight) steps.push('sunlight data has not arrived');
   let level = 'fair';
-  if (!hasSize || !hasPlace || clear < 3) level = 'early';
-  else if (!fromOthers && hasAim && sunlight && clear >= 6) level = 'solid';
+  if (!hasSize || !hasPlace || days < 3) level = 'early';
+  else if (!fromOthers && hasAim && sunlight && days >= SOLID_DAYS) level = 'solid';
   const label = { early: 'Early read', fair: 'Fair confidence', solid: 'Solid confidence' }[level];
-  const basis = hasSize ? `${clear} sunny day${clear === 1 ? '' : 's'} of ${days} seen` : 'panel size not set';
+  const basis = hasSize ? `${days} finished day${days === 1 ? '' : 's'} compared with the measured sunlight` : 'panel size not set';
   return { level, label, basis, steps, clear, days };
 }

@@ -77,6 +77,7 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
   const interruptions = faults.filter((e) => e && (e.code || e.message));
   // Each logged fault belongs to one area, by what the message is about, and is shown once.
   const family = (e) => { const m = `${e.message || ''} ${e.code || ''}`;
+    if (/utility|mains|power cut|island|grid/i.test(m)) return 'Grid';   // 'No utility' is the grid being cut, not the inverter failing
     if (/(dc bus|bus|relay|dsp|fan|over ?temp|temperature|hardware|inverter)/i.test(m)) return 'Inverter';
     if (/isolat|insulat|ground|earth|arc|pv|string/i.test(m)) return 'Panels';
     if (/(grid|mains|utility|island|freq(uency)?|volt(age)?|ac)/i.test(m)) return 'Grid';
@@ -106,10 +107,28 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     const share = kwp ? peakDc / kwp : null;
     const vmin = volts.length ? Math.min(...volts) : null;
     const vmax = volts.length ? Math.max(...volts) : null;
-    panels = {
+    // The verdict is the sunlight model's, over the WHOLE day: a fault in the panels (shade, dirt, a weak string) is there from morning to
+    // evening, so one hour or one peak says little. Every hour of the day where the model has real sun is compared, with the model turned
+    // from AC into DC by this plant's own measured inverter efficiency, so this area judges the panels and not the inverter.
+    const conv = (() => { const hi = prod.filter((r) => r.pvPower >= 0.8); const dc = hi.reduce((a, r) => a + r.pvPower, 0); return dc > 0 ? Math.min(1, hi.reduce((a, r) => a + r.generationPower, 0) / dc) : 0.97; })();
+    const hourly = (weather?.hourly || []).filter((h) => h.expectedKw > 0);
+    const topModel = Math.max(0, ...hourly.map((h) => h.expectedKw));
+    const sunny = hourly.filter((h) => h.expectedKw >= 0.3 * topModel);
+    const dcMean = (hourLabel) => mean(prod.filter((r) => Math.floor((r.timestamp + 19_800_000) / 3_600_000) % 24 + 1 === hourLabel).map((r) => r.pvPower));
+    const paired = sunny.map((h) => ({ h, real: dcMean(h.hour) })).filter((x) => x.real != null);
+    const realSum = paired.reduce((a, x) => a + x.real, 0);
+    const modelSum = paired.reduce((a, x) => a + x.h.expectedKw / conv, 0);
+    const vsModel = paired.length >= 4 && modelSum > 0 ? realSum / modelSum : null;
+    const lowHours = paired.filter((x) => x.real < 0.75 * x.h.expectedKw / conv).length;
+    const voltNote = vmin ? ` String PV1 voltage stayed between ${Math.round(vmin)} and ${Math.round(vmax)} V while producing.` : '';
+    panels = vsModel != null ? {
+      tone: vsModel < 0.75 ? 'watch' : 'good',
+      title: vsModel < 0.75 ? `Panels made ${Math.round(vsModel * 100)}% of what the sunlight model expects over the day` : `Panels match the sunlight model over the day (${Math.round(vsModel * 100)}%)`,
+      detail: `Across the ${paired.length} sunniest hours of the day (${String(paired[0].h.hour - 1).padStart(2, '0')}:00 to ${String(paired.at(-1).h.hour).padStart(2, '0')}:00), the panels made ${r1(realSum, 1)} kWh of DC against ${r1(modelSum, 1)} kWh expected from the sunlight on this roof at this plant's own efficiency; ${lowHours} of those ${paired.length} hours were more than 25% under.${share != null ? ` The single highest reading was ${r1(peakDc, 2)} kW at ${hhmm(peakDcAt)} (${Math.round(share * 100)}% of the ${r1(kwp, 2)} kWp rating, low in winter because the sun on the panels is weak, not a fault).` : ''}${voltNote} ${vsModel < 0.75 ? 'A fault in the panels would show every hour of the day and again on other days: look at whether yesterday was low too before acting.' : 'A fault in the panels would show all day, so nothing here points at them.'}`,
+    } : {
       tone: share != null && (weather?.peakWm2 ?? 0) >= 600 && share / (weather.peakWm2 / 1000) < 0.6 ? 'watch' : 'good',
       title: share != null ? `Panels delivered up to ${Math.round(share * 100)}% of their rating` : 'Panels are delivering',
-      detail: `Peak DC power ${r1(peakDc, 2)} kW at ${hhmm(peakDcAt)}${kwp ? ` from a ${r1(kwp, 2)} kWp array` : ''}. ${vmin ? `String PV1 voltage stayed between ${Math.round(vmin)} and ${Math.round(vmax)} V while producing. ` : ''}A healthy array reaches roughly 70 to 90% of its rating at midday on a clear day, so a much lower peak under bright sun points to shade, dirt or mismatched panels.`,
+      detail: `Peak DC power ${r1(peakDc, 2)} kW at ${hhmm(peakDcAt)}${kwp ? ` from a ${r1(kwp, 2)} kWp array` : ''}.${voltNote} There is not enough sunlight data for this plant to judge it against what the sun gave.`,
     };
   }
   if (faultsBy.Panels.length) panels = { ...panels, tone: 'issue', faults: true, title: `${faultsBy.Panels.length} panel-side fault${faultsBy.Panels.length > 1 ? 's' : ''} logged`, detail: `${faultNote(faultsBy.Panels, 'Isolation or string faults mean current is leaking or a string is unsafe: have the array inspected.')} ${panels.detail}` };
@@ -170,8 +189,14 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     grid = !gv.length ? { tone: 'info', title: 'No grid readings for this day', detail: 'The inverter reported no grid voltage, so the grid cannot be checked.' } : { tone: 'good', title: vmaxGrid ? `Grid steady at ${Math.round(Math.min(...gv.map((x) => x.v)))} to ${Math.round(vmaxGrid)} V` : 'Grid readings normal', detail: `${fs.length ? `Frequency held between ${r1(Math.min(...fs), 2)} and ${r1(Math.max(...fs), 2)} Hz. ` : ''}Voltage stayed under the ${gWarn} V warning level, so the grid is not limiting your output.` };
   }
   if (faultsBy.Grid.length) {
-    const note = faultNote(faultsBy.Grid, 'A grid fault stops the inverter without any plant defect.');
-    grid = grid.tone === 'good' || grid.tone === 'info' ? { tone: 'issue', title: `${faultsBy.Grid.length} grid fault${faultsBy.Grid.length > 1 ? 's' : ''} logged`, detail: note, faults: true } : { ...grid, tone: 'issue', detail: `${grid.detail} ${note}`, faults: true };
+    // A power cut (no utility) is outside the plant: the inverter stops by design and restarts when the grid is back. Only other grid
+    // faults (over voltage, frequency, islanding) point at the connection and need a look.
+    const cuts = faultsBy.Grid.filter((e) => /utility|mains|power cut/i.test(`${e.message || ''} ${e.code || ''}`));
+    const onlyCuts = cuts.length === faultsBy.Grid.length;
+    const note = faultNote(faultsBy.Grid, onlyCuts ? 'The grid was cut, so the inverter stopped by design and restarts a minute or so after the power returns. This is not a plant defect.' : 'A grid fault stops the inverter without any plant defect.');
+    const tone = onlyCuts ? 'watch' : 'issue';
+    const title = onlyCuts ? `${cuts.length} power cut${cuts.length > 1 ? 's' : ''} logged (no utility)` : `${faultsBy.Grid.length} grid fault${faultsBy.Grid.length > 1 ? 's' : ''} logged`;
+    grid = grid.tone === 'good' || grid.tone === 'info' ? { tone, title, detail: note, faults: true } : { ...grid, tone: onlyCuts ? grid.tone : 'issue', detail: `${grid.detail} ${note}`, faults: true };
   }
   out.push({ area: 'Grid', ...grid });
 

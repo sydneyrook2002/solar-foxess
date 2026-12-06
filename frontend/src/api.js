@@ -226,6 +226,11 @@ export function getAccountWeather(accountId, opts = {}) {
   return fetchJson(`/api/accounts/${encodeURIComponent(accountId)}/weather?${params.toString()}`);
 }
 
+// Does the roof angle entered for this plant match its real output over the last finished days (clear-sky hours)?
+export function getOrientationCheck(accountId) {
+  return fetchJson(`/api/accounts/${encodeURIComponent(accountId)}/orientation-check`);
+}
+
 // The plant's own typical output curve on its clear days (best days by capacity utilisation factor).
 export function getClearBenchmark(accountId, sn, date) {
   return fetchJson(`/api/accounts/${encodeURIComponent(accountId)}/devices/${encodeURIComponent(sn)}/clear-benchmark?date=${encodeURIComponent(date)}`);

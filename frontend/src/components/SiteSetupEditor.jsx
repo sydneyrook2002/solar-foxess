@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState } from 'react';
 import { Compass, MapPin, Sun } from 'lucide-react';
+import { presetForTilt, TILT_HINT_GAP_DEG, tiltFromFrame } from '../tiltFromFrame';
 const SiteMap = lazy(() => import('./SiteMap'));
 
 const CARDINALS = [
@@ -50,6 +51,61 @@ export function buildArraySpecSummary(siteMeta) {
     : '';
   if (head && inputs) return `${head} - ${inputs}`;
   return head || inputs || '';
+}
+
+// Roof tilt from a measurement. The solar data cannot tell 5 degrees from 15 on a near-flat roof, so a measured tilt is the reliable
+// one. Heights are not stored: this only works out a number and offers it; the owner decides.
+function TiltHelper({ meta, onUse }) {
+  const [open, setOpen] = useState(false);
+  const [low, setLow] = useState('');
+  const [high, setHigh] = useState('');
+  const [rows, setRows] = useState('2');
+  const [portrait, setPortrait] = useState(true);
+  const result = tiltFromFrame({ lowFt: low, highFt: high, rows, longSideUpSlope: portrait });
+  const entered = meta.tiltDeg;
+  const differs = result && entered != null && Math.abs(result.tiltDeg - entered) >= TILT_HINT_GAP_DEG;
+
+  return (
+    <div className="sp-tilt-helper">
+      <button type="button" className="sp-tilt-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        {open ? 'Hide' : 'Measure the tilt from your frame'}
+      </button>
+      {open && (
+        <div className="sp-tilt-body">
+          <p className="sp-site-hint">
+            The generation data cannot tell a 5° roof from a 15° one, so measure it. Tilt = how much higher one edge is than the other,
+            over the length of the panels up the slope.
+          </p>
+          <div className="sp-site-grid-2">
+            <label className="sp-site-sub">Low edge height (ft)
+              <input type="number" min="0" step="0.1" value={low} onChange={(e) => setLow(e.target.value)} />
+            </label>
+            <label className="sp-site-sub">High edge height (ft)
+              <input type="number" min="0" step="0.1" value={high} onChange={(e) => setHigh(e.target.value)} />
+            </label>
+            <label className="sp-site-sub">Panels stacked up the slope
+              <input type="number" min="1" step="1" value={rows} onChange={(e) => setRows(e.target.value)} />
+            </label>
+          </div>
+          <div className="sp-pill-picker" role="group" aria-label="Panel direction on the slope">
+            <span className="sp-site-sub inline-flex items-center mr-1">Each panel:</span>
+            <button type="button" aria-pressed={portrait} onClick={() => setPortrait(true)}>Long side up the slope</button>
+            <button type="button" aria-pressed={!portrait} onClick={() => setPortrait(false)}>Short side up the slope</button>
+          </div>
+          {result ? (
+            <p className="sp-site-hint" role="status">
+              {`A ${result.dropM} m rise over ${result.slopeM} m of panels is a tilt of about ${result.tiltDeg}°.`}
+              {differs ? ` Your setting says ${Math.round(entered)}°, which is ${Math.round(Math.abs(result.tiltDeg - entered))}° different; this measured value is the more reliable one.` : ''}
+              {' '}
+              <button type="button" className="sp-tilt-use" onClick={() => onUse(result.tiltDeg)}>Use {result.tiltDeg}°</button>
+            </p>
+          ) : (
+            (low !== '' || high !== '') && <p className="sp-site-hint">Enter the low and high edge heights (high edge not lower than the low one).</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export default function SiteSetupEditor({
@@ -248,6 +304,31 @@ export default function SiteSetupEditor({
               </button>
             );
           })}
+        </div>
+
+        <TiltHelper meta={meta} onUse={(tiltDeg) => updateField({ tiltDeg, slopePreset: presetForTilt(tiltDeg) || 'low' })} />
+      </div>
+
+      {/* 3b. Bifacial: how the rear side is fed */}
+      <div className="sp-site-block">
+        <div className="sp-site-row-head">
+          <span className="sp-site-label">Bifacial rear side (optional)</span>
+        </div>
+        <p className="sp-site-hint">
+          Bifacial panels also collect light bounced up from the roof. A raised frame lets the rear see the roof and typically adds a few percent (an estimate, about 5%; this fleet's data cannot confirm the size);
+          panels laid flush on the roof gain almost nothing. A brighter roof gains more. Leave Not sure and no rear gain is assumed.
+        </p>
+        <div className="sp-pill-picker" role="group" aria-label="How the panels are mounted">
+          <span className="sp-site-sub inline-flex items-center mr-1">Mounting:</span>
+          {[['frame', 'Raised on a frame'], ['flush', 'Flush on the roof'], ['', 'Not sure']].map(([id, label]) => (
+            <button type="button" key={id || 'unsure-mount'} aria-pressed={(meta.mounting || '') === id} onClick={() => updateField({ mounting: id })}>{label}</button>
+          ))}
+        </div>
+        <div className="sp-pill-picker" role="group" aria-label="Roof surface under the panels">
+          <span className="sp-site-sub inline-flex items-center mr-1">Roof surface:</span>
+          {[['white', 'White / light'], ['grey', 'Grey concrete'], ['dark', 'Dark'], ['', 'Not sure']].map(([id, label]) => (
+            <button type="button" key={id || 'unsure-roof'} aria-pressed={(meta.roofSurface || '') === id} onClick={() => updateField({ roofSurface: id })}>{label}</button>
+          ))}
         </div>
       </div>
 

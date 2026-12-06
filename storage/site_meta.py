@@ -104,6 +104,11 @@ def normalize_site_meta(raw: Any) -> dict[str, Any] | None:
     if mounting in ("flush", "frame"):
         clean["mounting"] = mounting
 
+    # What is under the panels: sets how much light bounces up to the rear of a bifacial panel.
+    surface = str(raw.get("roofSurface") or "").strip().lower()
+    if surface in ("white", "grey", "dark"):
+        clean["roofSurface"] = surface
+
     # Owner's statement that nothing tall shades this roof: the shade tracker uses such plants as its clean reference.
     if raw.get("openRoof") is True:
         clean["openRoof"] = True

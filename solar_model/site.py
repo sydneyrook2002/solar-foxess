@@ -114,6 +114,8 @@ def resolve_site_profile(site_meta: dict[str, Any] | None, array_spec: str | Non
         facing_parts.append(f"~{int(round(tilt_deg))}° slope")
 
     return {
+        "mounting": str(meta.get("mounting") or "").strip().lower() or None,
+        "roofSurface": str(meta.get("roofSurface") or "").strip().lower() or None,
         "panelCount": panel_cnt,
         "panelWatts": panel_watts,
         "specCapacityKwp": spec_kwp,

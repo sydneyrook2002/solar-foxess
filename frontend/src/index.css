@@ -743,3 +743,19 @@ body, .solar-app { font-family: "Inter Variable", system-ui, sans-serif; font-fe
 .home, .home-empty { display: grid; gap: 28px; max-width: 1100px; margin-inline: auto; }
 .home-btn { min-height: 44px; padding: 0 22px; border-radius: 99px; background: var(--solar-ink); color: var(--solar-bg); font-weight: 600; font-size: .9rem; }
 .home-empty { text-align: center; padding: 64px 16px; justify-items: center; }
+
+/* Tilt helper in Settings */
+.sp-tilt-helper { margin-top: 8px; display: grid; gap: 8px; }
+.sp-tilt-body { display: grid; gap: 8px; }
+.sp-tilt-body label { display: grid; gap: 3px; }
+.sp-tilt-body input[type='number'] {
+  min-height: 34px; padding: 4px 8px; border-radius: 8px;
+  border: 1px solid var(--solar-line); background: var(--solar-paper); color: var(--solar-ink); font-size: .85rem;
+}
+.sp-tilt-toggle, .sp-tilt-use {
+  min-height: 32px; padding: 4px 10px; border-radius: 8px; justify-self: start;
+  border: 1px solid color-mix(in srgb, var(--solar-cyan) 55%, var(--solar-line));
+  background: color-mix(in srgb, var(--solar-cyan) 12%, var(--solar-paper));
+  color: var(--solar-ink); font-size: .74rem; font-weight: 650; cursor: pointer;
+}
+.sp-tilt-use { margin-left: 4px; }

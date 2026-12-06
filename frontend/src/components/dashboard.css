@@ -680,7 +680,7 @@
 .pd-chain small { color: var(--solar-muted); font-size: .72rem; text-transform: uppercase; letter-spacing: .04em; }
 .pd-chain strong { display: block; font-size: 1.7rem; font-weight: 600; margin: 2px 0; }
 .pd-chain p { margin: 0; font-size: .76rem; line-height: 1.4; color: var(--solar-muted); }
-.pd-chain [data-tone="good"] strong { color: #34d399; } .pd-chain [data-tone="watch"] strong { color: #f59e0b; } .pd-chain [data-tone="issue"] strong { color: #ef4444; }
+.pd-chain [data-tone="good"] strong { color: #34d399; } .pd-chain [data-tone="watch"] strong { color: #f59e0b; } .pd-chain [data-tone="issue"] strong { color: #ef4444; } .pd-chain [data-tone="info"] strong { color: #60a5fa; }
 @media (max-width: 520px) { .pd-chain { grid-template-columns: 1fr; } .pd-chain > i { transform: rotate(90deg); justify-self: center; } }
 
 .rdm-guide { position: absolute; left: 0; right: 0; top: 50%; border-top: 1px dashed rgba(255,255,255,.55); pointer-events: none; z-index: 2; }

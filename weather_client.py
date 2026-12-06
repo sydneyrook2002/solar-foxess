@@ -83,7 +83,9 @@ def _assemble_from_days(base: str, begin_date: date, end_date: date, today_ist: 
         "startDate": begin_date.isoformat(),
         "endDate": end_date.isoformat(),
         "hours": [h for e, _, _ in entries for h in e.get("hours", [])],
-        "minutely15": [m for e, _, _ in entries for m in e.get("minutely15", [])],
+        # Copies saved before the satellite rule still carry the forecast model's 15-minute series; it is not offered beside measured hours.
+        "minutely15": [] if any(str((e.get("meta") or {}).get("source", "")).startswith("Open-Meteo Satellite") for e, _, _ in entries)
+        else [m for e, _, _ in entries for m in e.get("minutely15", [])],
         "tiltedPlane": any((e.get("meta") or {}).get("tiltedPlane") for e, _, _ in entries),
     }
     if allow_stale and not all(f for _, _, f in entries):
@@ -315,7 +317,7 @@ def fetch_hourly_solar_weather(
             if hours:
                 _last_wx_error = None
                 source_name = "Open-Meteo"
-                sat_end = min(clamped_end, today_ist - timedelta(days=1))
+                sat_end = clamped_end  # today too: the satellite feed holds every hour already past, the rest of today stays forecast
                 if sat_end >= begin_date:
                     try:
                         sat_params: dict[str, Any] = {
@@ -357,11 +359,11 @@ def fetch_hourly_solar_weather(
                             if s_ghi is not None or s_gti is not None:
                                 merged_count += 1
                         if merged_count > 0:
-                            source_name = (
-                                "Open-Meteo Satellite"
-                                if clamped_end <= sat_end
-                                else "Open-Meteo Satellite + Forecast"
-                            )
+                            source_name = "Open-Meteo Satellite" if clamped_end < today_ist else "Open-Meteo Satellite + Forecast"
+                            # The 15-minute series comes from the forecast model, whose sunlight disagrees with the satellite's (it put
+                            # the morning 30-60% too low and the afternoon too high against real output). Once measured hours exist, the
+                            # hourly rows are the sunlight, so the 15-minute series is not offered beside them.
+                            minutely15 = []
                     except Exception:
                         pass
 
