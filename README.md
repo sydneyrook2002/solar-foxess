@@ -19,6 +19,10 @@ Full-stack FastAPI + React/Vite solar monitoring & multi-plant fleet workbench f
 
 The dashboard polls every five minutes while visible. The inverter timestamp indicates the age of the source reading. Account metadata is cached separately, and API requests pause for that key when FoxESS returns HTTP 429.
 
+## Code layout
+
+The backend is split by job: `routes/` (thin HTTP handlers), `*_service.py` (payloads), `solar_model/` and `diagnostics/` (pure analysis), `foxess_gateway.py` (the one door to FoxESS, with a logged reason for every call), `cache.py`, `storage.py` and `local_first.py` (SQLite primary, background sync to Neon). See [ARCHITECTURE.md](ARCHITECTURE.md) for the module map, the layering rule, and how to read FoxESS and database usage.
+
 ## Local Development (with Auto-Reload)
 
 1. Copy `.env.example` to `.env` and add `FOXESS_API_KEY` (or `FOXESS_ACCOUNT_1_KEY`..`N`):
