@@ -464,11 +464,18 @@ def init_storage() -> None:
         return
     with _schema_lock:
         if not _schema_ready:
-            _initialize_storage()
             if get_storage_mode() == "postgres":  # local-first: prepare Neon and pull before anyone is served from the local copy
                 import local_first
 
-                local_first.start()
+                if local_first.enabled():
+                    mark = local_first.outbox_mark()
+                    _initialize_storage()
+                    local_first.discard_after(mark)  # set-up and seeding of the local file are not data to send to Neon
+                    local_first.start()
+                else:
+                    _initialize_storage()
+            else:
+                _initialize_storage()
             _schema_ready = True
 
 

@@ -90,6 +90,8 @@ class LocalFirstTest(unittest.TestCase):
         self.assertTrue(local_first.enabled())
         self.assertEqual(storage.get_storage_mode(), "postgres")
         self.assertEqual(storage._engine_mode(), "sqlite")
+        storage.init_storage()
+        self.assertEqual(local_first.pending_count(), 0)  # local set-up and seeding are never sent to Neon
         storage.put_weather_cache("k1", {"a": 1})
         self.assertEqual(storage.get_weather_cache("k1")[0], {"a": 1})  # read back locally
         self.assertEqual(self._neon("SELECT COUNT(*) FROM weather_cache WHERE cache_key='k1'")[0][0], 0)  # Neon has not seen it yet

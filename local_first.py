@@ -219,6 +219,27 @@ def _local() -> sqlite3.Connection:
     return conn
 
 
+def outbox_mark() -> int:
+    """The newest outbox id right now (0 if empty), so rows created after this point can be told apart from older ones."""
+    conn = _local()
+    try:
+        ensure_local_tables(conn)
+        return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM _outbox").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def discard_after(mark: int) -> None:
+    """Forget writes queued after `mark`. Used for the local schema set-up and env seeding: Neon prepares and seeds itself,
+    and replaying a seed made against an empty local file could duplicate or clash with what Neon already holds."""
+    conn = _local()
+    try:
+        conn.execute("DELETE FROM _outbox WHERE id > ?", (mark,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def pending_count() -> int:
     conn = _local()
     try:
