@@ -49,10 +49,12 @@ from foxess_client import FoxESSClient, FoxESSError
 NEIGHBOUR_KM = float(os.environ.get("SOLAR_NEIGHBOUR_KM", "1.0"))
 from weather_client import store_contributed_weather, drain_weather_calls, fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi, get_last_weather_error, resolve_location_query
 from storage import (
+    DB_STATS,
     add_foxess_usage,
     get_weather_cache,
     put_weather_cache,
     get_foxess_usage,
+    get_history_days,
     OWNER_WORKSPACE,
     StoredAccount,
     _verify_password,
@@ -152,6 +154,14 @@ def _make_session_token(record, ttl_seconds: int = SESSION_MAX_AGE_SECONDS) -> s
     return f"{b64}.{sig}"
 
 
+def _header_safe(text: str) -> str:
+    """HTTP header values must be printable ASCII with no space at either end, or the server refuses to send the response."""
+    return "".join(c for c in text if " " <= c <= "~").strip()
+
+
+_SESSION_CACHE: dict[str, tuple[float, Any]] = {}
+
+
 def _verify_session_token(token: str | None):
     if not token or "." not in token:
         return None
@@ -168,8 +178,18 @@ def _verify_session_token(token: str | None):
         scope = data.get("w")
         if not user or not isinstance(scope, str):
             return None
+        # The signature and expiry are checked above; the stored record (which can revoke a session) is looked up at most
+        # once a minute per session instead of on every request, which cost a database round trip each time.
+        hit = _SESSION_CACHE.get(token)
+        if hit and time.monotonic() - hit[0] < 60:
+            return hit[1]
         record = get_login_record(user, scope)
-        return record if record and data.get("v") == _credential_version(record) else None
+        result = record if record and data.get("v") == _credential_version(record) else None
+        if result is not None:
+            if len(_SESSION_CACHE) > 200:
+                _SESSION_CACHE.clear()
+            _SESSION_CACHE[token] = (time.monotonic(), result)
+        return result
     except Exception:
         return None
 
@@ -210,9 +230,22 @@ async def require_dashboard_auth(request: Request, call_next):
     if RUNNING_ON_RENDER and path.startswith("/api/config/"):
         return JSONResponse({"detail": "Not found."}, status_code=404, headers={"Cache-Control": "no-store"})
 
+    stats: list[Any] = [0, 0.0, {}]
+    DB_STATS.set(stats)
+    started = time.perf_counter()
+
+    async def _timed(req: Request) -> Any:
+        resp = await call_next(req)
+        resp.headers["X-DB-Queries"] = str(int(stats[0]))
+        resp.headers["X-DB-Ms"] = str(int(stats[1]))
+        top = "; ".join(f"{n}x {q.strip()}" for q, n in sorted(stats[2].items(), key=lambda kv: -kv[1])[:4])
+        resp.headers["X-DB-Top"] = _header_safe(top)
+        resp.headers["X-Total-Ms"] = str(int((time.perf_counter() - started) * 1000))
+        return resp
+
     if not await run_in_threadpool(_auth_required):
         _touch_activity(workspace_id.get())
-        return await call_next(request)
+        return await _timed(request)
 
     user = await run_in_threadpool(_current_session_user, request)
     if not user:
@@ -226,7 +259,7 @@ async def require_dashboard_auth(request: Request, call_next):
     try:
         if user["id"] != OWNER_WORKSPACE and path in {"/api/config/vault", "/api/config/restore-vault"}:
             return JSONResponse({"detail": "This backup feature is available to the deployment owner only."}, status_code=403)
-        response = await call_next(request)
+        response = await _timed(request)
         response.headers["Cache-Control"] = "no-store"
         return response
     finally:
@@ -1546,7 +1579,7 @@ def _solar_day_final(day_iso: str) -> float:
     return start + _day_window_hours(d.date())[1] * 3600
 
 
-def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: list[str]) -> dict[str, dict[str, Any]]:
+def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """variable -> series for one solar day. A finished day is read from the database; only what it lacks is fetched
     from FoxESS (and kept). Today is always fetched live, since it is still changing."""
     day_start = int(datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=SOLAR_TIMEZONE).timestamp())
@@ -1554,7 +1587,7 @@ def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: li
     now = time.time()
     final_ts = _solar_day_final(day_iso)
     finished = now >= final_ts
-    stored = get_history_day(sn, day_iso, variables) if finished else {}
+    stored = (prefetched if prefetched is not None else get_history_day(sn, day_iso, variables)) if finished else {}
     out: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
     live_key = None
@@ -1599,13 +1632,22 @@ def _local_ms(text: str) -> int | None:
         return None
 
 
+def _days_series(acc: AccountConfig, sn: str, days: list[str], variables: list[str]) -> list[dict[str, dict[str, Any]]]:
+    """_history_day_series for several days, with every finished day read from the database in ONE query (a trip to the
+    database costs ~200 ms from Render, so one per day made a week-long page wait seconds)."""
+    now = time.time()
+    done = [d for d in days if now >= _solar_day_final(d)]
+    stored_days = get_history_days(sn, done, variables) if done else {}
+    return _run_in_pool(lambda d: _history_day_series(acc, sn, d, variables, stored_days.get(d, {}) if d in done else None), days, 3)
+
+
 def _history_range(acc: AccountConfig, sn: str, begin_ms: int, end_ms: int, variables: list[str]) -> list[dict[str, Any]]:
     """The series for a window, built from whole days that come from the database (see _history_day_series)."""
     first = datetime.fromtimestamp(begin_ms / 1000, SOLAR_TIMEZONE).date()
     last = datetime.fromtimestamp(end_ms / 1000, SOLAR_TIMEZONE).date()
     days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
     merged: dict[str, dict[str, Any]] = {}
-    for series_map in _run_in_pool(lambda d: _history_day_series(acc, sn, d, variables), days, 3):
+    for series_map in _days_series(acc, sn, days, variables):
         for v, series in series_map.items():
             slot = merged.setdefault(v, {**{k: val for k, val in series.items() if k != "data"}, "data": []})
             for pt in series.get("data", []):
@@ -1677,7 +1719,7 @@ def get_device_history(
         if cached is not None:
             return cached
         try:
-            per_day = _run_in_pool(lambda d: _history_day_series(acc, sn, d, var_list), day_list, 3)
+            per_day = _days_series(acc, sn, day_list, var_list)
         except FoxESSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         merged: dict[str, dict[str, Any]] = {}
@@ -1702,7 +1744,7 @@ def get_device_history(
                 return cached
             day_list = [(begin_dt.date() + timedelta(days=i)).isoformat() for i in range((end_dt.date() - begin_dt.date()).days + 1)]
             try:
-                per_day = _run_in_pool(lambda d: _history_day_series(acc, sn, d, var_list), day_list, 3)
+                per_day = _days_series(acc, sn, day_list, var_list)
             except FoxESSError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
             merged: dict[str, dict[str, Any]] = {}
@@ -2190,7 +2232,7 @@ def compare_monthly_drift(
     )
 
 
-def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: int, refresh: bool = False, *, fail_on_error: bool = False) -> dict[str, float]:
+def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: int, refresh: bool = False, *, fail_on_error: bool = False, stored: dict[str, Any] | None = None) -> dict[str, float]:
     cache_key = f"daily-report:{acc_cfg.id}:{sn}:{year}:{month:02d}"
     cached = _get_cached(cache_key, force_refresh=refresh, ttl=1800)
     if cached is not None:
@@ -2198,7 +2240,7 @@ def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: 
     # A finished month is read from the database for good; the running month is kept for half an hour.
     store_key = f"report:{year:04d}-{month:02d}"
     if not refresh:
-        hit = get_history_day(sn, store_key, ["generation"]).get("generation")
+        hit = (stored if stored is not None else get_history_day(sn, store_key, ["generation"])).get("generation")
         if hit:
             month_end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=SOLAR_TIMEZONE).timestamp()
             if hit[1] >= month_end + 86_400 or time.time() - hit[1] < 1800:
@@ -2224,13 +2266,13 @@ _BENCH_CACHE: dict[tuple, tuple[float, dict[str, Any]]] = {}
 _BENCH_LOCK = Lock()
 
 
-def _day_power_points(acc: AccountConfig, sn: str, day_iso: str) -> list[tuple[int, float]]:
+def _day_power_points(acc: AccountConfig, sn: str, day_iso: str, prefetched: dict[str, Any] | None = None) -> list[tuple[int, float]]:
     """(minute of day, AC kW) for one past day. A finished day never changes, so it is kept."""
     key = (acc.id, sn, day_iso)
     with _BENCH_LOCK:
         if key in _BENCH_DAY_CACHE:
             return _BENCH_DAY_CACHE[key]
-    got = _history_day_series(acc, sn, day_iso, ["generationPower"])
+    got = _history_day_series(acc, sn, day_iso, ["generationPower"], prefetched)
     series = [got["generationPower"]] if "generationPower" in got else []
     pts: list[tuple[int, float]] = []
     for s in series:
@@ -2274,7 +2316,8 @@ def get_clear_benchmark(account_id: str, sn: str, date: str = Query(..., descrip
         out = {"available": False, "reason": "history", "cutoffKwh": cutoff, "message": f"Needs at least 3 clear days (above {cutoff} kWh) before this day; found {len(chosen)}."}
     else:
         try:
-            day_pts = _run_in_pool(lambda d: _day_power_points(acc, sn, d), chosen, 3)
+            pre = get_history_days(sn, [d for d in chosen if time.time() >= _solar_day_final(d)], ["generationPower"])
+            day_pts = _run_in_pool(lambda d: _day_power_points(acc, sn, d, pre.get(d, {}) if d in pre or time.time() >= _solar_day_final(d) else None), chosen, 3)
         except FoxESSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         bins = build_clear_benchmark(day_pts)
@@ -2400,9 +2443,16 @@ def _cleaning_payload(account_ids: list[str] | None, reference_id: str | None, d
         cfg_by_label[label] = (acc_cfg, acc_snap)
         monthly_jobs.extend((label, acc_cfg, sn, y, m) for y, m in months_needed)
 
+    # One database query per plant for all its months (the month reports are stored under report:YYYY-MM).
+    stored_months = {
+        sn_: get_history_days(sn_, [f"report:{y:04d}-{m:02d}" for y, m in months_needed], ["generation"])
+        for sn_ in {j[2] for j in monthly_jobs}
+    } if not refresh else {}
+
     def _month(job):
         job_label, job_cfg, job_sn, jy, jm = job
-        return job_label, _fetch_monthly_daily_kwh(job_cfg, job_sn, jy, jm, refresh=refresh)
+        pre = stored_months.get(job_sn, {}).get(f"report:{jy:04d}-{jm:02d}", {}) if stored_months else None
+        return job_label, _fetch_monthly_daily_kwh(job_cfg, job_sn, jy, jm, refresh=refresh, stored=pre)
 
     for job_label, month_data in _run_in_pool(_month, monthly_jobs, 8):
         daily_by_plant[job_label].update(month_data)

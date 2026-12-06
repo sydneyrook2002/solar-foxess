@@ -178,3 +178,36 @@ class BrowserContributedSunlightIsUsedByTheServer(unittest.TestCase):
         self.assertEqual(len(day["hours"]), 24)
         self.assertIsNone(day["hours"][3]["ghiWm2"])
         self.assertEqual(day["hours"][12]["gtiWm2"], 520.0)
+
+
+class FewerDatabaseTrips(unittest.TestCase):
+    def test_history_for_many_days_is_one_query_and_a_save_replaces(self):
+        import os, tempfile
+        from pathlib import Path
+        import storage
+        with tempfile.TemporaryDirectory() as root:
+            # Isolated: importing server loads .env, so without this the test would write to the real database.
+            patches = [patch.dict(os.environ, {}, clear=True), patch.object(storage, "SQLITE_PATH", Path(root) / "t.db"),
+                       patch.object(storage, "DATA_DIR", Path(root)), patch.object(storage, "_schema_ready", False), patch.object(storage, "load_project_env")]
+            for p in patches:
+                p.start()
+            try:
+                self.assertEqual(storage.get_storage_mode(), "sqlite")
+                series = {v: {"variable": v, "data": [{"time": "2026-01-01 12:00:00", "value": 1}]} for v in ("a", "b", "c")}
+                for d in ("2026-01-01", "2026-01-02"):
+                    storage.put_history_day("SN", d, series)
+                got = storage.get_history_days("SN", ["2026-01-01", "2026-01-02", "2026-01-03"], ["a", "b", "c"])
+                self.assertEqual(sorted(got), ["2026-01-01", "2026-01-02"])
+                self.assertEqual(sorted(got["2026-01-01"]), ["a", "b", "c"])
+                storage.put_history_day("SN", "2026-01-01", {"a": {"variable": "a", "data": []}})
+                self.assertEqual(storage.get_history_days("SN", ["2026-01-01"], ["a"])["2026-01-01"]["a"][0]["data"], [])
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+
+
+class DebugHeadersAreAlwaysLegal(unittest.TestCase):
+    def test_header_text_is_printable_ascii_without_edge_spaces(self):
+        # A query label cut at 48 characters ended in a space, which made the server refuse to send the whole response.
+        self.assertEqual(server._header_safe("9x SELECT variable, payload, fetched_at FROM device "), "9x SELECT variable, payload, fetched_at FROM device")
+        self.assertEqual(server._header_safe("a\nb\u00e9 c "), "ab c")

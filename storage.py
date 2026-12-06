@@ -270,6 +270,52 @@ _POOL_MAX_IDLE = 8
 _POOL_TRUST_SECONDS = 20.0  # an idle connection older than this is tested before use (the server may have dropped it)
 
 
+# Per-request database cost: [queries, milliseconds]. server.py starts one per request and reports it in response headers, so a slow
+# page can be traced to "too many round trips" (each one is ~200 ms from Render to a database in another region).
+from contextvars import ContextVar as _ContextVar
+DB_STATS: "_ContextVar[list[float] | None]" = _ContextVar("db_stats", default=None)
+_stats_lock = threading.Lock()
+
+
+class _CountingCursor:
+    def __init__(self, cur: Any, stats: list[float]) -> None:
+        self._cur = cur
+        self._stats = stats
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cur, name)
+
+    def __enter__(self) -> "_CountingCursor":
+        self._cur.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._cur.__exit__(*exc)
+
+    def __iter__(self) -> Any:
+        return iter(self._cur)
+
+    def _timed(self, fn: Any, *a: Any, **k: Any) -> Any:
+        started = time.perf_counter()
+        try:
+            return fn(*a, **k)
+        finally:
+            with _stats_lock:
+                self._stats[0] += 1
+                self._stats[1] += (time.perf_counter() - started) * 1000
+                if len(self._stats) > 2 and a:
+                    sql = " ".join(str(a[0]).split())[:48]
+                    self._stats[2][sql] = self._stats[2].get(sql, 0) + 1
+
+    def execute(self, *a: Any, **k: Any) -> Any:
+        self._timed(self._cur.execute, *a, **k)
+        return self
+
+    def executemany(self, *a: Any, **k: Any) -> Any:
+        self._timed(self._cur.executemany, *a, **k)
+        return self
+
+
 class _PooledConnection:
     """A Postgres connection that goes back to the pool on close() instead of being torn down.
 
@@ -285,6 +331,11 @@ class _PooledConnection:
 
     def __setattr__(self, name: str, value: Any) -> None:
         setattr(self._conn, name, value)
+
+    def cursor(self, *a: Any, **k: Any) -> Any:
+        cur = self._conn.cursor(*a, **k)
+        stats = DB_STATS.get()
+        return _CountingCursor(cur, stats) if stats is not None else cur
 
     def __enter__(self) -> Any:
         return self._conn.__enter__()
@@ -1797,9 +1848,10 @@ def put_weather_cache(cache_key: str, payload: dict[str, Any]) -> None:
         ph = _placeholder(mode)
         with closing(_connect()) as conn:
             cur = conn.cursor()
-            cur.execute(f"DELETE FROM weather_cache WHERE cache_key = {ph}", (cache_key,))
+            # One statement (cache_key is the primary key) instead of a delete and an insert: half the round trips.
             cur.execute(
-                f"INSERT INTO weather_cache (cache_key, payload, fetched_at) VALUES ({ph}, {ph}, {ph})",
+                f"INSERT INTO weather_cache (cache_key, payload, fetched_at) VALUES ({ph}, {ph}, {ph}) "
+                "ON CONFLICT (cache_key) DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at",
                 (cache_key, json.dumps(payload), int(time.time())),
             )
             if mode == "sqlite":
@@ -1841,6 +1893,30 @@ def get_history_day(device_sn: str, day: str, variables: list[str]) -> dict[str,
         return {}
 
 
+def get_history_days(device_sn: str, days: list[str], variables: list[str]) -> dict[str, dict[str, tuple[dict[str, Any], int]]]:
+    """day -> variable -> (series, fetched_at) for several days of one device in a single round trip."""
+    if not variables or not days:
+        return {}
+    try:
+        init_storage()
+        ph = _placeholder(get_storage_mode())
+        vmarks = ",".join([ph] * len(variables))
+        dmarks = ",".join([ph] * len(days))
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT day, variable, payload, fetched_at FROM device_history WHERE device_sn = {ph} AND day IN ({dmarks}) AND variable IN ({vmarks})",
+                (device_sn, *days, *variables),
+            )
+            rows = cur.fetchall()
+        out: dict[str, dict[str, tuple[dict[str, Any], int]]] = {}
+        for r in rows:
+            out.setdefault(r["day"], {})[r["variable"]] = (_unpack_series(r["payload"]), int(r["fetched_at"]))
+        return out
+    except Exception:
+        return {}
+
+
 def put_history_day(device_sn: str, day: str, series_by_variable: dict[str, dict[str, Any]]) -> None:
     """Keep every variable FoxESS returned for this day (an empty series too, so a quiet variable is not asked for again)."""
     if not series_by_variable:
@@ -1852,15 +1928,14 @@ def put_history_day(device_sn: str, day: str, series_by_variable: dict[str, dict
         now = int(time.time())
         with closing(_connect()) as conn:
             cur = conn.cursor()
-            for variable, series in series_by_variable.items():
-                cur.execute(
-                    f"DELETE FROM device_history WHERE device_sn = {ph} AND day = {ph} AND variable = {ph}",
-                    (device_sn, day, variable),
-                )
-                cur.execute(
-                    f"INSERT INTO device_history (device_sn, day, variable, payload, fetched_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph})",
-                    (device_sn, day, variable, _pack_series(series), now),
-                )
+            variables = list(series_by_variable)
+            marks = ",".join([ph] * len(variables))
+            # Two round trips however many variables: one delete, one batched insert (a trip to the database costs ~200 ms from Render).
+            cur.execute(f"DELETE FROM device_history WHERE device_sn = {ph} AND day = {ph} AND variable IN ({marks})", (device_sn, day, *variables))
+            cur.executemany(
+                f"INSERT INTO device_history (device_sn, day, variable, payload, fetched_at) VALUES ({ph}, {ph}, {ph}, {ph}, {ph})",
+                [(device_sn, day, v, _pack_series(series_by_variable[v]), now) for v in variables],
+            )
             if mode == "sqlite":
                 conn.commit()
     except Exception:

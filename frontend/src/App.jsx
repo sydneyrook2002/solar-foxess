@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { ErrorBoundary, lazyRetry } from './lazyRetry';
 import {
   AlertCircle,
   CircleDot,
@@ -17,9 +18,9 @@ import { ThemeContext } from './theme';
 import LoginView from './components/LoginView';
 
 import PageSkeleton from './components/PageSkeleton';
-const Overview = lazy(() => import('./components/Overview'));
-const ComparisonView = lazy(() => import('./components/ComparisonView'));
-const PlantsSettingsView = lazy(() => import('./components/PlantsSettingsView'));
+const Overview = lazyRetry(() => import('./components/Overview'));
+const ComparisonView = lazyRetry(() => import('./components/ComparisonView'));
+const PlantsSettingsView = lazyRetry(() => import('./components/PlantsSettingsView'));
 
 import { isDaylightIST, setDayWindow } from './solarTime';
 const REFRESH_INTERVAL = 5 * 60_000; // FoxESS reports every 5 minutes, so asking more often only spends the daily allowance
@@ -27,7 +28,8 @@ const STALE_AFTER = 4 * 60_000; // coming back to the tab after this long refres
 
 export default function App() {
   const [view, setView] = useState(() => { const v = localStorage.getItem('solar-view-v1'); return ['home', 'compare', 'cleaning', 'settings'].includes(v) ? v : 'home'; });
-  const [comparisonOpened, setComparisonOpened] = useState(false);
+  // Reloading while on Compare opens straight into it, so it must be mounted from the start, not only after a click.
+  const [comparisonOpened, setComparisonOpened] = useState(() => localStorage.getItem('solar-view-v1') === 'compare');
   const [theme, setTheme] = useState(() => localStorage.getItem('solar-theme-v2') === 'light' ? 'light' : 'dark');
   const [session, setSession] = useState(null);
   const [overview, setOverview] = useState(null);
@@ -335,7 +337,7 @@ export default function App() {
               </div>
             </div>
           ) : (
-            <Suspense fallback={<PageSkeleton />}>
+            <ErrorBoundary resetKey={view}><Suspense fallback={<PageSkeleton />}>
               {view === 'home' && (
                 <Overview settings={settings} accounts={accounts} selectedAccountId={selectedAccountId} onSelectAccount={handleSelectAccount} onOpenSettings={() => openView('settings')} onOpenCompare={() => openView('compare')} />
               )}
@@ -362,7 +364,7 @@ export default function App() {
                   onLogout={handleLogout}
                 />
               )}
-            </Suspense>
+            </Suspense></ErrorBoundary>
           )}
         </main>
 
