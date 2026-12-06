@@ -19,6 +19,7 @@ import uvicorn
 
 import api_key
 import auth as auth_mod
+import cache as cache_mod
 import server
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 from collections import OrderedDict
@@ -63,7 +64,7 @@ class WorkspaceAccessTest(unittest.TestCase):
                 patch.object(server, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "_auth_attempts", OrderedDict()),
-                patch.object(server, "_cache", server.OrderedDict()),
+                patch.object(cache_mod, "_cache", OrderedDict()),
                 patch.object(server, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
                 patch.object(foxess_client.FoxESSClient, "list_devices", autospec=True,
                              side_effect=lambda client: {"data": [] if client.api_key == "empty-key" else [{"deviceSN": "sn-" + client.api_key}]}),

@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import foxess_gateway
+import cache as cache_mod
 import server
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 import sun
@@ -122,16 +123,16 @@ class MetadataComesFromDatabaseFirst(unittest.TestCase):
     def test_stored_metadata_is_used_without_calling_foxess(self):
         server._clear_cache()
         stored = ({"data": [1]}, int(time.time()) - 600)
-        with patch.object(server, "get_weather_cache", return_value=stored), patch.object(server, "_is_daytime", return_value=True):
+        with patch.object(cache_mod, "get_weather_cache", return_value=stored), patch.object(cache_mod, "is_daytime", return_value=True):
             got = server._cached_foxess_read("devices:test-x", 900, lambda: (_ for _ in ()).throw(AssertionError("called FoxESS")))
         self.assertEqual(got, {"data": [1]})
 
     def test_an_old_copy_is_refetched_and_stored(self):
         server._clear_cache()
         saved = []
-        with patch.object(server, "get_weather_cache", return_value=({"data": [1]}, int(time.time()) - 5000)), \
-             patch.object(server, "_is_daytime", return_value=True), \
-             patch.object(server, "put_weather_cache", side_effect=lambda k, v: saved.append(k)):
+        with patch.object(cache_mod, "get_weather_cache", return_value=({"data": [1]}, int(time.time()) - 5000)), \
+             patch.object(cache_mod, "is_daytime", return_value=True), \
+             patch.object(cache_mod, "put_weather_cache", side_effect=lambda k, v: saved.append(k)):
             got = server._cached_foxess_read("devices:test-y", 900, lambda: {"data": [2]})
         self.assertEqual(got, {"data": [2]})
         self.assertEqual(saved, ["fx:devices:test-y"])
@@ -158,7 +159,7 @@ class SunlightRequestsAreCounted(unittest.TestCase):
         server._swr_registry[key] = {"ws": server.OWNER_WORKSPACE, "key": "k-fail", "compute": boom, "cacheable": lambda r: True, "warm": 1, "seen": time.monotonic()}
         server._workspace_activity[server.OWNER_WORKSPACE] = time.monotonic()
         try:
-            with patch.object(server, "_is_daytime", return_value=True):
+            with patch.object(cache_mod, "is_daytime", return_value=True):
                 server._warm_once(); server._warm_once()
         finally:
             server._swr_registry.pop(key, None)
