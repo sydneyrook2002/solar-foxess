@@ -18,7 +18,10 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 import uvicorn
 
 import api_key
+import auth as auth_mod
 import server
+__import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
+from collections import OrderedDict
 import foxess_client
 import storage
 
@@ -58,7 +61,8 @@ class WorkspaceAccessTest(unittest.TestCase):
                 patch.object(storage, "_schema_ready", False),
                 patch.object(storage, "load_project_env"),
                 patch.object(server, "RUNNING_ON_RENDER", False),
-                patch.object(server, "_auth_attempts", server.OrderedDict()),
+                patch.object(auth_mod, "RUNNING_ON_RENDER", False),
+                patch.object(auth_mod, "_auth_attempts", OrderedDict()),
                 patch.object(server, "_cache", server.OrderedDict()),
                 patch.object(server, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
                 patch.object(foxess_client.FoxESSClient, "list_devices", autospec=True,

@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import server
+__import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 import storage
 from analytics import SOLAR_TIMEZONE
 

@@ -4,6 +4,8 @@ from unittest.mock import patch
 
 import foxess_gateway
 import server
+__import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
+import sun
 
 
 class WarmerOnlyWorksWhileSomeoneIsUsingTheApp(unittest.TestCase):
@@ -53,7 +55,7 @@ class WorkingDayFollowsTheSun(unittest.TestCase):
 
     def test_window_widens_in_summer_and_is_wider_than_the_daylight(self):
         from datetime import date
-        server._site_center = (11.67, 78.05)
+        sun._site_center = (11.67, 78.05)
         try:
             ws, we = server._day_window_hours(date(2026, 12, 5))
             ss, se = server._day_window_hours(date(2026, 6, 21))
@@ -62,7 +64,7 @@ class WorkingDayFollowsTheSun(unittest.TestCase):
             self.assertLess(ss, ws)      # earlier start in June
             self.assertGreater(se, we)   # later end in June
         finally:
-            server._site_center = None
+            sun._site_center = None
 
 
 class UsageIsCountedByPurpose(unittest.TestCase):

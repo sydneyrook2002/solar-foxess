@@ -94,12 +94,28 @@ from storage import (
 
 load_project_env()
 
-CACHE_TTL_SECONDS = 120
-LIVE_CACHE_SECONDS = 240  # FoxESS gets a new reading every 5 minutes; asking more often only spends the daily allowance
-DEVICE_METADATA_SECONDS = 3600
-RUNNING_ON_RENDER = os.getenv("RENDER", "").lower() == "true"
-SESSION_COOKIE_NAME = "solar_session"
-SESSION_MAX_AGE_SECONDS = 30 * 24 * 3600
+from config import (
+    CACHE_TTL_SECONDS,
+    DEVICE_METADATA_SECONDS,
+    LIVE_CACHE_SECONDS,
+    RUNNING_ON_RENDER,
+    SESSION_COOKIE_NAME,
+    SESSION_MAX_AGE_SECONDS,
+)
+# Sign-in plumbing lives in auth.py; the old private names stay so the rest of this file reads as before.
+from auth import (
+    credential_version as _credential_version,
+    current_session_user as _current_session_user,
+    decrypt_vault as _decrypt_vault,
+    encrypt_vault as _encrypt_vault,
+    header_safe as _header_safe,
+    limit_auth as _limit_auth,
+    make_session_token as _make_session_token,
+    session_secret as _session_secret,
+    set_session_cookie as _set_session_cookie,
+    verify_session_token as _verify_session_token,
+)
+from auth import auth_required as _auth_required
 
 AccountConfig = StoredAccount
 
@@ -132,81 +148,6 @@ def get_account_or_404(account_id: str, device_sn: str | None = None) -> Account
 
 
 app = FastAPI(title="FoxESS Solar Monitor API", version="1.1.0")
-
-
-def _session_secret() -> bytes:
-    seed = (
-        os.getenv("SESSION_SECRET", "").strip()
-        or os.getenv("DATABASE_URL", "").strip()
-        or "foxess-solar-monitor-session-key"
-    )
-    return hashlib.sha256(seed.encode("utf-8")).digest()
-
-
-def _credential_version(record) -> str:
-    return hashlib.sha256(record["password_hash"].encode()).hexdigest()
-
-
-def _make_session_token(record, ttl_seconds: int = SESSION_MAX_AGE_SECONDS) -> str:
-    payload = json.dumps({
-        "u": record["email"], "w": record["id"], "v": _credential_version(record),
-        "exp": int(time.time()) + ttl_seconds,
-    }, separators=(",", ":")).encode("utf-8")
-    b64 = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
-    sig = hmac.new(_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
-    return f"{b64}.{sig}"
-
-
-def _header_safe(text: str) -> str:
-    """HTTP header values must be printable ASCII with no space at either end, or the server refuses to send the response."""
-    return "".join(c for c in text if " " <= c <= "~").strip()
-
-
-_SESSION_CACHE: dict[str, tuple[float, Any]] = {}
-
-
-def _verify_session_token(token: str | None):
-    if not token or "." not in token:
-        return None
-    try:
-        b64, sig = token.split(".", 1)
-        expected = hmac.new(_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            return None
-        padded = b64 + "=" * (-len(b64) % 4)
-        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-        if int(data.get("exp", 0)) < int(time.time()):
-            return None
-        user = str(data.get("u") or "").strip()
-        scope = data.get("w")
-        if not user or not isinstance(scope, str):
-            return None
-        # The signature and expiry are checked above; the stored record (which can revoke a session) is looked up at most
-        # once a minute per session instead of on every request, which cost a database round trip each time.
-        hit = _SESSION_CACHE.get(token)
-        if hit and time.monotonic() - hit[0] < 60:
-            return hit[1]
-        record = get_login_record(user, scope)
-        result = record if record and data.get("v") == _credential_version(record) else None
-        if result is not None:
-            if len(_SESSION_CACHE) > 200:
-                _SESSION_CACHE.clear()
-            _SESSION_CACHE[token] = (time.monotonic(), result)
-        return result
-    except Exception:
-        return None
-
-
-def _auth_required() -> bool:
-    return True
-
-
-def _current_session_user(request: Request):
-    cookie_user = _verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
-    if cookie_user and cookie_user["auth_source"] == "foxess":
-        return cookie_user
-    return None
-
 
 
 # --- usage log: why requests happen -------------------------------------------------------------------------------
@@ -1033,54 +974,6 @@ class VaultRestorePayload(BaseModel):
     vault: str = Field(..., min_length=16)
 
 
-def _vault_keys() -> tuple[bytes, bytes]:
-    base = _session_secret()
-    enc_key = hashlib.sha256(base + b":vault-enc").digest()
-    mac_key = hashlib.sha256(base + b":vault-mac").digest()
-    return enc_key, mac_key
-
-
-def _xor_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
-    blocks = []
-    counter = 0
-    total = 0
-    while total < length:
-        blocks.append(hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest())
-        counter += 1
-        total += 32
-    return b"".join(blocks)[:length]
-
-
-def _encrypt_vault(data: dict[str, Any]) -> str:
-    enc_key, mac_key = _vault_keys()
-    nonce = os.urandom(16)
-    plaintext = json.dumps(data, separators=(",", ":")).encode("utf-8")
-    stream = _xor_keystream(enc_key, nonce, len(plaintext))
-    ciphertext = bytes(a ^ b for a, b in zip(plaintext, stream))
-    blob = nonce + ciphertext
-    mac = hmac.new(mac_key, blob, hashlib.sha256).digest()
-    return base64.urlsafe_b64encode(blob + mac).decode("ascii")
-
-
-def _decrypt_vault(token: str) -> dict[str, Any] | None:
-    try:
-        raw = base64.urlsafe_b64decode(token.encode("ascii"))
-        if len(raw) < 16 + 32 + 2:
-            return None
-        enc_key, mac_key = _vault_keys()
-        blob, mac = raw[:-32], raw[-32:]
-        expected = hmac.new(mac_key, blob, hashlib.sha256).digest()
-        if not hmac.compare_digest(mac, expected):
-            return None
-        nonce, ciphertext = blob[:16], blob[16:]
-        stream = _xor_keystream(enc_key, nonce, len(ciphertext))
-        plaintext = bytes(a ^ b for a, b in zip(ciphertext, stream))
-        parsed = json.loads(plaintext.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
-
-
 class FoxessWorkspaceAuthPayload(BaseModel):
     username: str = Field(..., min_length=2, max_length=120)
     password: str = Field(..., min_length=1, max_length=200)
@@ -1093,39 +986,6 @@ class CleaningLogPayload(BaseModel):
     cleanedDate: str = Field(..., min_length=10, max_length=10)
     note: str | None = Field(None, max_length=160)
     washTime: str = Field("evening", pattern="^(evening|morning)$")
-
-
-_auth_attempts: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
-_auth_attempts_lock = Lock()
-
-
-def _limit_auth(request: Request, action: str, limit: int) -> None:
-    client = request.client.host if request.client else "unknown"
-    key = (client, action)
-    now = time.monotonic()
-    with _auth_attempts_lock:
-        since, count = _auth_attempts.get(key, (now, 0))
-        if now - since >= 300:
-            since, count = now, 0
-        if count >= limit:
-            raise HTTPException(status_code=429, detail="Too many attempts. Try again in a few minutes.")
-        _auth_attempts[key] = (since, count + 1)
-        _auth_attempts.move_to_end(key)
-        if len(_auth_attempts) > 1024:
-            _auth_attempts.popitem(last=False)
-
-
-def _set_session_cookie(response: JSONResponse, request: Request, record, remember: bool) -> None:
-    is_https = RUNNING_ON_RENDER or request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-    response.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=_make_session_token(record),
-        max_age=SESSION_MAX_AGE_SECONDS if remember else None,
-        httponly=True,
-        samesite="lax",
-        secure=is_https,
-        path="/",
-    )
 
 
 @app.get("/api/auth/session")
@@ -1647,60 +1507,23 @@ def get_device_report(
     return _set_cached(cache_key, {"dimension": dimension, "year": y, "month": m, "day": d, "data": data})
 
 
-# The working day follows the sun: from half an hour before sunrise (inverters log from about then) to an hour and a half after
-# sunset, when every inverter has stopped and the day's data no longer changes. Sunrise and sunset come from the plants' own
-# location by standard astronomy (the same figures a weather service gives), so the window shifts with the seasons.
-_FALLBACK_DAY = (6.0, 19.5)
-_site_center: tuple[float, float] | None = None
+# Dates and windows live in windows.py; the old private names stay so the rest of this file reads as before.
+from windows import (
+    bucket_time_label as _bucket_time_label,
+    local_ms as _local_ms,
+    parse_dt_param as _parse_dt_param,
+    period_end as _period_end,
+    resolve_window as _resolve_window,
+)
 
-
-def _sun_times(lat: float, lon: float, on: date) -> tuple[float, float]:
-    """Sunrise and sunset as IST hours (NOAA solar position approximation, within a couple of minutes)."""
-    g = 2 * math.pi / 365 * (on.timetuple().tm_yday - 1)
-    eqtime = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g) - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
-    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
-            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
-    la = math.radians(lat)
-    cos_ha = math.cos(math.radians(90.833)) / (math.cos(la) * math.cos(decl)) - math.tan(la) * math.tan(decl)
-    ha = math.degrees(math.acos(max(-1.0, min(1.0, cos_ha))))
-    rise_utc = 720 - 4 * (lon + ha) - eqtime
-    set_utc = 720 - 4 * (lon - ha) - eqtime
-    return (rise_utc + 330) / 60, (set_utc + 330) / 60
-
-
-def _day_window_hours(on: date | None = None) -> tuple[float, float]:
-    if _site_center is None:
-        return _FALLBACK_DAY
-    today = on or datetime.now(SOLAR_TIMEZONE).date()
-    rise, sset = _sun_times(_site_center[0], _site_center[1], today)
-    return max(0.0, rise - 0.5), min(23.9, sset + 1.5)
-
-
-def _update_site_center(accounts: list[dict[str, Any]]) -> None:
-    global _site_center
-    pts = []
-    for a in accounts:
-        m = a.get("siteMeta") or {}
-        try:
-            pts.append((float(m["latitude"]), float(m["longitude"])))
-        except (KeyError, TypeError, ValueError):
-            continue
-    if pts:
-        _site_center = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
-
-
-def _is_daytime() -> bool:
-    now = datetime.now(SOLAR_TIMEZONE)
-    start, end = _day_window_hours()
-    return start <= now.hour + now.minute / 60 < end
-
-
-def _solar_day_final(day_iso: str) -> float:
-    """When a day's data stops changing: the end of that day's sun window (sunset plus 90 minutes), for today and for any past day.
-    Anything fetched after that moment is the whole day and is kept for good; it is never fetched again."""
-    d = datetime.strptime(day_iso, "%Y-%m-%d")
-    start = d.replace(tzinfo=SOLAR_TIMEZONE).timestamp()
-    return start + _day_window_hours(d.date())[1] * 3600
+# Sun window and day finality live in sun.py; the old private names stay so the rest of this file reads as before.
+from sun import (
+    day_window_hours as _day_window_hours,
+    is_daytime as _is_daytime,
+    solar_day_final as _solar_day_final,
+    sun_times as _sun_times,
+    update_site_center as _update_site_center,
+)
 
 
 def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
@@ -1748,14 +1571,6 @@ def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: li
     return out
 
 
-def _local_ms(text: str) -> int | None:
-    try:
-        # fromisoformat is many times faster than strptime, and this runs once per reading (tens of thousands per page).
-        return int(datetime.fromisoformat(str(text)[:19]).replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
-    except ValueError:
-        return None
-
-
 def _days_series(acc: AccountConfig, sn: str, days: list[str], variables: list[str]) -> list[dict[str, dict[str, Any]]]:
     """_history_day_series for several days, with every finished day read from the database in ONE query (a trip to the
     database costs ~200 ms from Render, so one per day made a week-long page wait seconds)."""
@@ -1779,17 +1594,6 @@ def _history_range(acc: AccountConfig, sn: str, begin_ms: int, end_ms: int, vari
                 if ms is not None and begin_ms <= ms <= end_ms:
                     slot["data"].append(pt)
     return [merged[v] for v in variables if v in merged]
-
-
-def _period_end(dimension: str, year: int, month: int | None, day: int | None) -> float:
-    if dimension == "day":
-        start = datetime(year, month or 1, day or 1)
-        end = start + timedelta(days=1)
-    elif dimension == "month":
-        end = datetime(year + (month == 12), (month or 1) % 12 + 1, 1)
-    else:
-        end = datetime(year + 1, 1, 1)
-    return end.replace(tzinfo=SOLAR_TIMEZONE).timestamp()
 
 
 def _report_raw(acc: AccountConfig, sn: str, dimension: str, year: int, month: int | None, day: int | None, variables: list[str] | None = None) -> Any:
@@ -2152,17 +1956,6 @@ def get_device_faults(account_id: str, sn: str, day: date) -> dict[str, Any]:
         })
     state = "available" if events else "empty"
     return _set_cached(cache_key, {"state": state, "events": sorted(events, key=lambda item: item["timestamp"])})
-
-
-def _bucket_time_label(time_str: str) -> str:
-    """Round HH:MM to 5-minute buckets so multi-account points align cleanly."""
-    if len(time_str) >= 16:
-        date_part = time_str[5:10]
-        hh = time_str[11:13]
-        mm = int(time_str[14:16])
-        bucket_mm = (mm // 5) * 5
-        return f"{date_part} {hh}:{bucket_mm:02d}"
-    return time_str
 
 
 @app.get("/api/compare/history")
@@ -2772,33 +2565,6 @@ def remove_cleaning_entry(log_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Cleaning log entry not found or you do not have edit access.")
     _clear_all_caches()
     return {"deleted": True, "id": log_id}
-
-
-def _parse_dt_param(val: str, is_end: bool) -> datetime:
-    if "T" in val:
-        return datetime.strptime(val[:16], "%Y-%m-%dT%H:%M")
-    dt = datetime.strptime(val[:10], "%Y-%m-%d")
-    return dt.replace(hour=23, minute=59, second=59, microsecond=0) if is_end else dt.replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-
-
-def _resolve_window(start_date: str | None, end_date: str | None, days: int) -> tuple[datetime, datetime]:
-    now = datetime.now(SOLAR_TIMEZONE).replace(tzinfo=None)
-    if bool(start_date) != bool(end_date):
-        raise HTTPException(status_code=422, detail="Provide both a start and an end date.")
-    if start_date and end_date:
-        try:
-            begin_dt = _parse_dt_param(start_date, is_end=False)
-            end_dt = min(_parse_dt_param(end_date, is_end=True), now)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail="Enter a valid date and time.") from exc
-        if not timedelta(0) < end_dt - begin_dt <= timedelta(days=7):
-            raise HTTPException(status_code=422, detail="Choose a past window of up to seven days, with an end after its start.")
-        return begin_dt, end_dt
-    end_dt = now
-    begin_dt = (now - timedelta(days=max(days - 1, 0))).replace(hour=0, minute=0, second=0, microsecond=0)
-    return begin_dt, end_dt
 
 
 def _build_diagnostics_payload(
