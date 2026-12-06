@@ -131,7 +131,7 @@ def _store_days(base: str, payload: dict[str, Any], today_ist: date) -> None:
 
 def store_contributed_weather(
     latitude: float, longitude: float, tilt_deg: float | None, compass_facing_deg: float | None,
-    hours: list[dict[str, Any]], minutely15: list[dict[str, Any]], tilted: bool,
+    hours: list[dict[str, Any]], minutely15: list[dict[str, Any]], tilted: bool, satellite: bool = False,
 ) -> int:
     """Keep sunlight data a browser fetched from Open-Meteo, for when the server's own address is refused.
     Stored per day under the same key the server's own fetch uses, so every page and plant picks it up. Returns days kept."""
@@ -168,9 +168,9 @@ def store_contributed_weather(
     if not clean_hours:
         return 0
     payload = {
-        "source": "Open-Meteo (via browser)", "tiltedPlane": any(h["tilted"] for h in clean_hours),
+        "source": "Open-Meteo Satellite (via browser)" if satellite else "Open-Meteo (via browser)", "tiltedPlane": any(h["tilted"] for h in clean_hours),
         "tiltDeg": tilt_val if use_tilted else None, "compassFacingDeg": compass_facing_deg if use_tilted else None,
-        "hours": clean_hours, "minutely15": clean_m15,
+        "hours": clean_hours, "minutely15": [] if satellite else clean_m15,
     }
     before = len({h["date"] for h in clean_hours})
     _store_days(day_base, payload, datetime.now(SOLAR_TIMEZONE).date())

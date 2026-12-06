@@ -6,9 +6,10 @@ import {
   ArrowLeftRight, ArrowUpDown, RefreshCw, BadgeCheck, CalendarDays, History, Leaf, MapPin, Percent, PlugZap, Ruler, SlidersHorizontal, SunMedium, TowerControl, Users, Sparkles, Sun, Sunrise, Sunset, Thermometer, TrendingUp, TriangleAlert, Wallet, Wifi, Zap, SlidersHorizontal as SetupIcon, CircleCheck,
 } from 'lucide-react';
 import {
-  addCleaningLog, deleteCleaningLog, getAccountWeather, getOrientationCheck, getCleaningTracker, getSunlightCheck, getClearBenchmark, getDeviceFaults, getDeviceHistory, getDeviceReport,
+  addCleaningLog, deleteCleaningLog, getAccountWeather, getOrientationCheck, getCleaningTracker, getSunlightCheck, getClearBenchmark, getDeviceFaults, getDeviceHistory, getDeviceReport, postWeatherContribution,
 } from '../api';
 import { resolveWeatherWithFallback } from '../openMeteoFallback';
+import { contributeWeather } from '../weatherContribute';
 import { analyzePlantPeriods, analyzePlantWindow, compareWeatherPacing } from '../plantAnalysis';
 import { historyRows, nonnegative } from '../diagnosticReadings';
 import { powerFlowReadings } from '../powerFlowReadings';
@@ -23,6 +24,22 @@ import './dashboard.css';
 
 
 const DAY = 86_400_000;
+
+// When the server's sunlight is old (its provider refused it), this browser asks the provider, hands the answer to the server and reads the weather
+// again, so the page still gets the server's full model (own baseline, healthy reference, roof inputs). The crude browser-only estimate is the last resort.
+async function weatherViaServer(accountId, day) {
+  const wx = await getAccountWeather(accountId, { startDate: day, endDate: day });
+  if (!wx || (wx.available && !wx.stale)) return wx;
+  const p = wx.siteProfile || {};
+  if (Number.isFinite(Number(p.latitude)) && Number.isFinite(Number(p.longitude))) {
+    try {
+      await contributeWeather([{ latitude: p.latitude, longitude: p.longitude, tiltDeg: p.tiltDeg, facingDeg: p.facingDeg }], day, day, postWeatherContribution);
+      const again = await getAccountWeather(accountId, { startDate: day, endDate: day });
+      if (again?.available && !again.stale) return again;
+    } catch { /* fall through to the browser-only estimate */ }
+  }
+  return resolveWeatherWithFallback(wx);
+}
 const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 const f = (v, d = 1) => (num(v) == null ? null : num(v).toLocaleString('en-IN', { maximumFractionDigits: d, minimumFractionDigits: d }));
 const hhmm = (ts) => { const d = new Date(ts + 19_800_000); return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`; };
@@ -78,8 +95,8 @@ function useDashboard(account, device, date, peerIds) {
       if (!alive) return;
       const [hist, wx, wxPrev] = await Promise.allSettled([
         getDeviceHistory(account.id, sn, { startDate: start, endDate: date, variables: VARS }),
-        getAccountWeather(account.id, { startDate: date, endDate: date }).then(resolveWeatherWithFallback),
-        getAccountWeather(account.id, { startDate: prev, endDate: prev }).then(resolveWeatherWithFallback),
+        weatherViaServer(account.id, date),
+        weatherViaServer(account.id, prev),
       ]);
       if (!alive) return;
       const failed = [['history', hist], ['weather', wx]].filter(([, r]) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value == null)).map(([k]) => k);
@@ -1059,7 +1076,7 @@ function ChainCard({ data, account, date, lean }) {
         <i aria-hidden="true">→</i>
         <div data-tone={invTone}><small>Inverter</small><strong>{(r.conv * 100).toFixed(1)}%</strong><p>of the panels' power comes out as AC (healthy is about 94–98%)</p></div>
       </div>
-      <p className="pd-foot">{r.n} readings in bright hours.{r.cloud >= 85 ? ' The sunlight service reported heavy cloud, when its estimate is least certain (it has been wrong here), so the panel figure is a pointer.' : ''} The panels' own normal level is learned from this plant's recent clean days.</p>
+      <p className="pd-foot">{r.n} readings in bright hours.{w?.stale ? ' The sunlight data is old (its provider is not answering the server), so this figure may move once fresh sunlight arrives.' : ''}{String(w?.source || '').includes('(browser)') && !String(w?.source).includes('via') ? ' The sunlight here is a rough estimate made in your browser, with a standard efficiency instead of the efficiency learned for this plant, so the figure is a pointer only.' : ''}{r.cloud >= 85 ? ' The sunlight service reported heavy cloud, when its estimate is least certain (it has been wrong here), so the panel figure is a pointer.' : ''} The panels' own normal level is learned from this plant's recent clean days.</p>
     </Card>
   );
 }

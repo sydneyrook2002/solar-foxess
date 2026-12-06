@@ -43,6 +43,7 @@ class WeatherContribution(BaseModel):
     tiltDeg: float | None = None
     facingDeg: float | None = None
     tilted: bool = False
+    satellite: bool = False
     hours: list[dict[str, Any]] = Field(default_factory=list, max_length=24 * 70)
     minutely15: list[dict[str, Any]] = Field(default_factory=list, max_length=96 * 70)
 

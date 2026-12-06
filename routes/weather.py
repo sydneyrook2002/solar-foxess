@@ -26,7 +26,7 @@ def contribute_weather(payload: WeatherContribution) -> dict[str, Any]:
             return False
     if not any(pinned(a) for a in load_accounts()):
         raise HTTPException(status_code=400, detail="Sunlight data is only accepted for a place one of your plants is pinned at.")
-    kept = store_contributed_weather(payload.latitude, payload.longitude, payload.tiltDeg, payload.facingDeg, payload.hours, payload.minutely15, payload.tilted)
+    kept = store_contributed_weather(payload.latitude, payload.longitude, payload.tiltDeg, payload.facingDeg, payload.hours, payload.minutely15, payload.tilted, satellite=payload.satellite)
     return {"daysKept": kept}
 
 

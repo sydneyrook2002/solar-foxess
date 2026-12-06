@@ -20,6 +20,23 @@ function normalise(raw, tilted) {
   return { hours, minutely15 };
 }
 
+async function askSatellite(lat, lon, tilted, tilt, facing, startDate, endDate) {
+  const params = { latitude: String(lat), longitude: String(lon), hourly: tilted ? 'global_tilted_irradiance,shortwave_radiation' : 'shortwave_radiation',
+    start_date: startDate, end_date: endDate, timezone: 'Asia/Kolkata', models: 'satellite_radiation_seamless' };
+  if (tilted) { params.tilt = String(tilt); params.azimuth = String(az(facing)); }
+  try {
+    const res = await fetch(`https://satellite-api.open-meteo.com/v1/archive?${new URLSearchParams(params)}`);
+    if (!res.ok) return null;
+    const h = (await res.json())?.hourly || {};
+    const map = new Map();
+    (h.time || []).forEach((t, i) => {
+      const ghi = h.shortwave_radiation?.[i] ?? null; const gti = h.global_tilted_irradiance?.[i] ?? null;
+      if (ghi != null || gti != null) map.set(String(t).replace('T', ' '), { ghi, gti });
+    });
+    return map.size ? map : null;
+  } catch { return null; }
+}
+
 async function askOpenMeteo(site, startDate, endDate) {
   const lat = Number(site.latitude); const lon = Number(site.longitude);
   const tilt = Number(site.tiltDeg); const facing = Number(site.facingDeg);
@@ -33,7 +50,22 @@ async function askOpenMeteo(site, startDate, endDate) {
       const res = await fetch(`https://api.open-meteo.com/v1/forecast?${new URLSearchParams(params)}`);
       if (!res.ok) continue;
       const raw = await res.json();
-      if (raw?.hourly?.time?.length) return { ...normalise(raw, tilted), tilted };
+      if (raw?.hourly?.time?.length) {
+        const out = { ...normalise(raw, tilted), tilted, satellite: false };
+        // Same rule as the server: the satellite's measured hours replace the forecast model's, and then the forecast 15-minute series is dropped.
+        const sat = await askSatellite(lat, lon, tilted, tilt, facing, startDate, endDate);
+        if (sat) {
+          let merged = 0;
+          out.hours = out.hours.map((row) => {
+            const hit = sat.get(row.isoHour);
+            if (!hit) return row;
+            merged += 1;
+            return { ...row, ghiWm2: hit.ghi ?? row.ghiWm2, gtiWm2: tilted ? (hit.gti ?? row.gtiWm2) : null };
+          });
+          if (merged) { out.satellite = true; out.minutely15 = []; }
+        }
+        return out;
+      }
     } catch { /* try the next form */ }
   }
   return null;
