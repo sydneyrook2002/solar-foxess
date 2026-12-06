@@ -19,6 +19,7 @@ import uvicorn
 
 import api_key
 import server
+import foxess_client
 import storage
 
 
@@ -60,10 +61,10 @@ class WorkspaceAccessTest(unittest.TestCase):
                 patch.object(server, "_auth_attempts", server.OrderedDict()),
                 patch.object(server, "_cache", server.OrderedDict()),
                 patch.object(server, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
-                patch.object(server.FoxESSClient, "list_devices", autospec=True,
+                patch.object(foxess_client.FoxESSClient, "list_devices", autospec=True,
                              side_effect=lambda client: {"data": [] if client.api_key == "empty-key" else [{"deviceSN": "sn-" + client.api_key}]}),
-                patch.object(server.FoxESSClient, "get_plant_list", return_value={"data": []}),
-                patch.object(server.FoxESSClient, "get_access_count", return_value=None),
+                patch.object(foxess_client.FoxESSClient, "get_plant_list", return_value={"data": []}),
+                patch.object(foxess_client.FoxESSClient, "get_access_count", return_value=None),
                 patch.object(server, "_fetch_account_snapshot",
                              side_effect=lambda account, refresh: {"id": account.id, "name": account.name, "devices": []}),
                 socket.socket() as listener,

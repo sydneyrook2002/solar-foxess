@@ -45,12 +45,15 @@ from analytics import (
 )
 from api_key import FoxESSAuthError, retrieve_or_create_foxess_api_key
 from foxess_client import call_stats as foxess_call_stats, drain_pending_calls, foxess_purpose, register_key_label
-from foxess_client import FoxESSClient, FoxESSError
+from foxess_client import FoxESSError
+from foxess_gateway import FoxessConnection, add_call_listener, foxess, foxess_for_key, foxess_reason, _REASON as _REASON_VAR
 NEIGHBOUR_KM = float(os.environ.get("SOLAR_NEIGHBOUR_KM", "1.0"))
 from weather_client import store_contributed_weather, drain_weather_calls, fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi, get_last_weather_error, resolve_location_query
 from storage import (
     DB_STATS,
     add_foxess_usage,
+    add_usage_log,
+    get_usage_log,
     get_weather_cache,
     put_weather_cache,
     get_foxess_usage,
@@ -205,6 +208,50 @@ def _current_session_user(request: Request):
     return None
 
 
+
+# --- usage log: why requests happen -------------------------------------------------------------------------------
+# FoxESS calls and database work are added up in memory by (day, source, plant, reason, detail) and written once a minute.
+FOXESS_DAILY_LIMIT = 1440  # FoxESS allows this many calls per interface per API key per day
+_usage_pending: dict[tuple[str, str, str, str, str], dict[str, int]] = {}
+_usage_pending_lock = Lock()
+
+
+def _usage_add(key: tuple[str, str, str, str, str], *, n: int = 0, skipped: int = 0, queries: int = 0, ms: int = 0) -> None:
+    with _usage_pending_lock:
+        row = _usage_pending.setdefault(key, {"n": 0, "skipped": 0, "queries": 0, "ms": 0, "slowest_ms": 0})
+        row["n"] += n
+        row["skipped"] += skipped
+        row["queries"] += queries
+        row["ms"] += ms
+        row["slowest_ms"] = max(row["slowest_ms"], ms)
+
+
+def _route_reason(path: str) -> str:
+    """"user:accounts/{id}/overview": ids collapsed so the same screen always lands in the same row."""
+    parts = ["{id}" if any(c.isdigit() for c in seg) else seg for seg in path.removeprefix("/api/").split("/") if seg]
+    return "user:" + "/".join(parts)
+
+
+def _record_foxess_event(event: dict[str, Any]) -> None:
+    day = datetime.fromtimestamp(event["at"], SOLAR_TIMEZONE).date().isoformat()
+    key = (day, "foxess", event["plant"], event["reason"], event["op"])
+    if event.get("skipped"):
+        _usage_add(key, skipped=1)
+    else:
+        _usage_add(key, n=1, ms=event["ms"])
+
+
+add_call_listener(_record_foxess_event)
+
+
+def _record_db_work(reason: str, stats: list[Any], total_ms: float) -> None:
+    """One request (or one warmer job): how many database queries it cost and how long it took in total."""
+    if not stats[0]:
+        return
+    day = datetime.now(SOLAR_TIMEZONE).date().isoformat()
+    _usage_add((day, "db", "", reason, "request"), n=1, queries=int(stats[0]), ms=int(total_ms))
+
+
 # When a signed-in person last used the app, per workspace. Health pings and rejected requests do not count.
 _workspace_activity: dict[str, float] = {}
 WARM_WHILE_ACTIVE_SECONDS = 15 * 60
@@ -232,6 +279,7 @@ async def require_dashboard_auth(request: Request, call_next):
 
     stats: list[Any] = [0, 0.0, {}]
     DB_STATS.set(stats)
+    _reason_token = _REASON_VAR.set(_route_reason(path))
     started = time.perf_counter()
 
     async def _timed(req: Request) -> Any:
@@ -240,15 +288,21 @@ async def require_dashboard_auth(request: Request, call_next):
         resp.headers["X-DB-Ms"] = str(int(stats[1]))
         top = "; ".join(f"{n}x {q.strip()}" for q, n in sorted(stats[2].items(), key=lambda kv: -kv[1])[:4])
         resp.headers["X-DB-Top"] = _header_safe(top)
-        resp.headers["X-Total-Ms"] = str(int((time.perf_counter() - started) * 1000))
+        total_ms = (time.perf_counter() - started) * 1000
+        resp.headers["X-Total-Ms"] = str(int(total_ms))
+        _record_db_work(_route_reason(path), stats, total_ms)
         return resp
 
     if not await run_in_threadpool(_auth_required):
         _touch_activity(workspace_id.get())
-        return await _timed(request)
+        try:
+            return await _timed(request)
+        finally:
+            _REASON_VAR.reset(_reason_token)
 
     user = await run_in_threadpool(_current_session_user, request)
     if not user:
+        _REASON_VAR.reset(_reason_token)
         return JSONResponse(
             {"detail": "Sign in required."},
             status_code=401,
@@ -264,6 +318,7 @@ async def require_dashboard_auth(request: Request, call_next):
         return response
     finally:
         workspace_id.reset(scope)
+        _REASON_VAR.reset(_reason_token)
 
 
 _cors_origins = [
@@ -384,6 +439,10 @@ def _warm_once() -> None:
         with _cache_lock:
             _swr_inflight.add(scoped_key)
         token = workspace_id.set(e["ws"])
+        reason_token = _REASON_VAR.set("warmer")
+        warm_stats: list[Any] = [0, 0.0, {}]
+        DB_STATS.set(warm_stats)
+        warm_started = time.perf_counter()
         try:
             result = e["compute"]()
             if e["cacheable"](result):
@@ -395,6 +454,8 @@ def _warm_once() -> None:
             logging.getLogger("uvicorn.error").exception("warmer failed for %s", e["key"])
         finally:
             workspace_id.reset(token)
+            _REASON_VAR.reset(reason_token)
+            _record_db_work("warmer", warm_stats, (time.perf_counter() - warm_started) * 1000)
             with _cache_lock:
                 _swr_inflight.discard(scoped_key)
 
@@ -419,6 +480,10 @@ def _flush_usage() -> None:
         key = (day, plant, purpose, path.rsplit("/", 1)[-1])
         rows[key] = rows.get(key, 0) + 1
     add_foxess_usage(rows)
+    with _usage_pending_lock:
+        pending = dict(_usage_pending)
+        _usage_pending.clear()
+    add_usage_log(pending)
 
 
 def _usage_flush_loop() -> None:
@@ -445,14 +510,62 @@ def get_foxess_usage_report(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]
         d["total"] += r["n"]
         d["byPurpose"][r["purpose"]] = d["byPurpose"].get(r["purpose"], 0) + r["n"]
         d["byPlant"][r["plant"]] = d["byPlant"].get(r["plant"], 0) + r["n"]
+    # Why: FoxESS calls by the reason that started them, per day, and the database cost per screen or job.
+    log = get_usage_log(since)
+    today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
+    by_reason: dict[str, dict[str, Any]] = {}
+    db_by_reason: dict[str, dict[str, Any]] = {}
+    today_by_plant_op: dict[tuple[str, str], int] = {}
+    for r in log:
+        if r["source"] == "foxess":
+            row = by_reason.setdefault(r["reason"], {"reason": r["reason"], "calls": 0, "skipped": 0, "ms": 0, "today": 0})
+            row["calls"] += r["n"]
+            row["skipped"] += r["skipped"]
+            row["ms"] += r["ms"]
+            if r["day"] == today:
+                row["today"] += r["n"]
+                today_by_plant_op[(r["plant"], r["detail"])] = today_by_plant_op.get((r["plant"], r["detail"]), 0) + r["n"]
+        elif r["source"] == "db":
+            row = db_by_reason.setdefault(r["reason"], {"reason": r["reason"], "requests": 0, "queries": 0, "ms": 0, "slowestMs": 0})
+            row["requests"] += r["n"]
+            row["queries"] += r["queries"]
+            row["ms"] += r["ms"]
+            row["slowestMs"] = max(row["slowestMs"], r["slowest_ms"])
+    # FoxESS limits each interface per key per day: the busiest one decides how close a plant is to its limit.
+    quota: dict[str, dict[str, Any]] = {}
+    for (plant, op), n in today_by_plant_op.items():
+        q = quota.setdefault(plant, {"plant": plant, "busiestCalls": 0, "busiestOp": "", "limit": FOXESS_DAILY_LIMIT})
+        if n > q["busiestCalls"]:
+            q["busiestCalls"], q["busiestOp"] = n, op
+    warnings: list[str] = []
+    for q in quota.values():
+        q["usedPct"] = round(100 * q["busiestCalls"] / FOXESS_DAILY_LIMIT, 1)
+        if q["usedPct"] >= 60:
+            warnings.append(f"{q['plant']} has used {q['usedPct']}% of today's FoxESS allowance on '{q['busiestOp']}'.")
+    total_today = sum(r["today"] for r in by_reason.values())
+    for r in by_reason.values():
+        if total_today >= 50 and r["today"] / total_today >= 0.7:
+            warnings.append(f"'{r['reason']}' caused {round(100 * r['today'] / total_today)}% of today's FoxESS calls.")
     return {
+        "byReason": sorted(by_reason.values(), key=lambda x: -x["calls"]),
+        "db": sorted(db_by_reason.values(), key=lambda x: -x["ms"]),
+        "quota": sorted(quota.values(), key=lambda x: -x["usedPct"]),
+        "warnings": warnings,
         "days": sorted(per_day.values(), key=lambda x: x["day"], reverse=True),
         "meaning": {
+            "reasons": "Who started a request: user:<screen> is a person opening or refreshing a screen, warmer is the background refresher.",
             "today-live": "Today's readings. These change until the day ends, so they are the calls that should keep happening.",
             "past-day": "A finished day or report fetched once and then stored. Should fall to zero once the data is stored.",
             "metadata": "Device list, plant details and quota. Kept in memory for up to an hour.",
         },
     }
+
+
+@app.get("/api/usage/recent")
+def get_recent_foxess_calls(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+    """The newest FoxESS calls and skipped calls of this server process, with who caused each (for debugging)."""
+    from foxess_gateway import recent_calls
+    return {"calls": recent_calls(limit)}
 
 
 @app.on_event("startup")
@@ -574,7 +687,7 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
     }
 
     try:
-        client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
+        client = foxess(acc)
         devices_resp = _cached_foxess_read(f"devices:{acc.id}", 900, client.list_devices)
         raw_devices = devices_resp.get("data", []) if isinstance(devices_resp, dict) else []
         if not acc.can_edit:
@@ -651,7 +764,7 @@ def _fetch_account_snapshot(acc: AccountConfig, force_refresh: bool = False) -> 
         real_entry: dict[str, Any] = {}
         real_datas: list[dict[str, Any]] = []
         real_error: str | None = None
-        if sn:
+        if sn and client.allow_live("get_real_time_data", dev_status == 1):  # an offline inverter has nothing live to report
             try:
                 real_res = client.get_real_time_data(sn=sn, variables=None)
                 if isinstance(real_res, list) and real_res:
@@ -1139,7 +1252,7 @@ def resolve_location(payload: LocationResolvePayload) -> dict[str, Any]:
 
 
 def _inspect_foxess_connection(api_key: str, base_url: str) -> dict[str, Any]:
-    client = FoxESSClient(api_key=api_key, base_url=base_url)
+    client = foxess_for_key(api_key, base_url)
     dev_list = _verified_foxess_devices(client)
 
     plant_info: dict[str, Any] = {}
@@ -1231,7 +1344,7 @@ def foxess_login_extract_key(payload: FoxESSLoginPayload, request: Request) -> d
     }
 
 
-def _verified_foxess_devices(client: FoxESSClient) -> list[dict[str, Any]]:
+def _verified_foxess_devices(client: FoxessConnection) -> list[dict[str, Any]]:
     key = hashlib.sha256(client.api_key.encode()).hexdigest()
     response = _cached_foxess_read(f"key-check:{client.base_url}:{key}", 120, client.list_devices)
     return response.get("data", []) if isinstance(response, dict) else []
@@ -1239,7 +1352,7 @@ def _verified_foxess_devices(client: FoxESSClient) -> list[dict[str, Any]]:
 
 def _require_valid_foxess_key(api_key: str, base_url: str) -> str | None:
     try:
-        devices = _verified_foxess_devices(FoxESSClient(api_key=api_key, base_url=base_url))
+        devices = _verified_foxess_devices(foxess_for_key(api_key, base_url))
     except FoxESSError as exc:
         detail = str(exc) if exc.status_code == 401 else "Could not read from FoxESS. Check the key and region, then try again."
         raise HTTPException(status_code=400, detail=detail) from exc
@@ -1479,7 +1592,7 @@ def get_variable_catalog(refresh: bool = Query(False)) -> dict[str, Any]:
     if not accounts:
         raise HTTPException(status_code=400, detail="No FoxESS accounts configured in .env.")
 
-    client = FoxESSClient(api_key=accounts[0].api_key, base_url=accounts[0].base_url)
+    client = foxess(accounts[0])
     try:
         catalog = client.get_variables()
     except FoxESSError as exc:
@@ -1606,7 +1719,7 @@ def _history_day_series(acc: AccountConfig, sn: str, day_iso: str, variables: li
         else:
             missing.append(v)
     if missing:
-        client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
+        client = foxess(acc)
         with foxess_purpose("past-day" if finished else "today-live"):
             res = client.get_history_data(sn=sn, variables=missing, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
         got = {s.get("variable"): s for item in (res if isinstance(res, list) else []) for s in item.get("datas", [])}
@@ -1678,7 +1791,7 @@ def _report_raw(acc: AccountConfig, sn: str, dimension: str, year: int, month: i
     final = _solar_day_final(f"{year:04d}-{month or 1:02d}-{day or 1:02d}") if dimension == "day" else _period_end(dimension, year, month, day) + 3600
     if hit and (hit[1] >= final or time.time() - hit[1] < running_fresh):
         return hit[0]["res"]
-    client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
+    client = foxess(acc)
     with foxess_purpose("past-day" if time.time() >= final else "today-live"):
         res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
     put_history_day(sn, store_key, {var: {"variable": var, "res": res}})
@@ -1693,7 +1806,7 @@ def _fault_history_raw(acc: AccountConfig, sn: str, day_iso: str) -> Any:
     if hit and hit[1] >= final_ts:
         return hit[0]["raw"]
     with foxess_purpose("past-day" if finished else "today-live"):
-        raw = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url).get_fault_history(sn, day_iso)
+        raw = foxess(acc).get_fault_history(sn, day_iso)
     if finished:
         put_history_day(sn, day_iso, {"faults": {"variable": "faults", "raw": raw}})
     return raw
@@ -1771,7 +1884,7 @@ def get_device_history(
     if cached is not None:
         return cached
 
-    client = FoxESSClient(api_key=acc.api_key, base_url=acc.base_url)
+    client = foxess(acc)
     try:
         data = client.get_history_data(sn=sn, variables=var_list, begin_ms=begin_ms, end_ms=end_ms)
     except FoxESSError as exc:
@@ -2245,7 +2358,7 @@ def _fetch_monthly_daily_kwh(acc_cfg: AccountConfig, sn: str, year: int, month: 
             month_end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=SOLAR_TIMEZONE).timestamp()
             if hit[1] >= month_end + 86_400 or time.time() - hit[1] < 1800:
                 return _set_cached(cache_key, hit[0]["days"])
-    client = FoxESSClient(api_key=acc_cfg.api_key, base_url=acc_cfg.base_url)
+    client = foxess(acc_cfg)
     daily_map: dict[str, float] = {}
     try:
         res = client.get_report(sn=sn, dimension="month", year=year, month=month, variables=["generation"])

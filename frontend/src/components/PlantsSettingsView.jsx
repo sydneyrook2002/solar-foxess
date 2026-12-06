@@ -35,6 +35,39 @@ function UsageCard() {
           {Object.entries(today.byPlant || {}).map(([plant, n]) => <li key={plant}><strong>{plant}</strong><span> {n}</span></li>)}
         </ul>
       )}
+      {(usage?.warnings || []).length > 0 && (
+        <ul className="pd-quotas">
+          {usage.warnings.map((w) => <li key={w}><TriangleAlert size={14} aria-hidden="true" /> <strong>{w}</strong></li>)}
+        </ul>
+      )}
+      {(usage?.quota || []).length > 0 && (
+        <>
+          <p className="pd-foot"><strong>Daily allowance used (busiest FoxESS call per plant, limit {usage.quota[0].limit}):</strong></p>
+          <ul className="pd-quotas">
+            {usage.quota.map((q) => <li key={q.plant}><strong>{q.plant}</strong><span> {q.usedPct}% · {q.busiestCalls} {q.busiestOp}</span></li>)}
+          </ul>
+        </>
+      )}
+      {(usage?.byReason || []).length > 0 && (
+        <>
+          <p className="pd-foot"><strong>Why were FoxESS calls made?</strong> (last 7 days; {meaning.reasons})</p>
+          <ul className="pd-quotas">
+            {usage.byReason.slice(0, 8).map((r) => (
+              <li key={r.reason}><strong>{r.reason}</strong><span> {r.calls} calls{r.skipped ? ` · ${r.skipped} avoided` : ''} · {r.today} today</span></li>
+            ))}
+          </ul>
+        </>
+      )}
+      {(usage?.db || []).length > 0 && (
+        <>
+          <p className="pd-foot"><strong>Database cost per screen or job</strong> (queries, time)</p>
+          <ul className="pd-quotas">
+            {usage.db.slice(0, 8).map((r) => (
+              <li key={r.reason}><strong>{r.reason}</strong><span> {r.requests} requests · {r.queries} queries · avg {Math.round(r.ms / Math.max(1, r.requests))} ms · slowest {r.slowestMs} ms</span></li>
+            ))}
+          </ul>
+        </>
+      )}
       {Object.keys(usage?.days?.[0]?.weather || {}).length > 0 && (
         <p className="pd-foot">Sunlight data requests today: {Object.entries(usage.days[0].weather).map(([k, n]) => `${k} ${n}`).join(' · ')}</p>
       )}

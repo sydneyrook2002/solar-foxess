@@ -2,6 +2,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import foxess_gateway
 import server
 
 
@@ -109,7 +110,7 @@ class DaySavedAfterSunsetIsFinal(unittest.TestCase):
         self.assertLess(server._solar_day_final(day), evening)
         series = {"variable": "pvPower", "data": [{"time": f"{day} 12:00:00", "value": 1}]}
         with patch.object(server, "get_history_day", return_value={"pvPower": (series, int(evening))}), \
-             patch.object(server, "FoxESSClient", side_effect=AssertionError("must not call FoxESS")):
+             patch.object(foxess_gateway, "FoxESSClient", side_effect=AssertionError("must not call FoxESS")):
             acc = type("A", (), {"api_key": "k", "base_url": "u"})()
             out = server._history_day_series(acc, "SN", day, ["pvPower"])
         self.assertEqual(out["pvPower"]["data"][0]["value"], 1)

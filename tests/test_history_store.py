@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import foxess_gateway
 import server
 import storage
 from analytics import SOLAR_TIMEZONE
@@ -57,7 +58,7 @@ class HistoryStoreTest(unittest.TestCase):
                         calls.append(list(variables))
                         return [{"deviceSN": sn, "datas": [_series(v) for v in variables]}]
 
-                with patch.object(server, "FoxESSClient", Fake):
+                with patch.object(foxess_gateway, "FoxESSClient", Fake):
                     old = (datetime.now(SOLAR_TIMEZONE) - timedelta(days=3)).date().isoformat()
                     a = server._history_day_series(acc, "SN9", old, ["generationPower"])
                     b = server._history_day_series(acc, "SN9", old, ["generationPower"])
@@ -102,7 +103,7 @@ class HistoryStoreTest(unittest.TestCase):
                         calls.append((year, month))
                         return [{"values": [5.0, 0, 7.5]}]
 
-                with patch.object(server, "FoxESSClient", Fake):
+                with patch.object(foxess_gateway, "FoxESSClient", Fake):
                     first = server._fetch_monthly_daily_kwh(acc, "SN7", 2026, 9)
                     server._clear_all_caches()  # as after a restart: only the database remains
                     second = server._fetch_monthly_daily_kwh(acc, "SN7", 2026, 9)
@@ -139,7 +140,7 @@ class HistoryStoreTest(unittest.TestCase):
 
                 begin = int(old.replace(hour=8, minute=0, second=0).timestamp() * 1000)
                 end = int(old.replace(hour=12, minute=0, second=0).timestamp() * 1000)
-                with patch.object(server, "FoxESSClient", Fake):
+                with patch.object(foxess_gateway, "FoxESSClient", Fake):
                     for _ in range(2):
                         got = server._history_range(acc, "SN5", begin, end, ["generationPower"])
                         self.assertEqual([p["value"] for p in got[0]["data"]], [1.0])  # only the 08:00-12:00 window, not the whole day

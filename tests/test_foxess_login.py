@@ -18,6 +18,7 @@ import uvicorn
 
 import api_key
 import server
+import foxess_client
 import storage
 
 
@@ -164,12 +165,12 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                     },
                 ),
                 patch.object(
-                    server.FoxESSClient,
+                    foxess_client.FoxESSClient,
                     "list_devices",
                     return_value={"data": [{"deviceSN": "SN123", "deviceType": "ET", "stationName": "Home Roof"}]},
                 ),
-                patch.object(server.FoxESSClient, "get_plant_list", return_value={"data": []}),
-                patch.object(server.FoxESSClient, "get_access_count", return_value={"total": 1440, "remaining": 1430}),
+                patch.object(foxess_client.FoxESSClient, "get_plant_list", return_value={"data": []}),
+                patch.object(foxess_client.FoxESSClient, "get_access_count", return_value={"total": 1440, "remaining": 1430}),
                 socket.socket() as listener,
             ):
                 listener.bind(("127.0.0.1", 0))
@@ -256,16 +257,16 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                 patch.object(server, "_cache", server.OrderedDict()),
                 patch.object(server, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
                 patch.object(
-                    server.FoxESSClient,
+                    foxess_client.FoxESSClient,
                     "list_devices",
                     return_value={"data": [{"deviceSN": "SN-ALPHA", "deviceType": "ET", "stationName": "Roof Alpha"}]},
                 ),
                 patch.object(
-                    server.FoxESSClient,
+                    foxess_client.FoxESSClient,
                     "get_plant_list",
                     return_value={"data": [{"stationID": "st-1", "stationName": "Roof Alpha", "capacity": 3.66}]},
                 ),
-                patch.object(server.FoxESSClient, "get_access_count", return_value={"total": 1440, "remaining": 1425}),
+                patch.object(foxess_client.FoxESSClient, "get_access_count", return_value={"total": 1440, "remaining": 1425}),
                 socket.socket() as listener,
             ):
                 listener.bind(("127.0.0.1", 0))
@@ -543,9 +544,9 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                 patch.object(server, "_auth_attempts", server.OrderedDict()),
                 patch.object(server, "_cache", server.OrderedDict()),
                 patch.object(server, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
-                patch.object(server.FoxESSClient, "list_devices", autospec=True, side_effect=fake_list_devices),
-                patch.object(server.FoxESSClient, "get_plant_list", return_value={"data": []}),
-                patch.object(server.FoxESSClient, "get_access_count", return_value=None),
+                patch.object(foxess_client.FoxESSClient, "list_devices", autospec=True, side_effect=fake_list_devices),
+                patch.object(foxess_client.FoxESSClient, "get_plant_list", return_value={"data": []}),
+                patch.object(foxess_client.FoxESSClient, "get_access_count", return_value=None),
                 socket.socket() as listener,
             ):
                 listener.bind(("127.0.0.1", 0))

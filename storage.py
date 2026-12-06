@@ -609,6 +609,23 @@ def _initialize_storage() -> None:
                 PRIMARY KEY (day, plant, purpose, endpoint)
             )
         """)
+        # Why requests happen: one row per day, source (foxess or db), plant, reason and detail (FoxESS operation, or "request").
+        # n = requests made, skipped = FoxESS calls avoided, queries and ms = database round trips and time.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS usage_log (
+                day TEXT NOT NULL,
+                source TEXT NOT NULL,
+                plant TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                n INTEGER NOT NULL DEFAULT 0,
+                skipped INTEGER NOT NULL DEFAULT 0,
+                queries INTEGER NOT NULL DEFAULT 0,
+                ms INTEGER NOT NULL DEFAULT 0,
+                slowest_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day, source, plant, reason, detail)
+            )
+        """)
         if mode == "sqlite":
             conn.commit()
 
@@ -2024,6 +2041,47 @@ def get_foxess_usage(since_day: str) -> list[dict[str, Any]]:
         with closing(_connect()) as conn:
             cur = conn.cursor()
             cur.execute(f"SELECT day, plant, purpose, endpoint, n FROM foxess_usage WHERE day >= {ph} ORDER BY day DESC", (since_day,))
+            return [dict(r) if not isinstance(r, dict) else r for r in cur.fetchall()]
+    except Exception:
+        return []
+
+
+def add_usage_log(rows: dict[tuple[str, str, str, str, str], dict[str, int]]) -> None:
+    """Add counts keyed by (day, source, plant, reason, detail); each value has n, skipped, queries, ms, slowest_ms."""
+    if not rows:
+        return
+    try:
+        init_storage()
+        mode = get_storage_mode()
+        ph = _placeholder(mode)
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            for key, v in rows.items():
+                cur.execute(
+                    f"INSERT INTO usage_log (day, source, plant, reason, detail, n, skipped, queries, ms, slowest_ms) "
+                    f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}) "
+                    f"ON CONFLICT (day, source, plant, reason, detail) DO UPDATE SET n = usage_log.n + excluded.n, "
+                    f"skipped = usage_log.skipped + excluded.skipped, queries = usage_log.queries + excluded.queries, "
+                    f"ms = usage_log.ms + excluded.ms, "
+                    f"slowest_ms = CASE WHEN excluded.slowest_ms > usage_log.slowest_ms THEN excluded.slowest_ms ELSE usage_log.slowest_ms END",
+                    (*key, v.get("n", 0), v.get("skipped", 0), v.get("queries", 0), v.get("ms", 0), v.get("slowest_ms", 0)),
+                )
+            if mode == "sqlite":
+                conn.commit()
+    except Exception:
+        pass
+
+
+def get_usage_log(since_day: str) -> list[dict[str, Any]]:
+    try:
+        init_storage()
+        ph = _placeholder(get_storage_mode())
+        with closing(_connect()) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT day, source, plant, reason, detail, n, skipped, queries, ms, slowest_ms FROM usage_log WHERE day >= {ph} ORDER BY day DESC",
+                (since_day,),
+            )
             return [dict(r) if not isinstance(r, dict) else r for r in cur.fetchall()]
     except Exception:
         return []
