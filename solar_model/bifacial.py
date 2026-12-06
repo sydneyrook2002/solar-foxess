@@ -1,76 +1,58 @@
-"""Bifacial panels: the extra sunlight picked up on the rear, which depends on how the panels are mounted and what is under them.
+"""Bifacial panels: the extra sunlight a bright roof surface sends to the rear, taken from MEASUREMENT, not from an assumption.
 
-A bifacial panel collects light on its back too: sunlight bounced up from the roof surface (and a little sky behind it). How much reaches
-the rear depends on the structure. On a raised frame there is a gap and the roof surface is in view, so the rear sees plenty; laid flush on
-the roof there is almost no gap, the panel's own body shades the roof beneath it, and the rear gets very little. Flat on the roof is the
-worst case. The brighter the surface (white against dark), the more is bounced up.
+A bifacial panel also collects light bounced up from what is under it. No size for this is assumed here. The only number in this module is
+one that was measured on these plants (6 Dec 2026):
 
-The shape is first-principles (view factor to the ground x surface reflectance x how much of that ground the rear can see). The SIZE is an
-ASSUMED TYPICAL VALUE (a raised frame adds about 5%), not measured on these plants. It was tested against the data (6 Dec 2026) and the
-data could not confirm or reject it: a plant's fitted efficiency already includes any steady rear gain, so a constant gain and a higher
-efficiency look the same; comparing one plant with another mixes the gain with soiling, shade and orientation error; and this model
-predicts almost no change in the gain through the day (5.1 to 6.1%), far less than the hour-by-hour differences between model and plant
-(about 5 to 10%, identical on Pugal and Thirumalai, so they come from the sunlight model, not the rear side). A plant measured with and
-without its rear side, or a flush plant with many clear days beside a raised one, would settle it. Frame height: the stated heights
-(Pugal 6 to 5 ft, Thirumalai 4 to 3 ft, about 1.7 m and 1.1 m) gave the same energy per unit of sunlight to within 1 to 2%, as expected
-once clearance is about a metre or more, so height is not in the model.
+  Govinda Raj (white tiles, panels on a frame) against Pugal and Thirumalai (panels on a frame, roof surface not set), about 1 km apart,
+  same size (3.66 kWp, six 610 W panels), same satellite sunlight, and the same sunlight on the roof once tilt and direction are counted
+  (front-side ratio 1.00). Over 46 finished days without outages Govinda Raj made 7.9% more than Pugal (middle half of the days 4.8 to 11%)
+  and 10.0% more than Thirumalai; on the 32 clear days 9.6% and 10.7%. The DC power off the panels showed the same gap as the AC output and
+  the inverter efficiencies were 97.6 to 98.3%, so it is the panels' output, not the inverter. The gap was about 4 to 11% through the
+  day and grew from 5.5% in September to 10% in October, as the sun got lower.
 
-The roof surface reflectance is also an assumption (white 0.5, grey 0.28, dark 0.12, 0.30 when unset) and the page says so.
-The plant's fitted efficiency absorbs whatever the estimate gets wrong.
+So a white roof under a frame-mounted bifacial panel is worth WHITE_FRAME_UPLIFT (8%, the lowest of the measured medians) over a frame roof
+without a bright surface. That is a DIFFERENCE between plants: every plant here is bifacial, so a plant's own rear gain with an ordinary roof is
+already inside its fitted efficiency and is not added to the model. It rests on ONE white roof; more plants on white (or a flush white roof)
+would firm it up. Nothing is applied for any other combination, because nothing was measured for it.
 
 Pure functions: no data, no network.
 """
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
-BIFACIALITY = 0.75        # rear side efficiency relative to the front (modern 610 W bifacial modules are about 0.7 to 0.8)
-ROOF_ALBEDO = {"white": 0.50, "grey": 0.28, "dark": 0.12}
-DEFAULT_ALBEDO = 0.30     # used when the roof surface is not set
-# How much of the bounced light the rear can use: a frame leaves a gap and a view of the roof, flush on the roof leaves almost none.
-REAR_ACCESS = {"frame": 0.25, "flush": 0.05}   # frame: assumed typical value (see above); flush is the physical near-zero
-MAX_GAIN = 0.20
+# Measured on Govinda Raj against Pugal and Thirumalai (see above). Applied only where it was measured: panels on a frame, white roof surface.
+WHITE_FRAME_UPLIFT = 0.08
+MEASURED_ON = "Govinda Raj (white roof, frame) against Pugal and Thirumalai, 46 finished days, 6 Dec 2026"
 
 
 def resolve_mounting(mounting: str | None, slope_preset: str | None) -> str | None:
     """'frame' or 'flush' as set by the owner; a flat (0 degree) roof is flush by definition. None when it is not known."""
-    if mounting in REAR_ACCESS:
+    if mounting in ("frame", "flush"):
         return mounting
     if slope_preset == "flat":
         return "flush"
     return None
 
 
-def albedo_of(roof_surface: str | None) -> tuple[float, bool]:
-    """(reflectance of the roof surface, whether it is an assumption)."""
-    if roof_surface in ROOF_ALBEDO:
-        return ROOF_ALBEDO[roof_surface], False
-    return DEFAULT_ALBEDO, True
+def measured_uplift(mounting: str | None, roof_surface: str | None) -> float:
+    """The measured extra from a bright roof, as a fraction (0.08 is 8% more); 0 where nothing was measured."""
+    return WHITE_FRAME_UPLIFT if mounting == "frame" and roof_surface == "white" else 0.0
 
 
-def rear_gain(ghi_wm2: float | None, front_wm2: float | None, tilt_deg: float | None, mounting: str | None, albedo: float) -> float:
-    """Extra output as a fraction of the front-side sunlight (0.06 means 6% more), for one hour."""
-    if mounting not in REAR_ACCESS or ghi_wm2 is None or front_wm2 is None or tilt_deg is None or front_wm2 < 20 or ghi_wm2 <= 0:
-        return 0.0
-    ground_view = (1.0 + math.cos(math.radians(tilt_deg))) / 2.0     # the rear faces down: it sees the ground, the front sees the sky
-    rear_wm2 = ghi_wm2 * albedo * ground_view * REAR_ACCESS[mounting]
-    return min(MAX_GAIN, BIFACIALITY * rear_wm2 / front_wm2)
-
-
-def with_rear_gain(weather: dict[str, Any] | None, tilt_deg: float | None, mounting: str | None, albedo: float) -> dict[str, Any] | None:
-    """A copy of the plant's weather whose tilted-plane sunlight (gtiWm2) includes the rear gain, so every expectation downstream
-    (expected output, the fitted efficiency, the model's day totals) is for the panel actually installed. The front-side figure is
-    kept as gtiFrontWm2. Unchanged when the mounting is not known or the weather has no tilted plane."""
-    if not weather or not weather.get("tiltedPlane") or mounting not in REAR_ACCESS:
+def with_measured_uplift(weather: dict[str, Any] | None, mounting: str | None, roof_surface: str | None) -> dict[str, Any] | None:
+    """A copy of the plant's weather whose tilted-plane sunlight (gtiWm2) carries the measured white-roof uplift, so every expectation
+    downstream is for the panel as installed. The front-side figure is kept as gtiFrontWm2. Unchanged when no uplift was measured for this
+    roof, or the weather has no tilted plane."""
+    gain = measured_uplift(mounting, roof_surface)
+    if not weather or not weather.get("tiltedPlane") or gain <= 0:
         return weather
 
     def lift(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out = []
         for row in rows:
             gti = row.get("gtiWm2")
-            gain = rear_gain(row.get("ghiWm2"), gti, tilt_deg, mounting, albedo)
             out.append({**row, "gtiFrontWm2": gti, "gtiWm2": gti * (1.0 + gain), "rearGain": round(gain, 4)} if gti is not None else row)
         return out
 

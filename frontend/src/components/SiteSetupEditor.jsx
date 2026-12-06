@@ -316,8 +316,8 @@ export default function SiteSetupEditor({
           <span className="sp-site-label">Bifacial rear side (optional)</span>
         </div>
         <p className="sp-site-hint">
-          Bifacial panels also collect light bounced up from the roof. A raised frame lets the rear see the roof and typically adds a few percent (an estimate, about 5%; this fleet's data cannot confirm the size);
-          panels laid flush on the roof gain almost nothing. A brighter roof gains more. Leave Not sure and no rear gain is assumed.
+          Bifacial panels also collect light bounced up from the roof. Only one gain has been measured so far: panels on a raised frame over a white roof make about 8% more than the same panels over an ordinary roof (one white roof against two frame roofs about 1 km away).
+          Nothing is assumed for any other roof, so choosing a different mounting or surface changes nothing in the model. Set both if yours is a frame over white.
         </p>
         <div className="sp-pill-picker" role="group" aria-label="How the panels are mounted">
           <span className="sp-site-sub inline-flex items-center mr-1">Mounting:</span>

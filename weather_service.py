@@ -19,7 +19,7 @@ from history_service import fetch_monthly_daily_kwh, history_range
 from overview_service import get_overview_data, overview_any_age
 from storage import list_cleaning_logs
 from solar_model.healthy import healthy_pr
-from solar_model.bifacial import albedo_of, mean_gain, resolve_mounting, with_rear_gain
+from solar_model.bifacial import MEASURED_ON, mean_gain, resolve_mounting, with_measured_uplift
 from weather_client import fetch_hourly_solar_weather, get_last_weather_error
 from windows import resolve_window
 
@@ -48,12 +48,9 @@ def latest_wash_before(account_id: str, cutoff: date) -> date | None:
     return found
 
 
-def plant_rear_gain_inputs(profile: dict) -> tuple[float | None, str | None, float, bool]:
-    """(tilt, mounting, roof reflectance, reflectance assumed?) for the bifacial rear gain. Mounting None when not known: no gain is applied."""
-    mounting = resolve_mounting(profile.get("mounting"), profile.get("slopePreset"))
-    albedo, assumed = albedo_of(profile.get("roofSurface"))
-    return profile.get("tiltDeg"), mounting, albedo, assumed
-
+def plant_roof_inputs(profile: dict) -> tuple[str | None, str | None]:
+    """(mounting, roof surface) for the measured white-roof uplift. No uplift is applied unless both are known and match what was measured."""
+    return resolve_mounting(profile.get("mounting"), profile.get("slopePreset")), profile.get("roofSurface")
 
 
 def plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profile: dict):
@@ -81,8 +78,8 @@ def plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profi
     )
     if not weather:
         return None, {"status": "weather-unavailable"}
-    tilt_deg, mounting, albedo, _ = plant_rear_gain_inputs(profile)
-    weather = with_rear_gain(weather, tilt_deg, mounting, albedo)   # the fitted efficiency is then front-side only, comparable between plants
+    mounting, roof_surface = plant_roof_inputs(profile)
+    weather = with_measured_uplift(weather, mounting, roof_surface)
 
     generation = {}
     report_unavailable = False
@@ -148,8 +145,8 @@ def account_weather_compute(account_id: str, hours: int, start_date: str | None,
         weather_data = None
         wx_err = str(exc)
 
-    tilt_deg, mounting, albedo, albedo_assumed = plant_rear_gain_inputs(profile)
-    weather_data = with_rear_gain(weather_data, tilt_deg, mounting, albedo)
+    mounting, roof_surface = plant_roof_inputs(profile)
+    weather_data = with_measured_uplift(weather_data, mounting, roof_surface)
 
     # Fetch lightweight AC/PV series for Expected vs Actual & PR in Overview
     history_series: list[dict[str, Any]] = []
@@ -201,8 +198,9 @@ def account_weather_compute(account_id: str, hours: int, start_date: str | None,
         summary["calibration"] = calibration_diagnostics
         gain = mean_gain(weather_data)
         summary["bifacial"] = {
-            "mounting": mounting, "roofSurface": profile.get("roofSurface"), "albedoAssumed": albedo_assumed,
-            "meanGainPct": round(gain * 100, 1) if gain is not None else None,
+            "mounting": mounting, "roofSurface": profile.get("roofSurface"),
+            "meanGainPct": round(gain * 100, 1) if gain else None,
+            "basis": f"measured: {MEASURED_ON}" if gain else None,
         }
         if reference and summary.get("expectedFullDayAcKwh") and summary.get("expectedPrFactor"):
             summary["referencePrFactor"] = reference[0]

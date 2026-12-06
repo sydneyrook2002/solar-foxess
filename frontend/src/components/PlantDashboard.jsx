@@ -121,7 +121,7 @@ function useDashboard(account, device, date, peerIds) {
       setExtra({
         key: extraKey, extraFailed,
         cleaning: washSummary(own, lastWash, date),
-        series: own, logs: myLogs, allLogs,
+        series: own, logs: myLogs, allLogs, weatherAvailable: cl?.weatherAvailable,
         soil: {
           model: modelEvidence(own, lastWash), trend: soilingTrend(own, lastWash),
           ownWash: aligned ? ownWashEvidence({ ownName: account.name, plants: aligned, logs: allLogs }) : null,
@@ -763,51 +763,37 @@ const SHADE_DAYS = 7;
 const dayPart = (h) => (h < 10 ? 'morning' : h < 14 ? 'midday' : h < 16 ? 'afternoon' : 'evening');
 const COMPASS_POINTS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 const compassName = (deg) => `${COMPASS_POINTS[Math.round((((deg % 360) + 360) % 360) / 45) % 8]} ${Math.round(deg)}°`;
-const PART_OF_DAY = { morning: 'Morning (09–11)', midday: 'Midday (11–14)', afternoon: 'Afternoon (14–16)' };
 
-// What the data says about the roof angle: what is entered, what the entered roof should give against what it really gives,
-// and what would fit instead, so each number can be checked on the roof.
-function RoofAngleNote({ account, lean }) {
-  const [res, setRes] = useState(null);
-  useEffect(() => {
-    let live = true;
-    getOrientationCheck(account.id).then((r) => { if (live) setRes(r); }).catch(() => { if (live) setRes({ verdict: 'unknown' }); });
-    return () => { live = false; };
-  }, [account.id]);
-  const side = lean.med >= 1 ? 'more in the afternoon than in the morning' : 'more in the morning than in the afternoon';
-  const times = f(lean.med >= 1 ? lean.med : 1 / lean.med, 1);
-  const head = <>Next to the reference plants this roof makes about {times}× {side} (median of {lean.n} days, any weather).</>;
-  if (!res) return <p className="pd-foot" data-tone="watch"><b>Checking the roof angle.</b> {head}</p>;
+// One reading of the roof-angle check, against the sunlight model for this roof (never against other plants): a repeating low hour
+// means shade unless some other roof angle would explain the output; otherwise the entered angle may simply be wrong.
+const hourSpan = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
+function RoofAngleNote({ res }) {
+  if (!res || res.verdict === 'unknown' || !res.entered) return null;
+  const lows = res.hourProfile?.lowWindows || [];
   const e = res.entered;
-  if (res.verdict === 'unknown' || !e) {
-    return <p className="pd-foot" data-tone="watch"><b>Roof angle not checked yet.</b> {head} {res.reason || 'There are not enough clear-sky hours on finished days to say whether the roof angle or a shadow explains it.'}</p>;
-  }
-  const lowParts = Object.entries(e.windows || {}).filter(([, v]) => v && v.pct != null && v.pct < 80).map(([k]) => PART_OF_DAY[k]);
   const fit = res.best;
-  const rows = Object.entries(e.windows || {}).filter(([, v]) => v).map(([k, v]) => (
-    <li key={k}>{PART_OF_DAY[k]}: makes <b>{f(v.realKw, 2)} kW</b>, the entered roof should give <b>{f(v.expectedKw, 2)} kW</b> ({v.pct}%)</li>
-  ));
-  const noise = Math.round((res.noiseFloor ?? 0.2) * 100);
-  return (
-    <div className="pd-foot" data-tone="watch">
-      <p><b>{res.verdict === 'ok' ? 'The roof angle entered explains this plant.' : 'The roof angle entered does not match how this plant behaves.'}</b> {head}</p>
-      <p>Entered in Settings: faces <b>{compassName(e.facingDeg)}</b>, tilted <b>{Math.round(e.tiltDeg)}°</b>. Over the last {res.days} days, clear-sky hours only, scaled to this plant's own level:</p>
-      <ul>{rows}</ul>
-      {res.hourProfile?.days > 0 && (
-        <p>{res.hourProfile.lowWindows.length
-          ? <>Hour by hour over {res.hourProfile.days} days, any weather: {res.hourProfile.lowWindows.map((w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00 runs at about ${w.medianPct}% of its usual level, low on ${w.lowDays} of ${w.days} days`).join('; ')}. A pattern that repeats like that is not passing cloud.</>
-          : <>Hour by hour over {res.hourProfile.days} days, any weather: no hour is consistently low, so there is no repeating dip to explain.</>}</p>
-      )}
-      <p>A plant whose roof angle is right stays within about {noise}% of expected in every part of the day.</p>
-      {res.verdict === 'ok' ? (
-        <p>This plant is within that. The difference to the reference plants then comes from the references: their own entered angles may be off, so compare this plant with the sunlight model rather than only with them.</p>
-      ) : res.angleFits ? (
-        <p>A roof facing about <b>{compassName(fit.facingDeg)}</b>, tilted about <b>{fit.tiltDeg}°</b> (anything from {res.alsoFits.tiltMin}° to {res.alsoFits.tiltMax}° tilt fits about as well) would give this output. So either the angle entered is wrong (check the roof's real compass direction and slope and correct it in Settings), or the roof is as entered and {lowParts.length ? lowParts.join(' and ').toLowerCase() : 'the low hours'} {lowParts.length > 1 ? 'are' : 'is'} shaded. A shadow on one side looks like a roof leaning the other way, so look at the roof at that hour.</p>
-      ) : (
-        <p>No roof angle reproduces this output: even the best one ({compassName(fit.facingDeg)}, {fit.tiltDeg}°) is off by about {Math.round(fit.rms * 100)}% hour to hour. Correcting the angle would not explain it, so {lowParts.length ? lowParts.join(' and ').toLowerCase() : 'the low hours'} {lowParts.length > 1 ? 'are' : 'is'} most likely shaded (or something else holds the plant down then). Look at the roof at that hour.</p>
-      )}
-    </div>
-  );
+  const entered = <>Entered in Settings: faces <b>{compassName(e.facingDeg)}</b>, tilted <b>{Math.round(e.tiltDeg)}°</b>.</>;
+  const fitText = res.angleFits && fit && res.alsoFits
+    ? <>A roof facing about <b>{compassName(fit.facingDeg)}</b>, tilted about <b>{fit.tiltDeg}°</b> (anything from {res.alsoFits.tiltMin}° to {res.alsoFits.tiltMax}° tilt fits about as well) would give this output. So either the angle entered is wrong (check the roof's real direction and slope; the slope is best measured with the tilt helper in Settings) or the roof is as entered and the low hours are shaded. {lows.length ? 'A shadow on one side looks like a roof leaning the other way, so look at the roof at that hour.' : ''}</>
+    : fit
+      ? <>No roof angle reproduces this output: even the best one ({compassName(fit.facingDeg)}, {fit.tiltDeg}°) is off by about {Math.round(fit.rms * 100)}% hour to hour, so a wrong angle does not explain it.{lows.length ? ' That points to shade at that time (or something else holding the plant down then). Look at the roof at that hour.' : ''}</>
+      : null;
+  if (lows.length) {
+    return (
+      <div className="pd-foot" data-tone="watch">
+        <p><b>A low spot that repeats.</b> Against the sunlight model for this roof, {lows.map((w) => `${hourSpan(w)} runs at about ${w.medianPct}% of its usual level, low on ${w.lowDays} of ${w.days} days`).join('; ')} (any weather, {res.hourProfile.days} days). Passing cloud does not repeat like that.</p>
+        <p>{entered} {fitText}</p>
+      </div>
+    );
+  }
+  if (res.verdict !== 'ok') {
+    return (
+      <div className="pd-foot" data-tone="watch">
+        <p><b>The roof angle entered may not match this plant.</b> {entered} No hour is consistently low, so it is not a fixed shadow. {fitText}</p>
+      </div>
+    );
+  }
+  return null;
 }
 
 // Would a different direction or tilt give more over a year here? A design estimate from the sunlight model for the roof angle entered
@@ -845,6 +831,13 @@ function RotationCard({ account }) {
 
 function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [], onLean, auto = false }) {
   const [state, setState] = useState({ status: 'idle' });
+  const [orient, setOrient] = useState(null);
+  useEffect(() => {
+    let live = true;
+    setOrient(null);
+    getOrientationCheck(account.id).then((r) => { if (live) setOrient(r); }).catch(() => { if (live) setOrient({ verdict: 'unknown' }); });
+    return () => { live = false; };
+  }, [account.id]);
   useEffect(() => { if (onLean) onLean(state.status === 'done' ? state.lean || null : null); }, [state, onLean]);
   useEffect(() => { setState({ status: 'idle' }); }, [account.id, date]);
   const sn = device?.deviceSN;
@@ -975,7 +968,10 @@ function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [], on
   const part = (w) => `${dayPart(w.from)[0].toUpperCase()}${dayPart(w.from).slice(1)}`;
   // Shade lowers what the panels send in (DC). Output (AC) low with the input normal is the inverter or the grid.
   const outputOnly = acWindows.filter((a) => !windows.some((w) => overlaps(a, w)));
+  // The model-based hour profile uses every finished day, so it can see a repeating low hour the 3-day grid cannot.
+  const modelLows = orient?.hourProfile?.lowWindows || [];
   const verdictText = state.status !== 'done' ? 'Finds shadows that return at the same hours on several days.'
+    : !windows.length && modelLows.length ? `${modelLows.map((w) => `${hh(w.from)} to ${hh(w.to)} runs at about ${w.medianPct}% of what the sunlight model gives this roof, low on ${w.lowDays} of ${w.days} days`).join('; ')}: that repeats, so it points to shade. The grid below has only ${usable.length} sunny day${usable.length === 1 ? '' : 's'}, too few to show it.`
     : usable.length < 3 ? `Only ${usable.length} of the last ${days.length} days were sunny enough to judge (a day counts when its hours are steady compared with the reference plants, or follow a smooth curve if there are none). Shade needs steady sun, so days with passing cloud are skipped, not counted.`
     : windows.length ? windows.map((w) => `${part(w)} shade: ${hh(w.from)} to ${hh(w.to)}, panel input low on ${w.low} of ${w.n} days${acWindows.some((a) => overlaps(a, w)) ? ', and the AC output with it' : ', though the AC output held up'}`).join('. ')
     : outputOnly.length ? `Not shade, but look at the inverter or grid: ${outputOnly.map((w) => `${hh(w.from)} to ${hh(w.to)}`).join(', ')}. The AC output is low at these hours on most days while the panels' own input is normal, so something between the panels and the grid (a limit, a trip, grid voltage) is holding it back.`
@@ -1004,7 +1000,7 @@ function ShadeTrackerCard({ account, device, date, peers = [], openRefs = [], on
             <span><i style={{ background: 'rgba(245,158,11,.5)' }} />A little low (80 to 90%)</span>
             <span><i style={{ background: 'rgba(239,68,68,.65)' }} />Well low (under 80%)</span>
           </div>
-          {state.lean && (state.lean.med >= 1.5 || state.lean.med <= 0.67) && <RoofAngleNote account={account} lean={state.lean} />}
+          <RoofAngleNote res={orient} />
           {windows.length > 0 && (
             <p className="pd-foot"><b>What to do:</b> go to the roof at {hh(windows[0].from)} on a sunny day and look for a tree, wall, water tank, antenna or neighbouring building throwing a shadow on the panels. On a string of panels in series, a shadow on even one panel pulls the whole string down, so a small shadow can cost far more than its size. If you cannot remove the object, ask the installer about moving that panel or adding power optimisers. This is a pointer from the numbers, not proof: confirm it by eye.</p>
           )}
@@ -1385,9 +1381,9 @@ function WeatherCard({ weather, failed, onRetry, isToday = true, dayKwh = null }
         <p className="pd-formula"><b>How expected is worked out:</b> {f(weather.dcCapacityKwp, 2)} kWp × {f(weather.daytimeIrradiationKwhM2, 2)} kWh/m² of sunlight × {f(weather.expectedPrFactor * 100, 0)}% ({weather.calibrationDays >= 3 ? `your own clean-panel days, ${weather.calibrationDays} used` : (weather.referencePrFactor && Math.abs(weather.referencePrFactor - weather.expectedPrFactor) < 0.0005 ? 'what the sunlight model gives a healthy plant, until your plant has enough clean days of its own' : 'a typical clean-panel value, until your plant has enough clean days')}).</p>
       )}
       {weather.bifacial && (
-        <p className="pd-foot">{weather.bifacial.mounting && weather.bifacial.meanGainPct != null
-          ? <>Bifacial panels: the rear side is estimated to add about <b>{f(weather.bifacial.meanGainPct, 1)}%</b> to the sunlight counted here, a typical value that is not measured on this plant ({weather.bifacial.mounting === 'frame' ? 'raised on a frame' : 'flush on the roof'}{weather.bifacial.roofSurface ? `, ${weather.bifacial.roofSurface} roof` : ', roof colour not set, so a middle value is assumed'}).</>
-          : <>Bifacial panels: the mounting is not set for this plant, so no rear-side gain is counted. A raised frame typically adds a few percent; the plant's owner can set it in Settings.</>}</p>
+        <p className="pd-foot">{weather.bifacial.meanGainPct != null
+          ? <>Bifacial panels: a white roof under a frame adds about <b>{f(weather.bifacial.meanGainPct, 1)}%</b> to the sunlight counted here. That figure was measured, not assumed: one white roof against two frame roofs about 1 km away with the same sunlight on the panels (so far a single white roof, so treat it as a first estimate).</>
+          : <>Bifacial panels: no rear-side gain is counted for this plant. The only gain measured so far is for a white roof under a raised frame (about 8% more than an ordinary roof); nothing was measured for other roofs, so none is assumed. A plant's own steady rear gain is already inside its efficiency.</>}</p>
       )}
       {weather.solarCorrelationR != null && (
         <p className="pd-formula" data-tone={weather.solarCorrelationR >= 0.9 ? 'good' : 'watch'}><b>Is the sunlight data right?</b> {weather.solarCorrelationR >= 0.9 ? `Yes, it rises and falls with your inverter closely (match ${f(weather.solarCorrelationR, 2)} out of 1).` : `Only a loose match with your inverter (${f(weather.solarCorrelationR, 2)} out of 1): the sky model may be off here, or shade is shaping your output.`}</p>
@@ -1488,7 +1484,7 @@ function SoilingCard({ account, data }) {
                 }],
               };
             }} />
-          ) : (data.failed?.includes('cleaning') ? <Retry what="daily history" onRetry={data.reload} /> : <Empty>Not enough clear days to compute PR yet.</Empty>)}
+          ) : (data.failed?.includes('cleaning') ? <Retry what="daily history" onRetry={data.reload} /> : <Empty>{data.weatherAvailable === false ? 'The weather service is not answering right now (its free daily limit may be used up), so the performance ratio cannot be worked out. It comes back when the service does; the energy chart below does not need it.' : 'Not enough clear days to compute PR yet.'}</Empty>)}
         </div>
         <div>
           <h3 className="pd-sub3">Daily energy vs sunlight-expected <small>bars: real, dashed: expected</small></h3>
