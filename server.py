@@ -152,6 +152,23 @@ from history_service import (
 import overview_service
 from overview_service import live_ttl as _live_ttl, overview_any_age as _overview_any_age, overview_compute as _overview_compute
 
+# Sunlight and expected-versus-actual output live in weather_service.py.
+import weather_service
+from weather_service import fleet_weather_fallback as _fleet_weather_fallback
+
+# Side-by-side views live in compare_service.py.
+import compare_service
+
+# Clear-day benchmark and sunlight check live in benchmark_service.py.
+import benchmark_service
+from benchmark_service import day_power_points as _day_power_points
+
+# The cleaning tracker lives in cleaning_service.py.
+import cleaning_service
+
+# Side-by-side diagnostics live in diagnostics_service.py.
+import diagnostics_service
+
 # Usage records live in usage.py; the old private names stay so the rest of this file reads as before.
 import usage
 from usage import (
@@ -936,72 +953,6 @@ def get_device_history(
     return _set_cached(cache_key, {"hours": hours, "begin": begin_ms, "end": end_ms, "data": data})
 
 
-def _fleet_weather_fallback(acc_list: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, float | None, float | None, str | None]:
-    """Plants are in different places, so a plant without its own location gets no sunlight data.
-
-    It used to borrow the first pinned plant's coordinates, which gave other plants the wrong sky.
-    """
-    return None, None, None, None
-
-
-def _latest_wash_before(account_id: str, cutoff: date) -> date | None:
-    """First clean day of the most recent wash that began before `cutoff`, or None."""
-    found = None
-    for log in list_cleaning_logs():
-        if log.get("accountId") != account_id:
-            continue
-        try:
-            d = datetime.strptime(str(log["cleanedDate"])[:10], "%Y-%m-%d").date()
-        except (KeyError, ValueError):
-            continue
-        c = datetime.strptime(clean_from(d.isoformat(), log.get("washTime") or "evening"), "%Y-%m-%d").date()
-        if c < cutoff and (found is None or c > found):
-            found = c
-    return found
-
-
-def _plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profile: dict):
-    # Pinned to the first 14 days after the latest wash so the baseline is clean-panel efficiency and does not
-    # drift down with the dust; with no wash logged it falls back to the 14 days before the viewed day.
-    wash = _latest_wash_before(acc.id, cutoff)
-    if wash:
-        start = wash  # first clean day: the day after an evening wash, the wash day itself after a morning one
-        last = min(cutoff - timedelta(days=1), start + timedelta(days=13))
-    else:
-        start = cutoff - timedelta(days=14)
-        last = cutoff - timedelta(days=1)
-    if last < start:
-        return None, {"status": "insufficient-paired-data", "pairedDays": 0}
-    key = repr(("plant-pr-v3", acc.id, sn, cutoff, capacity, profile, wash))
-    cached = _get_cached(key, ttl=3600)
-    if cached is not None:
-        return cached["calibration"], cached["diagnostics"]
-
-    weather = fetch_hourly_solar_weather(
-        None, start, last,
-        latitude=profile["latitude"], longitude=profile["longitude"],
-        location_label=profile.get("locationLabel"), tilt_deg=profile.get("tiltDeg"),
-        compass_facing_deg=profile.get("facingDeg"),
-    )
-    if not weather:
-        return None, {"status": "weather-unavailable"}
-
-    generation = {}
-    report_unavailable = False
-    for year, month in sorted({(day.year, day.month) for day in (start, last)}):
-        try:
-            generation.update(_fetch_monthly_daily_kwh(acc, sn, year, month, fail_on_error=True))
-        except Exception:
-            report_unavailable = True
-    generation = {day: energy for day, energy in generation.items() if start.isoformat() <= day <= last.isoformat()}
-    calibration, diagnostics = assess_plant_pr(weather, generation, capacity)
-    if not calibration and report_unavailable:
-        diagnostics["status"] = "generation-unavailable"
-    if not report_unavailable or calibration:
-        _set_cached(key, {"calibration": calibration, "diagnostics": diagnostics})
-    return calibration, diagnostics
-
-
 @app.get("/api/accounts/{account_id}/weather")
 def get_account_weather(
     account_id: str,
@@ -1010,139 +961,7 @@ def get_account_weather(
     end_date: str | None = Query(None),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
-    get_account_or_404(account_id)
-    # Same sky and the same readings for a few minutes: an answer under 10 minutes old is shown at once and refreshed behind the scenes.
-    key = repr(("account-weather-swr", account_id, hours, start_date, end_date))
-    return _swr(
-        key, 120, 600,
-        lambda: _account_weather_compute(account_id, hours, start_date, end_date, refresh),
-        force=refresh,
-        cacheable=lambda r: bool(r.get("available")) and not r.get("stale"),
-    )
-
-
-def _account_weather_compute(account_id: str, hours: int, start_date: str | None, end_date: str | None, refresh: bool) -> dict[str, Any]:
-    acc = get_account_or_404(account_id)
-    # A finished day needs no live reading, so it must not trigger FoxESS calls; only a window that includes today does.
-    includes_today = not start_date or (end_date or start_date) >= datetime.now(SOLAR_TIMEZONE).date().isoformat()
-    overview = overview_service.get_overview_data(refresh=False) if includes_today else _overview_any_age()
-    acc_list = overview.get("accounts", [])
-    acc_snap = next((a for a in acc_list if a["id"] == account_id), None)
-    if not acc_snap:
-        raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found.")
-
-    if start_date:
-        begin_dt, end_dt = _resolve_window(start_date, end_date or start_date, days=1)
-        begin_ms = int(begin_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
-        end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
-    else:
-        now_dt = datetime.now(SOLAR_TIMEZONE).replace(tzinfo=None)
-        end_dt = now_dt
-        begin_dt = now_dt - timedelta(hours=hours)
-        end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
-        begin_ms = end_ms - hours * 3600 * 1000
-
-    cache_key = repr(("account-weather", account_id, begin_dt.date(), end_dt.date(), begin_ms // 60_000, end_ms // 60_000))
-    cached = _get_cached(cache_key, force_refresh=refresh)
-    if cached is not None:
-        return cached
-
-    profile = resolve_site_profile(acc.site_meta, acc.array_spec)
-    fb_plant, fb_lat, fb_lon, fb_label = _fleet_weather_fallback(acc_list)
-    lat = profile.get("latitude") if profile.get("latitude") is not None else fb_lat
-    lon = profile.get("longitude") if profile.get("longitude") is not None else fb_lon
-    loc_label = profile.get("locationLabel") or fb_label
-    plant_geo = acc_snap.get("plant") or fb_plant
-
-    weather_data = None
-    wx_err = None
-    try:
-        weather_data = fetch_hourly_solar_weather(
-            plant_geo,
-            begin_dt.date(),
-            end_dt.date(),
-            latitude=lat,
-            longitude=lon,
-            location_label=loc_label,
-            tilt_deg=profile.get("tiltDeg"),
-            compass_facing_deg=profile.get("facingDeg"),
-        )
-        if not weather_data:
-            wx_err = get_last_weather_error() or "Location not pinned or Open-Meteo unreachable"
-    except Exception as exc:
-        weather_data = None
-        wx_err = str(exc)
-
-    # Fetch lightweight AC/PV series for Expected vs Actual & PR in Overview
-    history_series: list[dict[str, Any]] = []
-    devs = acc_snap.get("devices") or []
-    sn = devs[0].get("deviceSN") if devs else None
-    today_gen = devs[0].get("generation", {}).get("today") if devs else None
-    if sn:
-        var_list = ["generationPower"]
-        h_key = f"weather-hist:{account_id}:{sn}:{begin_ms // 60_000}:{end_ms // 60_000}"
-        history_series = _get_cached(h_key, force_refresh=refresh) or []
-        if not history_series:
-            try:
-                history_series = _history_range(acc, sn, begin_ms, end_ms, var_list)
-                _set_cached(h_key, history_series)
-            except Exception:
-                history_series = []
-
-    dc_kwp = acc_snap.get("dcCapacityKwp") or acc_snap.get("totals", {}).get("dcCapacityKwp")
-    calibration = None
-    calibration_diagnostics = {"status": "site-setup-required"}
-    if sn and dc_kwp and weather_data and weather_data.get("tiltedPlane") and profile.get("latitude") is not None and profile.get("longitude") is not None:
-        try:
-            calibration, calibration_diagnostics = _plant_weather_calibration(acc, sn, begin_dt.date(), dc_kwp, profile)
-        except Exception:
-            calibration_diagnostics = {"status": "calibration-unavailable"}
-    elif not weather_data or not weather_data.get("tiltedPlane"):
-        calibration_diagnostics = {"status": "weather-unavailable"}
-    summary = summarize_single_plant_weather(
-        history_series,
-        weather_data,
-        dc_kwp,
-        site_meta=acc.site_meta,
-        array_spec=acc.array_spec,
-        begin_ms=begin_ms,
-        end_ms=end_ms,
-        today_generation_kwh=today_gen if begin_dt.date() == end_dt.date() == datetime.now(SOLAR_TIMEZONE).date() else None,
-        calibration=calibration,
-    )
-    if summary and summary.get("available"):
-        summary["calibration"] = calibration_diagnostics
-        if weather_data and weather_data.get("stale"):
-            # Old sunlight data served because Open-Meteo refused us: say so, with its age, and do not keep it so the next try can recover.
-            summary["stale"] = True
-            summary["asOf"] = weather_data.get("asOf")
-            summary["error"] = wx_err
-            # What the browser needs to fetch fresh sunlight itself (from your own connection) and rebuild the day.
-            basics = summarize_single_plant_weather(
-                history_series, None, dc_kwp, site_meta=acc.site_meta, array_spec=acc.array_spec,
-                begin_ms=begin_ms, end_ms=end_ms,
-                today_generation_kwh=today_gen if begin_dt.date() == end_dt.date() == datetime.now(SOLAR_TIMEZONE).date() else None,
-            ) or {}
-            summary.update({
-                "hourlyActualKw": basics.get("hourlyActualKw") or {},
-                "startDate": begin_dt.date().isoformat(),
-                "endDate": end_dt.date().isoformat(),
-                "endHourIso": f"{end_dt.strftime('%Y-%m-%d %H')}:00",
-                "fallbackLat": lat,
-                "fallbackLon": lon,
-            })
-            return summary
-        return _set_cached(cache_key, summary)
-    return {
-        **(summary or {"available": False, "siteProfile": profile, "dcCapacityKwp": dc_kwp}),
-        "error": wx_err,
-        "startDate": begin_dt.date().isoformat(),
-        "endDate": end_dt.date().isoformat(),
-        "endHourIso": f"{end_dt.strftime('%Y-%m-%d %H')}:00",
-        "fallbackLat": lat,
-        "fallbackLon": lon,
-        "fallbackLocationLabel": loc_label or (plant_geo.get("city") if isinstance(plant_geo, dict) else None),
-    }
+    return weather_service.get_account_weather_data(account_id, hours, start_date, end_date, refresh)
 
 
 @app.get("/api/accounts/{account_id}/devices/{sn}/faults")
@@ -1192,65 +1011,7 @@ def compare_history(
     variables: str = Query("pv1Power,pv1Volt,pv1Current,generationPower,RVolt,invTemperation"),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
-    var_list = [v.strip() for v in variables.split(",") if v.strip()]
-    cache_key = f"compare:history:{hours}:{','.join(var_list)}"
-    cached = _get_cached(cache_key, force_refresh=refresh)
-    if cached is not None:
-        return cached
-
-    overview = _overview_any_age()
-    end_ms = int(time.time() * 1000)
-    begin_ms = end_ms - hours * 3600 * 1000
-
-    series_by_var: dict[str, dict[str, dict[str, Any]]] = {v: {} for v in var_list}
-    account_meta: list[dict[str, Any]] = []
-    unavailable: list[str] = []
-
-    for acc_snap in overview.get("accounts", []):
-        acc_id = acc_snap["id"]
-        acc_name = acc_snap["name"]
-        devices = acc_snap.get("devices", [])
-        if not devices:
-            continue
-        sn = devices[0].get("deviceSN")
-        if not sn:
-            continue
-        account_meta.append({"id": acc_id, "name": acc_name, "sn": sn})
-
-        acc_cfg = get_account_or_404(acc_id)
-        try:
-            res = [{"datas": _history_range(acc_cfg, sn, begin_ms, end_ms, var_list)}]
-        except Exception:
-            unavailable.append(acc_name)
-            continue
-
-        if not isinstance(res, list) or not res:
-            unavailable.append(acc_name)
-            continue
-        for item in res[0].get("datas", []):
-            var_name = item.get("variable")
-            if var_name not in series_by_var:
-                continue
-            for pt in item.get("data", []):
-                bucket = _bucket_time_label(pt.get("time", ""))
-                if not bucket:
-                    continue
-                if bucket not in series_by_var[var_name]:
-                    series_by_var[var_name][bucket] = {
-                        "time": bucket.split(" ")[-1] if hours <= 24 else bucket,
-                        "fullTime": bucket,
-                    }
-                series_by_var[var_name][bucket][acc_name] = pt.get("value")
-
-    formatted_series = {
-        var_name: [buckets[k] for k in sorted(buckets.keys())]
-        for var_name, buckets in series_by_var.items()
-    }
-
-    return _set_cached(
-        cache_key,
-        {"hours": hours, "accounts": account_meta, "series": formatted_series, "unavailable": unavailable},
-    )
+    return compare_service.compare_history_data(hours, variables, refresh)
 
 
 @app.get("/api/compare/report")
@@ -1258,45 +1019,7 @@ def compare_report(
     dimension: str = Query("month", pattern="^(day|month|year)$"),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
-    now = datetime.now()
-    cache_key = f"compare:report:{dimension}:{now.year}:{now.month}:{now.day}"
-    cached = _get_cached(cache_key, force_refresh=refresh)
-    if cached is not None:
-        return cached
-
-    overview = _overview_any_age()
-    by_slot: dict[int, dict[str, Any]] = {}
-    account_names: list[str] = []
-
-    for acc_snap in overview.get("accounts", []):
-        acc_id = acc_snap["id"]
-        acc_name = acc_snap["name"]
-        devices = acc_snap.get("devices", [])
-        if not devices:
-            continue
-        sn = devices[0].get("deviceSN")
-        if not sn:
-            continue
-        account_names.append(acc_name)
-
-        acc_cfg = get_account_or_404(acc_id)
-        try:
-            res = _report_raw(acc_cfg, sn, dimension, now.year, now.month if dimension in ("day", "month") else None, now.day if dimension == "day" else None, ["generation"])
-        except Exception:
-            continue
-
-        if not isinstance(res, list) or not res:
-            continue
-        values = res[0].get("values", [])
-        for idx, val in enumerate(values):
-            slot = idx + 1
-            if slot not in by_slot:
-                label = f"{slot:02d}:00" if dimension == "day" else str(slot)
-                by_slot[slot] = {"slot": slot, "label": label}
-            by_slot[slot][acc_name] = round(float(val), 2) if isinstance(val, (int, float)) else 0.0
-
-    rows = [by_slot[k] for k in sorted(by_slot.keys())]
-    return _set_cached(cache_key, {"dimension": dimension, "accounts": account_names, "rows": rows})
+    return compare_service.compare_report_data(dimension, refresh)
 
 
 @app.get("/api/compare/monthly")
@@ -1306,207 +1029,19 @@ def compare_monthly_drift(
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
     """Compare month-by-month energy totals across N selected plants since commissioning."""
-    now = datetime.now(SOLAR_TIMEZONE)
-    y = year or now.year
-    ids_key = ",".join(account_ids) if account_ids else "all"
-    cache_key = f"compare:monthly:{y}:{ids_key}"
-    cached = _get_cached(cache_key, force_refresh=refresh, ttl=900)
-    if cached is not None:
-        return cached
-
-    overview = _overview_any_age()
-    acc_list = overview.get("accounts", [])
-    if account_ids:
-        wanted = set(account_ids)
-        acc_list = [a for a in acc_list if a["id"] in wanted]
-
-    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    plants_out: list[dict[str, Any]] = []
-    active_month_indices: set[int] = set()
-
-    for acc_snap in acc_list:
-        acc_id = acc_snap["id"]
-        devices = acc_snap.get("devices", [])
-        if not devices:
-            continue
-        sn = devices[0].get("deviceSN")
-        if not sn:
-            continue
-        acc_cfg = get_account_or_404(acc_id)
-        values: list[float] = [0.0] * 12
-        data_available = False
-        try:
-            res = _report_raw(acc_cfg, sn, "year", y, None, None, ["generation"])
-            if isinstance(res, list) and res:
-                data_available = True
-                raw_vals = res[0].get("values", [])
-                for idx in range(min(12, len(raw_vals))):
-                    val = round(float(raw_vals[idx]), 2) if isinstance(raw_vals[idx], (int, float)) else 0.0
-                    values[idx] = val
-                    if val > 0.1:
-                        active_month_indices.add(idx)
-        except Exception:
-            pass
-
-        plants_out.append({
-            "id": acc_id,
-            "name": acc_snap["name"],
-            "city": (acc_snap.get("plant") or {}).get("city"),
-            "installDate": ((acc_snap.get("plant") or {}).get("createDate") or "")[:10] or None,
-            "dcCapacityKwp": acc_snap.get("dcCapacityKwp"),
-            "cumulativeKwh": acc_snap.get("totals", {}).get("cumulativeGeneration"),
-            "monthlyKwh": values,
-            "dataAvailable": data_available,  # False means FoxESS did not answer; zeros are not real readings
-        })
-
-    if not active_month_indices:
-        active_indices = [max(0, now.month - 1)]
-    else:
-        first_active = min(active_month_indices)
-        last_active = max(max(active_month_indices), now.month - 1 if y == now.year else max(active_month_indices))
-        active_indices = list(range(first_active, last_active + 1))
-
-    return _set_cached(
-        cache_key,
-        {
-            "year": y,
-            "months": [months[i] for i in active_indices],
-            "monthIndices": active_indices,
-            "plants": plants_out,
-        },
-    )
-
-
-_BENCH_DAY_CACHE: dict[tuple[str, str, str], list[tuple[int, float]]] = {}
-_BENCH_CACHE: dict[tuple, tuple[float, dict[str, Any]]] = {}
-_BENCH_LOCK = Lock()
-
-
-def _day_power_points(acc: AccountConfig, sn: str, day_iso: str, prefetched: dict[str, Any] | None = None) -> list[tuple[int, float]]:
-    """(minute of day, AC kW) for one past day. A finished day never changes, so it is kept."""
-    key = (acc.id, sn, day_iso)
-    with _BENCH_LOCK:
-        if key in _BENCH_DAY_CACHE:
-            return _BENCH_DAY_CACHE[key]
-    got = _history_day_series(acc, sn, day_iso, ["generationPower"], prefetched)
-    series = [got["generationPower"]] if "generationPower" in got else []
-    pts: list[tuple[int, float]] = []
-    for s in series:
-        if s.get("variable") != "generationPower":
-            continue
-        for p in s.get("data", []):
-            t, v = str(p.get("time", "")), p.get("value")
-            if len(t) >= 16 and t[:10] == day_iso and isinstance(v, (int, float)):
-                pts.append((int(t[11:13]) * 60 + int(t[14:16]), max(0.0, float(v))))
-    with _BENCH_LOCK:
-        if len(_BENCH_DAY_CACHE) > 400:
-            _BENCH_DAY_CACHE.clear()
-        _BENCH_DAY_CACHE[key] = pts
-    return pts
+    return compare_service.compare_monthly_data(year, account_ids, refresh)
 
 
 @app.get("/api/accounts/{account_id}/devices/{sn}/clear-benchmark")
 def get_clear_benchmark(account_id: str, sn: str, date: str = Query(..., description="YYYY-MM-DD, the day being viewed")) -> dict[str, Any]:
     """The plant's own typical output curve on its clear days, set by capacity utilisation factor."""
-    acc = get_account_or_404(account_id, sn)
-    try:
-        viewed = datetime.strptime(date, "%Y-%m-%d").date()
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Enter a valid date.") from exc
-    kwp = acc.dc_capacity_kwp
-    if not kwp or kwp <= 0:
-        return {"available": False, "reason": "size", "message": "Enter the panel size first: the clear-day cut-off depends on it."}
-    today = datetime.now(SOLAR_TIMEZONE).date()
-    key = (acc.id, sn, round(float(kwp), 3), viewed.isoformat(), today.isoformat())
-    with _BENCH_LOCK:
-        hit = _BENCH_CACHE.get(key)
-        if hit and time.monotonic() - hit[0] < 3 * 3600:
-            return hit[1]
-    daily: dict[str, float] = {}
-    first = today - timedelta(days=75)
-    for year, month in sorted({(first.year, first.month), (today.year, today.month), ((today - timedelta(days=40)).year, (today - timedelta(days=40)).month)}):
-        daily.update(_fetch_monthly_daily_kwh(acc, sn, year, month))
-    cutoff = clear_day_cutoff_kwh(float(kwp), daily, today.isoformat())
-    chosen = pick_clear_days(daily, cutoff, min(today, viewed).isoformat() if viewed <= today else today.isoformat(), exclude=None, limit=6)
-    if len(chosen) < 3:
-        out = {"available": False, "reason": "history", "cutoffKwh": cutoff, "message": f"Needs at least 3 clear days (above {cutoff} kWh) before this day; found {len(chosen)}."}
-    else:
-        try:
-            pre = get_history_days(sn, [d for d in chosen if time.time() >= _solar_day_final(d)], ["generationPower"])
-            day_pts = _run_in_pool(lambda d: _day_power_points(acc, sn, d, pre.get(d, {}) if d in pre or time.time() >= _solar_day_final(d) else None), chosen, 3)
-        except FoxESSError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        bins = build_clear_benchmark(day_pts)
-        out = {
-            "available": bool(bins), "kwp": float(kwp), "cutoffKwh": cutoff, "cuf": CLEAR_CUF, "days": sorted(chosen),
-            "kwhOfDays": {d: daily[d] for d in chosen}, "bins": bins,
-        }
-    with _BENCH_LOCK:
-        if len(_BENCH_CACHE) > 100:
-            _BENCH_CACHE.clear()
-        _BENCH_CACHE[key] = (time.monotonic(), out)
-    return out
+    return benchmark_service.clear_benchmark_data(account_id, sn, date)
 
 
 @app.get("/api/sunlight-check")
 def get_sunlight_check(days: int = Query(30, ge=7, le=60), refresh: bool = Query(False)) -> dict[str, Any]:
     """Open-Meteo daily sunlight against NASA POWER (free satellite series) per site, so the sunlight model can be checked."""
-    return _swr(repr(("sunlight-check", days)), 3600, 21600, lambda: _sunlight_check_payload(days), force=refresh)
-
-
-def _sunlight_check_payload(days: int) -> dict[str, Any]:
-    from statistics import median as _med
-    accounts = _overview_any_age().get("accounts", [])
-    sites: dict[tuple[float, float], list[str]] = {}
-    for a in accounts:
-        m = a.get("siteMeta") or {}
-        if m.get("latitude") is None or m.get("longitude") is None:
-            continue
-        sites.setdefault((round(float(m["latitude"]), 1), round(float(m["longitude"]), 1)), []).append(a["name"])
-    today = datetime.now(SOLAR_TIMEZONE).date()
-    begin = today - timedelta(days=days)
-    out = []
-    for (lat, lon), names in sites.items():
-        try:
-            nasa = fetch_nasa_daily_ghi(lat, lon, begin, today)
-            om = fetch_hourly_solar_weather(None, begin, today - timedelta(days=1), latitude=lat, longitude=lon, location_label="check")
-        except Exception as exc:  # noqa: BLE001 - a failed free service must not break the page
-            out.append({"plants": names, "available": False, "reason": f"{type(exc).__name__}"})
-            continue
-        daily: dict[str, float] = {}
-        for h in (om or {}).get("hours") or []:
-            if h.get("ghiWm2") is not None and h.get("date"):
-                daily[h["date"]] = daily.get(h["date"], 0.0) + max(0.0, float(h["ghiWm2"])) / 1000.0
-        models = fetch_model_daily_ghi(lat, lon, begin, today - timedelta(days=1))
-        rows = []
-        for d in sorted(daily):
-            if daily[d] <= 0:
-                continue
-            votes = {"satellite": daily[d], **{m.split("_")[0]: v[d] for m, v in models.items() if d in v and v[d] > 0}}
-            mid = _med(list(votes.values()))
-            spread = (max(votes.values()) - min(votes.values())) / mid * 100.0 if len(votes) >= 2 and mid > 0 else None
-            rows.append({
-                "date": d, "openMeteo": round(daily[d], 2), "nasa": round(nasa[d], 2) if d in nasa and nasa[d] > 0.5 else None,
-                "sources": {k: round(v, 2) for k, v in votes.items()}, "consensus": round(mid, 2),
-                "disagreementPct": round(spread, 1) if spread is not None else None,
-                "reliable": spread is not None and spread <= 15.0,
-            })
-        if len(rows) < 5:
-            out.append({"plants": names, "available": False, "reason": "too few days yet", "days": len(rows)})
-            continue
-        with_nasa = [r for r in rows if r["nasa"]]
-        agree = [r for r in rows if r["disagreementPct"] is not None]
-        sat_vs_consensus = _med([r["openMeteo"] / r["consensus"] * 100 for r in rows])
-        out.append({
-            "plants": names, "available": True, "latitude": lat, "longitude": lon, "days": len(rows),
-            "sourcesUsed": sorted({k for r in rows for k in r["sources"]}),
-            "reliableDaysPct": round(100.0 * sum(1 for r in agree if r["reliable"]) / len(agree)) if agree else None,
-            "satelliteVsConsensusPct": round(sat_vs_consensus, 1),
-            # NASA POWER is a coarse (about 50 km) cross-check: shown for context, not used to judge the sunlight data.
-            "nasaVsSatellitePct": round(_med([r["openMeteo"] / r["nasa"] * 100 for r in with_nasa]), 1) if len(with_nasa) >= 5 else None,
-            "rows": rows[-14:],
-        })
-    return {"sites": out, "source": "Open-Meteo satellite vs ECMWF and ICON models, with NASA POWER as a coarse cross-check"}
+    return benchmark_service.sunlight_check_data(days, refresh)
 
 
 @app.get("/api/cleaning")
@@ -1516,438 +1051,17 @@ def get_cleaning_tracker(
     days: int = Query(45, ge=7, le=90),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
-    # Cleared whenever a wash is logged or a plant changes.
-    # Daily figures move slowly: an answer under half an hour old is shown at once and refreshed behind the scenes.
-    key = repr(("cleaning-response", tuple(sorted(account_ids or [])), reference_id, days))
-    return _swr(key, 120, 1800, lambda: _cleaning_payload(account_ids, reference_id, days, refresh), force=refresh)
-
-
-def _cleaning_payload(account_ids: list[str] | None, reference_id: str | None, days: int, refresh: bool) -> dict[str, Any]:
-    overview = _overview_any_age()
-    acc_list = overview.get("accounts", [])
-    if account_ids:
-        wanted = set(account_ids)
-        acc_list = [a for a in acc_list if a["id"] in wanted]
-
-    now = datetime.now(SOLAR_TIMEZONE)
-    now_local = now.replace(tzinfo=None)
-    today_date = now.date()
-    # Every calendar month the requested window touches (a 90-day window spans up to four).
-    months_needed = sorted({
-        ((today_date - timedelta(days=offset)).year, (today_date - timedelta(days=offset)).month)
-        for offset in range(0, days + 1)
-    })
-
-    name_by_id: dict[str, str] = {}
-    daily_by_plant: dict[str, dict[str, float]] = {}
-    plant_capacities: dict[str, float | None] = {}
-    cfg_by_label: dict[str, tuple[Any, dict[str, Any]]] = {}
-    monthly_jobs: list[tuple[Any, ...]] = []
-    for acc_snap in acc_list:
-        acc_id = acc_snap["id"]
-        label = acc_snap["name"]
-        while label in name_by_id.values():
-            label += f" ({acc_id})"
-        name_by_id[acc_id] = label
-        plant_capacities[label] = acc_snap.get("dcCapacityKwp") or acc_snap.get("totals", {}).get("dcCapacityKwp")
-        daily_by_plant[label] = {}
-        devs = acc_snap.get("devices") or []
-        sn = devs[0].get("deviceSN") if devs else None
-        if not sn:
-            continue
-        acc_cfg = get_account_or_404(acc_id)
-        cfg_by_label[label] = (acc_cfg, acc_snap)
-        monthly_jobs.extend((label, acc_cfg, sn, y, m) for y, m in months_needed)
-
-    # One database query per plant for all its months (the month reports are stored under report:YYYY-MM).
-    stored_months = {
-        sn_: get_history_days(sn_, [f"report:{y:04d}-{m:02d}" for y, m in months_needed], ["generation"])
-        for sn_ in {j[2] for j in monthly_jobs}
-    } if not refresh else {}
-
-    def _month(job):
-        job_label, job_cfg, job_sn, jy, jm = job
-        pre = stored_months.get(job_sn, {}).get(f"report:{jy:04d}-{jm:02d}", {}) if stored_months else None
-        return job_label, _fetch_monthly_daily_kwh(job_cfg, job_sn, jy, jm, refresh=refresh, stored=pre)
-
-    for job_label, month_data in _run_in_pool(_month, monthly_jobs, 8):
-        daily_by_plant[job_label].update(month_data)
-
-    # Fetch Open-Meteo irradiance over the cleaning window so cloudy days aren't misread as dust/soiling
-    all_dates = sorted({
-        d
-        for p_map in daily_by_plant.values()
-        for d, kwh in p_map.items()
-        if d <= today_date.isoformat() and kwh is not None and kwh > 0.05
-    })
-    if days > 0 and len(all_dates) > days:
-        all_dates = all_dates[-days:]
-    wx_begin = (
-        datetime.strptime(all_dates[0], "%Y-%m-%d").date()
-        if all_dates
-        else (today_date - timedelta(days=min(days, 45)))
-    )
-    fb_plant, fb_lat, fb_lon, fb_label = _fleet_weather_fallback(acc_list)
-    wx_memo: dict[tuple[Any, ...], dict[str, Any] | None] = {}
-    plant_weather_map: dict[str, dict[str, Any] | None] = {}
-    for label, (acc_cfg, acc_snap) in cfg_by_label.items():
-        prof = resolve_site_profile(acc_cfg.site_meta, acc_cfg.array_spec)
-        lat = prof.get("latitude") if prof.get("latitude") is not None else fb_lat
-        lon = prof.get("longitude") if prof.get("longitude") is not None else fb_lon
-        loc_label = prof.get("locationLabel") or fb_label
-        plant_geo = acc_snap.get("plant") or fb_plant
-        tilt_deg = prof.get("tiltDeg")
-        facing_deg = prof.get("facingDeg")
-        memo_key = (
-            round(lat, 4) if lat is not None else None,
-            round(lon, 4) if lon is not None else None,
-            round(tilt_deg, 1) if tilt_deg is not None else None,
-            round(facing_deg, 1) if facing_deg is not None else None,
-            str((plant_geo or {}).get("city") or ""),
-            wx_begin.isoformat(),
-            today_date.isoformat(),
-        )
-        if memo_key not in wx_memo:
-            try:
-                wx_memo[memo_key] = fetch_hourly_solar_weather(
-                    plant_geo,
-                    wx_begin,
-                    today_date,
-                    latitude=lat,
-                    longitude=lon,
-                    location_label=loc_label,
-                    tilt_deg=tilt_deg,
-                    compass_facing_deg=facing_deg,
-                )
-            except Exception:
-                wx_memo[memo_key] = None
-        plant_weather_map[label] = wx_memo[memo_key]
-
-    # Inspect FoxESS fault history for any past low-output anomaly days (<65% of Open-Meteo sky expected or fleet ref)
-    faults_by_plant_day: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    fault_jobs: list[tuple[Any, ...]] = []
-    today_iso = today_date.isoformat()
-    ref_label = next(iter(daily_by_plant.keys()), None)
-    for label, (acc_cfg, acc_snap) in cfg_by_label.items():
-        devs = acc_snap.get("devices") or []
-        sn = devs[0].get("deviceSN") if devs else None
-        if not sn:
-            continue
-        cap = plant_capacities.get(label)
-        wx_obj = plant_weather_map.get(label)
-        daily_irrad: dict[str, float] = {}
-        if wx_obj and cap and cap > 0:
-            use_tilted = bool(wx_obj.get("tiltedPlane"))
-            for h in wx_obj.get("hours") or []:
-                d_s = h.get("date")
-                if not d_s or not (5 <= h.get("hour", -1) <= 19):
-                    continue
-                v = h.get("gtiWm2") if use_tilted else h.get("ghiWm2")
-                if v is None:
-                    v = h.get("ghiWm2")
-                daily_irrad[d_s] = daily_irrad.get(d_s, 0.0) + max(0.0, float(v or 0.0)) / 1000.0
-        flagged_days: list[str] = []
-        for d_s in all_dates:
-            if d_s >= today_iso:
-                continue
-            kwh = daily_by_plant[label].get(d_s)
-            if kwh is None:
-                continue
-            exp_kwh = (daily_irrad.get(d_s, 0.0) * cap * 0.78) if (cap and cap > 0) else None
-            ref_kwh = daily_by_plant.get(ref_label or "", {}).get(d_s)
-            if (exp_kwh and exp_kwh >= 3.0 and kwh < exp_kwh * 0.65) or (ref_kwh and ref_kwh >= 5.0 and label != ref_label and kwh < ref_kwh * 0.55):
-                flagged_days.append(d_s)
-        fault_jobs.extend((label, acc_cfg, sn, d_s) for d_s in flagged_days[-4:])
-
-    def _fault_day(job):
-        job_label, job_cfg, job_sn, job_day = job
-        fc_key = f"fault-hist-clean:{job_cfg.id}:{job_sn}:{job_day}"
-        evs = _get_cached(fc_key, ttl=86400, force_refresh=refresh)
-        if evs is None:
-            try:
-                raw_faults = _fault_history_raw(job_cfg, job_sn, job_day)
-                recs = raw_faults.get("faults") if isinstance(raw_faults, dict) else []
-                evs = []
-                seen_codes: set[str] = set()
-                for item in recs or []:
-                    if not isinstance(item, dict):
-                        continue
-                    code = str(item.get("faultCode") or "").strip()
-                    msg = str(item.get("faultMessage") or "Inverter fault").strip()
-                    key_cm = f"{code}:{msg}"
-                    if key_cm in seen_codes:
-                        continue
-                    seen_codes.add(key_cm)
-                    evs.append({"code": code, "message": msg})
-            except Exception:
-                evs = []
-            _set_cached(fc_key, evs)
-        return job_label, job_day, evs
-
-    for job_label, job_day, evs in _run_in_pool(_fault_day, fault_jobs, 8):
-        if evs:
-            faults_by_plant_day.setdefault(job_label, {})[job_day] = evs
-
-    ref_name = name_by_id.get(reference_id or "") or next(iter(name_by_id.values()), None)
-    raw_logs = list_cleaning_logs()
-    filtered_logs = [
-        {**log, "plantName": name_by_id[log["accountId"]]}
-        for log in raw_logs
-        if log["accountId"] in name_by_id
-    ]
-    # Plants close enough to share a sky (within 2 km). Only these may vouch for, or against, each other.
-    def _near(a_meta: dict[str, Any] | None, b_meta: dict[str, Any] | None) -> bool:
-        try:
-            la1, lo1 = float(a_meta["latitude"]), float(a_meta["longitude"])
-            la2, lo2 = float(b_meta["latitude"]), float(b_meta["longitude"])
-        except (TypeError, KeyError, ValueError):
-            return False
-        dlat, dlon = math.radians(la2 - la1), math.radians(lo2 - lo1)
-        h = math.sin(dlat / 2) ** 2 + math.cos(math.radians(la1)) * math.cos(math.radians(la2)) * math.sin(dlon / 2) ** 2
-        return 2 * 6371.0 * math.asin(math.sqrt(h)) <= NEIGHBOUR_KM
-
-    def _similar_roof(a_meta: dict[str, Any] | None, b_meta: dict[str, Any] | None) -> bool:
-        # A true twin shares the sky AND faces the same way at a similar slope, so a daily total can be compared directly.
-        try:
-            fa, fb = float(a_meta["facingDeg"]), float(b_meta["facingDeg"])
-            ta, tb = float(a_meta.get("tiltDeg") if a_meta.get("tiltDeg") is not None else 15), float(b_meta.get("tiltDeg") if b_meta.get("tiltDeg") is not None else 15)
-        except (TypeError, KeyError, ValueError, AttributeError):
-            return False
-        return abs((fa - fb + 180.0) % 360.0 - 180.0) <= 30.0 and abs(ta - tb) <= 10.0
-
-    sky_by_plant = {
-        a: {b for b, (cfg_b, _) in cfg_by_label.items() if b != a and _near(cfg_a.site_meta, cfg_b.site_meta)}
-        for a, (cfg_a, _) in cfg_by_label.items()
-    }
-    nearby_by_plant = {
-        a: {b for b in near if _similar_roof(cfg_by_label[a][0].site_meta, cfg_by_label[b][0].site_meta)}
-        for a, near in sky_by_plant.items()
-    }
-    return compute_cleaning_analytics(
-        nearby_by_plant=nearby_by_plant,
-        sky_by_plant=sky_by_plant,
-        daily_by_plant=daily_by_plant,
-        plant_capacities=plant_capacities,
-        cleaning_logs=filtered_logs,
-        reference_plant=ref_name,
-        today_date=today_date.isoformat(),
-        max_days=days,
-        plant_weather_map=plant_weather_map,
-        now_ist=now_local,
-        faults_by_plant_day=faults_by_plant_day,
-    )
+    return cleaning_service.get_cleaning_data(account_ids, reference_id, days, refresh)
 
 
 @app.post("/api/cleaning")
 def add_cleaning_entry(payload: CleaningLogPayload) -> dict[str, Any]:
-    acc = get_account_or_404(payload.accountId)
-    if not acc.can_edit:
-        raise HTTPException(status_code=403, detail="Comparison plants are read-only. Only the plant owner can log washes.")
-    today_str = datetime.now(SOLAR_TIMEZONE).date().isoformat()
-    try:
-        parsed_date = datetime.strptime(payload.cleanedDate.strip()[:10], "%Y-%m-%d").date().isoformat()
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Enter a valid cleaning date (YYYY-MM-DD).") from exc
-    if parsed_date > today_str:
-        raise HTTPException(status_code=422, detail="Cleaning date cannot be in the future.")
-    try:
-        created = create_cleaning_log(payload.accountId, parsed_date, payload.note, payload.washTime)
-    except ValueError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    _clear_all_caches()
-    return created
+    return cleaning_service.add_wash(payload.accountId, payload.cleanedDate, payload.note, payload.washTime)
 
 
 @app.delete("/api/cleaning/{log_id}")
 def remove_cleaning_entry(log_id: str) -> dict[str, Any]:
-    if not delete_cleaning_log(log_id):
-        raise HTTPException(status_code=404, detail="Cleaning log entry not found or you do not have edit access.")
-    _clear_all_caches()
-    return {"deleted": True, "id": log_id}
-
-
-def _build_diagnostics_payload(
-    start_date: str | None,
-    end_date: str | None,
-    days: int,
-    reference: str | None,
-    volt_threshold: float,
-    bin_width: float,
-    refresh: bool,
-    account_ids: list[str] | None = None,
-    reference_id: str | None = None,
-) -> dict[str, Any]:
-    begin_dt, end_dt = _resolve_window(start_date, end_date, days)
-    overview = _overview_any_age()
-    acc_list = overview.get("accounts", [])
-    if account_ids:
-        wanted = set(account_ids)
-        acc_list = [a for a in acc_list if a["id"] in wanted]
-        if wanted != {a["id"] for a in acc_list}:
-            raise HTTPException(status_code=422, detail="A selected plant is no longer configured.")
-    names = {}
-    for acc in acc_list:
-        label = acc["name"]
-        while label in names.values():
-            label += f" ({acc['id']})"
-        names[acc["id"]] = label
-    if reference_id and reference_id not in names:
-        raise HTTPException(status_code=422, detail="The reference must be a selected plant.")
-    ref_name = names.get(reference_id) or reference or next(iter(names.values()), "")
-    cache_key = repr(("diagnostics", begin_dt, end_dt.replace(second=0, microsecond=0),
-                      tuple(names), ref_name, volt_threshold, bin_width))
-    cached = _get_cached(cache_key, force_refresh=refresh)
-    if cached is not None:
-        return cached
-
-    begin_ms = int(begin_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
-    end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
-
-    plant_histories: dict[str, list[dict[str, Any]]] = {}
-    plant_meta: dict[str, dict[str, Any]] = {}
-    history_jobs: list[tuple[Any, ...]] = []
-
-    for acc_snap in acc_list:
-        acc_id = acc_snap["id"]
-        acc_name = names[acc_id]
-        dev = next(iter(acc_snap.get("devices", [])), {})
-        sn = dev.get("deviceSN")
-
-        detail = dev.get("detail", {})
-        metric_map = dev.get("metricMap", {})
-        inv_cap = detail.get("capacity") or 0.0
-        dc_cap = acc_snap.get("dcCapacityKwp") or acc_snap.get("totals", {}).get("dcCapacityKwp")
-        plant_meta[acc_name] = {
-            "id": acc_id,
-            "name": acc_name,
-            "dcCapacityKwp": dc_cap,
-            "dcCapacitySource": acc_snap.get("dcCapacitySource"),
-            "arraySpec": acc_snap.get("arraySpec"),
-            "siteMeta": acc_snap.get("siteMeta"),
-            "inverterCapacityKw": inv_cap,
-            "deviceSN": sn,
-            "deviceType": dev.get("deviceType"),
-            "productType": detail.get("productType"),
-            "hardwareVersion": detail.get("hardwareVersion"),
-            "masterVersion": detail.get("masterVersion"),
-            "slaveVersion": detail.get("slaveVersion"),
-            "managerVersion": detail.get("managerVersion"),
-            "afciVersion": detail.get("afciVersion"),
-            "runningState": metric_map.get("runningState", {}).get("value"),
-            "faultCount": metric_map.get("currentFaultCount", {}).get("value"),
-            "batteryFree": dev.get("hasBattery") is False and detail.get("batteryList") == [],
-            "todayGeneration": dev.get("generation", {}).get("today"),
-            "monthGeneration": dev.get("generation", {}).get("month"),
-            "cumulativeGeneration": dev.get("generation", {}).get("cumulative"),
-        }
-
-        if not sn:
-            continue
-        plant_meta[acc_name]["deviceCount"] = len(acc_snap["devices"])
-
-        history_key = repr(("diagnostic-history", acc_id, sn, begin_ms, end_ms // 60_000))
-        history = _get_cached(history_key, force_refresh=refresh)
-        if history is not None:
-            plant_histories[acc_name] = history
-        else:
-            history_jobs.append((acc_id, acc_name, sn, metric_map, history_key))
-
-    # One FoxESS call per plant, run side by side instead of one after another.
-    def _fetch_history(job):
-        job_id, job_name, job_sn, job_metrics, job_key = job
-        try:
-            acc_cfg = get_account_or_404(job_id)
-            data = _history_range(acc_cfg, job_sn, begin_ms, end_ms, list(diagnostic_variables(job_metrics)))
-            _set_cached(job_key, data)
-            return job_name, data, False
-        except Exception:
-            return job_name, [], True
-
-    for job_name, data, failed in _run_in_pool(_fetch_history, history_jobs, 6):
-        plant_histories[job_name] = data
-        if failed:
-            plant_meta[job_name]["historyUnavailable"] = True
-
-    fb_plant, fb_lat, fb_lon, fb_label = _fleet_weather_fallback(acc_list)
-    plant_weather_map: dict[str, dict[str, Any]] = {}
-    unique_specs: dict[tuple[Any, ...], dict[str, Any]] = {}
-    plant_req_keys: dict[str, tuple[Any, ...]] = {}
-    for acc_snap in acc_list:
-        acc_name = names[acc_snap["id"]]
-        prof = resolve_site_profile(acc_snap.get("siteMeta"), acc_snap.get("arraySpec"))
-        lat = prof.get("latitude") if prof.get("latitude") is not None else fb_lat
-        lon = prof.get("longitude") if prof.get("longitude") is not None else fb_lon
-        loc_label = prof.get("locationLabel") or fb_label
-        plant_geo = acc_snap.get("plant") or fb_plant
-        tilt = prof.get("tiltDeg")
-        facing = prof.get("facingDeg")
-        if lat is None and lon is None and not plant_geo:
-            continue
-        spec_key = (round(lat, 4) if lat is not None else None, round(lon, 4) if lon is not None else None, tilt, facing)
-        unique_specs[spec_key] = {
-            "plant": plant_geo,
-            "lat": lat,
-            "lon": lon,
-            "label": loc_label,
-            "tilt": tilt,
-            "facing": facing,
-        }
-        plant_req_keys[acc_name] = spec_key
-
-    fetched_wx: dict[tuple[Any, ...], dict[str, Any] | None] = {}
-    if unique_specs:
-        def _fetch_wx(item: tuple[tuple[Any, ...], dict[str, Any]]) -> tuple[tuple[Any, ...], dict[str, Any] | None]:
-            k, cfg = item
-            try:
-                return k, fetch_hourly_solar_weather(
-                    cfg["plant"],
-                    begin_dt.date(),
-                    end_dt.date(),
-                    latitude=cfg["lat"],
-                    longitude=cfg["lon"],
-                    location_label=cfg["label"],
-                    tilt_deg=cfg["tilt"],
-                    compass_facing_deg=cfg["facing"],
-                )
-            except Exception:
-                return k, None
-
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            for k, wx_res in executor.map(_fetch_wx, unique_specs.items()):
-                fetched_wx[k] = wx_res
-
-    for acc_name, k in plant_req_keys.items():
-        if fetched_wx.get(k):
-            plant_weather_map[acc_name] = fetched_wx[k]  # type: ignore[assignment]
-
-    weather_data = None
-    if fb_lat is not None or fb_plant:
-        try:
-            weather_data = fetch_hourly_solar_weather(
-                fb_plant,
-                begin_dt.date(),
-                end_dt.date(),
-                latitude=fb_lat,
-                longitude=fb_lon,
-                location_label=fb_label,
-            )
-        except Exception:
-            weather_data = None
-    if weather_data is None and plant_weather_map:
-        weather_data = next(iter(plant_weather_map.values()))
-
-    result = compute_diagnostics(
-        plant_histories=plant_histories,
-        plant_meta=plant_meta,
-        reference_plant=ref_name,
-        begin_dt=begin_dt,
-        end_dt=end_dt,
-        volt_threshold=volt_threshold,
-        bin_width=bin_width,
-        weather_data=weather_data,
-        plant_weather_map=plant_weather_map,
-    )
-    return _set_cached(cache_key, result)
+    return cleaning_service.remove_wash(log_id)
 
 
 @app.get("/api/diagnostics")
@@ -1962,7 +1076,7 @@ def get_diagnostics(
     account_ids: list[str] | None = Query(None),
     reference_id: str | None = Query(None),
 ) -> dict[str, Any]:
-    return _build_diagnostics_payload(start_date, end_date, days, reference, volt_threshold, bin_width, refresh, account_ids, reference_id)
+    return diagnostics_service.build_diagnostics_payload(start_date, end_date, days, reference, volt_threshold, bin_width, refresh, account_ids, reference_id)
 
 
 @app.get("/api/export/telemetry.csv")
@@ -1976,7 +1090,7 @@ def export_telemetry_csv(
     account_ids: list[str] | None = Query(None),
     reference_id: str | None = Query(None),
 ) -> Response:
-    diag = _build_diagnostics_payload(start_date, end_date, days, reference, volt_threshold, bin_width, False, account_ids, reference_id)
+    diag = diagnostics_service.build_diagnostics_payload(start_date, end_date, days, reference, volt_threshold, bin_width, False, account_ids, reference_id)
     csv_text = export_timeline_csv(diag)
     return Response(
         content=csv_text,
@@ -1996,7 +1110,7 @@ def export_diagnostics_json(
     account_ids: list[str] | None = Query(None),
     reference_id: str | None = Query(None),
 ) -> JSONResponse:
-    diag = _build_diagnostics_payload(start_date, end_date, days, reference, volt_threshold, bin_width, False, account_ids, reference_id)
+    diag = diagnostics_service.build_diagnostics_payload(start_date, end_date, days, reference, volt_threshold, bin_width, False, account_ids, reference_id)
     return JSONResponse(
         content=diag,
         headers={"Content-Disposition": "attachment; filename=foxess_diagnostics.json"},

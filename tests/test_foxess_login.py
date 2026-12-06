@@ -19,6 +19,7 @@ import uvicorn
 import api_key
 import auth as auth_mod
 import cache as cache_mod
+import cleaning_service
 import overview_service
 import server
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
@@ -367,7 +368,7 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
 
                     with (
                         patch.object(overview_service, "get_overview_data", return_value=fake_overview),
-                        patch.object(server, "_fetch_monthly_daily_kwh", return_value=fake_daily),
+                        patch.object(cleaning_service, "fetch_monthly_daily_kwh", return_value=fake_daily),
                     ):
                         with client.open(f"{base}/api/cleaning?days=10", timeout=10) as cg:
                             cleaning_payload = json.load(cg)
