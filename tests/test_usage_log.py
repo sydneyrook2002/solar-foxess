@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import server
+from routes import system as system_routes
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 import storage
 from analytics import SOLAR_TIMEZONE
@@ -41,7 +42,7 @@ class UsageLogTest(unittest.TestCase):
                 server._record_foxess_event({"op": "get_real_time_data", "plant": "Pugal", "reason": "warmer", "ms": 0, "at": now, "skipped": True})
                 server._record_db_work("user:overview", [12, 640.0, {}], 900.0)
                 server._flush_usage()
-                out = server.get_foxess_usage_report(days=1)
+                out = system_routes.get_foxess_usage_report(days=1)
                 reason = {r["reason"]: r for r in out["byReason"]}["warmer"]
                 self.assertEqual((reason["calls"], reason["skipped"], reason["today"]), (3, 1, 3))
                 db = {r["reason"]: r for r in out["db"]}["user:overview"]
@@ -51,7 +52,7 @@ class UsageLogTest(unittest.TestCase):
                 # a second flush adds to the same rows rather than replacing them
                 server._record_foxess_event({"op": "get_real_time_data", "plant": "Pugal", "reason": "warmer", "ms": 50, "at": now, "skipped": False})
                 server._flush_usage()
-                out = server.get_foxess_usage_report(days=1)
+                out = system_routes.get_foxess_usage_report(days=1)
                 self.assertEqual(out["byReason"][0]["calls"], 4)
             finally:
                 for p in reversed(ps):
@@ -67,7 +68,7 @@ class UsageLogTest(unittest.TestCase):
                 day = datetime.now(SOLAR_TIMEZONE).date().isoformat()
                 server._usage_add((day, "foxess", "Kumar", "user:overview", "get_real_time_data"), n=1000, ms=1)
                 server._flush_usage()
-                out = server.get_foxess_usage_report(days=1)
+                out = system_routes.get_foxess_usage_report(days=1)
                 self.assertTrue(any("Kumar" in w and "69.4%" in w for w in out["warnings"]), out["warnings"])
             finally:
                 for p in reversed(ps):

@@ -1,0 +1,52 @@
+"""Server status: FoxESS and database usage reports, and the health check."""
+
+from __future__ import annotations
+
+from typing import Any
+import logging
+import os
+import time
+
+from fastapi import APIRouter, HTTPException, Query
+from auth import auth_required as _auth_required
+from config import RUNNING_ON_RENDER
+from storage import check_storage
+from storage import get_storage_mode
+from storage import list_stored_accounts
+import usage
+
+router = APIRouter()
+
+
+@router.get("/api/usage")
+def get_foxess_usage_report(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]:
+    """FoxESS calls made by this server, per day, split by why they were made and per plant."""
+    return usage.build_report(days)
+
+
+@router.get("/api/usage/recent")
+def get_recent_foxess_calls(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+    """The newest FoxESS calls and skipped calls of this server process, with who caused each (for debugging)."""
+    from foxess_gateway import recent_calls
+    return {"calls": recent_calls(limit)}
+
+
+@router.get("/api/health")
+def health() -> dict[str, Any]:
+    try:
+        if RUNNING_ON_RENDER and (get_storage_mode() != "postgres" or not os.getenv("SESSION_SECRET", "").strip()):
+            raise RuntimeError("Render requires DATABASE_URL and SESSION_SECRET.")
+        check_storage()
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").error(
+            "Health check failed: %s: %s (storage=%s, render=%s, session_secret_set=%s, database_url_set=%s)",
+            type(exc).__name__, exc, get_storage_mode(), RUNNING_ON_RENDER,
+            bool(os.getenv("SESSION_SECRET", "").strip()), bool(os.getenv("DATABASE_URL", "").strip()),
+        )
+        raise HTTPException(status_code=503, detail="Storage or deployment configuration is unavailable.") from None
+    return {
+        "status": "ok",
+        "timestamp": int(time.time() * 1000),
+        "storageMode": get_storage_mode(),
+        **({} if _auth_required() else {"accountCount": len(list_stored_accounts())}),
+    }

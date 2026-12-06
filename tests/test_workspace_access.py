@@ -22,6 +22,7 @@ import auth as auth_mod
 import cache as cache_mod
 import overview_service
 import server
+from routes import accounts as accounts_routes
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 from collections import OrderedDict
 import foxess_client
@@ -66,7 +67,7 @@ class WorkspaceAccessTest(unittest.TestCase):
                 patch.object(auth_mod, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "_auth_attempts", OrderedDict()),
                 patch.object(cache_mod, "_cache", OrderedDict()),
-                patch.object(server, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
+                patch.object(accounts_routes, "retrieve_or_create_foxess_api_key", side_effect=fake_extract),
                 patch.object(foxess_client.FoxESSClient, "list_devices", autospec=True,
                              side_effect=lambda client: {"data": [] if client.api_key == "empty-key" else [{"deviceSN": "sn-" + client.api_key}]}),
                 patch.object(foxess_client.FoxESSClient, "get_plant_list", return_value={"data": []}),

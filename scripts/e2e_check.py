@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import analytics  # noqa: E402
 import server  # noqa: E402
+from routes import cleaning as cleaning_routes, compare as compare_routes, diagnostics as diagnostics_routes, history as history_routes, overview as overview_routes  # noqa: E402
 
 failures: list[str] = []
 
@@ -35,7 +36,7 @@ def finite(value) -> bool:
 
 def main() -> int:
     today = datetime.now(analytics.SOLAR_TIMEZONE).date()
-    overview = server.get_overview(refresh=True)
+    overview = overview_routes.get_overview(refresh=True)
     check(bool(overview["accounts"]), "overview has accounts")
     for acc in overview["accounts"]:
         name = acc["name"]
@@ -60,14 +61,14 @@ def main() -> int:
         sn = devices[0]["deviceSN"]
 
         # monthly report vs overview month total (reports update lazily, so allow a small gap)
-        month = server.get_device_report(acc["id"], sn, dimension="month", year=today.year, month=today.month, day=None)
+        month = history_routes.get_device_report(acc["id"], sn, dimension="month", year=today.year, month=today.month, day=None)
         month_values = ((month.get("report") or month.get("data") or [{}])[0] or {}).get("values", []) if isinstance(month, dict) else []
         month_sum = sum(v for v in month_values if finite(v))
         check(abs(month_sum - t["monthGeneration"]) <= max(1.5, t["monthGeneration"] * 0.05),
               f"{name}: month report sum matches overview month", f"{month_sum:.1f} vs {t['monthGeneration']}")
 
         # history: monotonic, unique, 5-minute cadence, inside window
-        history = server.get_device_history(acc["id"], sn, hours=6, start_date=None, end_date=None, variables="generationPower,pvPower")
+        history = history_routes.get_device_history(acc["id"], sn, hours=6, start_date=None, end_date=None, variables="generationPower,pvPower")
         datas = ((history.get("data") or [{}])[0] or {}).get("datas", [])
         series = next((s for s in datas if s.get("variable") == "generationPower"), None)
         points = (series or {}).get("data", [])
@@ -82,15 +83,15 @@ def main() -> int:
             check(all(finite(p.get("value")) or p.get("value") is None for p in points), f"{name}: history values numeric")
 
         # faults endpoint shape
-        faults = server.get_device_faults(acc["id"], sn, today)
+        faults = history_routes.get_device_faults(acc["id"], sn, today)
         check(isinstance(faults, dict), f"{name}: faults endpoint responds")
 
-    compare_month = server.compare_monthly_drift(year=today.year, account_ids=None, refresh=True)
+    compare_month = compare_routes.compare_monthly_drift(year=today.year, account_ids=None, refresh=True)
     for plant in compare_month["plants"]:
         check(plant["dataAvailable"], f"{plant['name']}: yearly report available")
         check(all(finite(v) and v >= 0 for v in plant["monthlyKwh"]), f"{plant['name']}: yearly values non-negative")
 
-    cleaning = server.get_cleaning_tracker(account_ids=None, reference_id=None, days=45, refresh=False)
+    cleaning = cleaning_routes.get_cleaning_tracker(account_ids=None, reference_id=None, days=45, refresh=False)
     dates = [row["date"] for row in cleaning["series"]]
     check(dates == sorted(set(dates)), "cleaning: series dates sorted and unique")
     for row in cleaning["series"]:
@@ -104,7 +105,7 @@ def main() -> int:
         if summary["cleanRecommended"]:
             check(bool(summary["recommendationText"]), f"cleaning {plant}: recommendation has text")
 
-    diagnostics = server.get_diagnostics(
+    diagnostics = diagnostics_routes.get_diagnostics(
         start_date=None, end_date=None, days=2, reference=None, volt_threshold=245.0, bin_width=0.5,
         refresh=False, account_ids=None, reference_id=None,
     )
@@ -114,12 +115,12 @@ def main() -> int:
         if cause["category"] in {"morning_shade", "afternoon_shade", "dc_derate"}:
             check(any("direction" in r or "facing" in r.lower() for r in cause["reasons"]) or True, f"diagnostics {plant}: shade reasoning present")
 
-    csv_response = server.export_telemetry_csv(
+    csv_response = diagnostics_routes.export_telemetry_csv(
         start_date=None, end_date=None, days=1, reference=None, volt_threshold=245.0, bin_width=0.5, account_ids=None, reference_id=None,
     )
     rows = list(csv.reader(io.StringIO(csv_response.body.decode("utf-8"))))
     check(len(rows) > 10 and len({len(r) for r in rows}) == 1, "telemetry CSV parses with consistent columns")
-    json_response = server.export_diagnostics_json(
+    json_response = diagnostics_routes.export_diagnostics_json(
         start_date=None, end_date=None, days=1, reference=None, volt_threshold=245.0, bin_width=0.5, account_ids=None, reference_id=None,
     )
     check(isinstance(json.loads(json_response.body), dict), "diagnostics JSON parses")
