@@ -57,7 +57,7 @@ const azimuth = (a, b) => {
 };
 const metres = (a, b) => Math.hypot((a.lat - b.lat) * 111_320, (a.lon - b.lon) * 111_320 * Math.cos((a.lat * Math.PI) / 180));
 
-export default function SiteMap({ latitude, longitude, locationLabel, initialFacing, initialMounting, onApply, onClose }) {
+export default function SiteMap({ latitude, longitude, locationLabel, initialFacing, initialMounting, onApply, onClose, inline = false }) {
   const box = useRef(null);
   const mapRef = useRef(null);
   // The point the link (or the saved pin) named. Moving the arrow away from it makes the arrow's spot the location.
@@ -193,7 +193,7 @@ export default function SiteMap({ latitude, longitude, locationLabel, initialFac
   };
 
   return (
-    <div className="rdm" role="dialog" aria-modal="true" aria-label="Set the plant's location and panel direction on the satellite map">
+    <div className={inline ? 'rdm rdm-inline' : 'rdm'} role={inline ? 'group' : 'dialog'} aria-modal={inline ? undefined : 'true'} aria-label="Set the plant's location and panel direction on the satellite map">
       <div className="rdm-bar">
         <strong>Place the arrow on your panels, then turn the map until their higher edge is at the top</strong>
         <button type="button" className="rdm-x" onClick={onClose} aria-label="Close"><X size={18} /></button>

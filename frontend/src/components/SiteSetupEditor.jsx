@@ -170,6 +170,7 @@ export default function SiteSetupEditor({
         {showRoofMap && (
           <Suspense fallback={null}>
             <SiteMap
+              inline
               latitude={meta.latitude}
               longitude={meta.longitude}
               locationLabel={meta.locationLabel}

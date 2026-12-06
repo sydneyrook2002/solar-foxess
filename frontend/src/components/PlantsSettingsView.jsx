@@ -304,7 +304,7 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
             {owner && <label>New API key (optional)<input type="password" value={editKey} onChange={(e) => setEditKey(e.target.value)} placeholder="Keep current key" autoComplete="off" /></label>}
             {!owner && <p className="pd-foot">These are your own notes about {acc.name}. They are used only for your comparisons and never change the owner's plant.</p>}
           </div>
-          <SiteSetupEditor siteMeta={editSiteMeta} dcCapacityKwp={editDc} detectedStrings={detectedStrings} onChangeMeta={setEditSiteMeta} onChangeDc={setEditDc} defaultMapOpen />
+          <SiteSetupEditor siteMeta={editSiteMeta} dcCapacityKwp={editDc} detectedStrings={detectedStrings} onChangeMeta={setEditSiteMeta} onChangeDc={setEditDc} defaultMapOpen={editSiteMeta?.latitude == null || editSiteMeta?.longitude == null} />
           <div className="pd-actions">
             <button type="button" className="pd-btn primary" onClick={() => handleSaveEdit(acc.id)} disabled={savingPlant}>{savingPlant ? 'Saving…' : 'Save changes'}</button>
             <button type="button" className="pd-btn" onClick={() => setEditingId(null)}>Cancel</button>
