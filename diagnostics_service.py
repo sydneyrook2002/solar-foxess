@@ -19,7 +19,7 @@ from cache import get_cached, run_in_pool, set_cached
 from history_service import history_range
 from overview_service import overview_any_age
 from weather_client import fetch_hourly_solar_weather
-from weather_service import fleet_weather_fallback
+from weather_service import plant_weather_place
 from windows import resolve_window
 
 
@@ -114,19 +114,15 @@ def load_plant_histories(
 
 
 def collect_weather_specs(
-    acc_list: list[dict[str, Any]], names: dict[str, str], fallback: tuple[Any, Any, Any, Any]
+    acc_list: list[dict[str, Any]], names: dict[str, str]
 ) -> tuple[dict[tuple[Any, ...], dict[str, Any]], dict[str, tuple[Any, ...]]]:
     """The distinct places (with tilt and facing) to ask the sunlight service about, and which place each plant uses."""
-    fb_plant, fb_lat, fb_lon, fb_label = fallback
     unique_specs: dict[tuple[Any, ...], dict[str, Any]] = {}
     plant_req_keys: dict[str, tuple[Any, ...]] = {}
     for acc_snap in acc_list:
         acc_name = names[acc_snap["id"]]
         prof = resolve_site_profile(acc_snap.get("siteMeta"), acc_snap.get("arraySpec"))
-        lat = prof.get("latitude") if prof.get("latitude") is not None else fb_lat
-        lon = prof.get("longitude") if prof.get("longitude") is not None else fb_lon
-        loc_label = prof.get("locationLabel") or fb_label
-        plant_geo = acc_snap.get("plant") or fb_plant
+        plant_geo, lat, lon, loc_label = plant_weather_place(prof, acc_snap)
         tilt = prof.get("tiltDeg")
         facing = prof.get("facingDeg")
         if lat is None and lon is None and not plant_geo:
@@ -160,18 +156,9 @@ def fetch_weather_specs(unique_specs: dict[tuple[Any, ...], dict[str, Any]], beg
     return fetched_wx
 
 
-def pick_fallback_weather(fallback: tuple[Any, Any, Any, Any], begin_dt: datetime, end_dt: datetime, plant_weather_map: dict[str, dict[str, Any]]):
-    """One sunlight record to use for anything without its own: the fleet fallback if there is one, else the first plant's."""
-    fb_plant, fb_lat, fb_lon, fb_label = fallback
-    weather_data = None
-    if fb_lat is not None or fb_plant:
-        try:
-            weather_data = fetch_hourly_solar_weather(fb_plant, begin_dt.date(), end_dt.date(), latitude=fb_lat, longitude=fb_lon, location_label=fb_label)
-        except Exception:
-            weather_data = None
-    if weather_data is None and plant_weather_map:
-        weather_data = next(iter(plant_weather_map.values()))
-    return weather_data
+def pick_fallback_weather(plant_weather_map: dict[str, dict[str, Any]]):
+    """One sunlight record to use for anything without its own: the first plant's, if any plant has one."""
+    return next(iter(plant_weather_map.values()), None)
 
 
 def build_diagnostics_payload(
@@ -196,11 +183,10 @@ def build_diagnostics_payload(
     end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
     plant_histories, plant_meta = load_plant_histories(acc_list, names, begin_ms, end_ms, refresh)
 
-    fallback = fleet_weather_fallback(acc_list)
-    unique_specs, plant_req_keys = collect_weather_specs(acc_list, names, fallback)
+    unique_specs, plant_req_keys = collect_weather_specs(acc_list, names)
     fetched_wx = fetch_weather_specs(unique_specs, begin_dt, end_dt)
     plant_weather_map: dict[str, dict[str, Any]] = {name: fetched_wx[k] for name, k in plant_req_keys.items() if fetched_wx.get(k)}
-    weather_data = pick_fallback_weather(fallback, begin_dt, end_dt, plant_weather_map)
+    weather_data = pick_fallback_weather(plant_weather_map)
 
     result = compute_diagnostics(
         plant_histories=plant_histories,

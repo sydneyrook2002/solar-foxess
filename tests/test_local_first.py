@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import local_first
 import storage
+from storage import engine
 
 
 class _FakeCursor:
@@ -56,18 +57,18 @@ class LocalFirstTest(unittest.TestCase):
         self.neon_path = root / "neon.db"
         self.local_path = root / "local.db"
         # Build the "Neon" schema by initialising plain SQLite at its path.
-        with patch.dict(os.environ, {}, clear=True), patch.object(storage, "SQLITE_PATH", self.neon_path), \
-                patch.object(storage, "DATA_DIR", root), patch.object(storage, "_schema_ready", False), patch.object(storage, "load_project_env"):
+        with patch.dict(os.environ, {}, clear=True), patch.object(engine, "SQLITE_PATH", self.neon_path), \
+                patch.object(engine, "DATA_DIR", root), patch.object(engine, "_schema_ready", False), patch.object(engine, "load_project_env"):
             storage.init_storage()
         self.patches = [
             patch.dict(os.environ, {"DATABASE_URL": "postgresql://fake/db"}, clear=True),
-            patch.object(storage, "SQLITE_PATH", self.local_path),
-            patch.object(storage, "DATA_DIR", root),
-            patch.object(storage, "_schema_ready", False),
-            patch.object(storage, "_outbox_ready", set()),
-            patch.object(storage, "load_project_env"),
-            patch.object(storage, "psycopg", object()),
-            patch.object(storage, "_open_postgres", lambda: FakeNeon(str(self.neon_path))),
+            patch.object(engine, "SQLITE_PATH", self.local_path),
+            patch.object(engine, "DATA_DIR", root),
+            patch.object(engine, "_schema_ready", False),
+            patch.object(engine, "_outbox_ready", set()),
+            patch.object(engine, "load_project_env"),
+            patch.object(engine, "psycopg", object()),
+            patch.object(engine, "_open_postgres", lambda: FakeNeon(str(self.neon_path))),
             patch.object(local_first, "start"),  # the tests drive flush and hydrate themselves
         ]
         for p in self.patches:
@@ -118,15 +119,15 @@ class LocalFirstTest(unittest.TestCase):
         local_first.flush()
         # New deploy: empty local file.
         self.local_path.unlink()
-        storage._outbox_ready.clear()
-        storage._schema_ready = False
+        engine._outbox_ready.clear()
+        engine._schema_ready = False
         storage.init_storage()
         self.assertIsNone(storage.get_weather_cache("keep"))
         self.assertTrue(local_first.hydrate())
         self.assertEqual(storage.get_weather_cache("keep")[0], {"v": 1})
         # A write that has not been sent yet must survive a pull attempt while Neon is down.
         storage.put_weather_cache("unsent", {"v": 2})
-        with patch.object(storage, "_open_postgres", side_effect=RuntimeError("neon down")):
+        with patch.object(engine, "_open_postgres", side_effect=RuntimeError("neon down")):
             self.assertFalse(local_first.hydrate())
         self.assertEqual(storage.get_weather_cache("unsent")[0], {"v": 2})
         self.assertGreater(local_first.pending_count(), 0)
@@ -134,7 +135,7 @@ class LocalFirstTest(unittest.TestCase):
         self.assertEqual(local_first.pending_count(), 0)
 
     def test_neon_down_keeps_writes_queued_and_reads_working(self):
-        with patch.object(storage, "_open_postgres", side_effect=RuntimeError("neon down")):
+        with patch.object(engine, "_open_postgres", side_effect=RuntimeError("neon down")):
             storage.put_weather_cache("q", {"v": 3})
             self.assertEqual(local_first.flush(), 0)
             self.assertIn("neon down", local_first.status()["last_error"])

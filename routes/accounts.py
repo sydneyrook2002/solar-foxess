@@ -26,7 +26,7 @@ from storage import delete_or_unlink_stored_account
 from storage import resolve_community_suggestion
 from storage import update_account_primary_sn
 from storage import update_stored_account
-from weather_client import resolve_location_query
+from weather_places import resolve_location_query
 
 router = APIRouter()
 

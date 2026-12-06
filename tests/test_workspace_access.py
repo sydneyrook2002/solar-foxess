@@ -27,6 +27,7 @@ __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .en
 from collections import OrderedDict
 import foxess_client
 import storage
+from storage import engine
 
 
 USERS = {"owner@site.test": "owner-pass", "member@site.test": "member-pass"}
@@ -59,10 +60,10 @@ class WorkspaceAccessTest(unittest.TestCase):
                     INSERT INTO settings VALUES ('tariff_per_kwh', '9');
                 """)
             with (
-                patch.object(storage, "SQLITE_PATH", database),
-                patch.object(storage, "DATA_DIR", Path(root)),
-                patch.object(storage, "_schema_ready", False),
-                patch.object(storage, "load_project_env"),
+                patch.object(engine, "SQLITE_PATH", database),
+                patch.object(engine, "DATA_DIR", Path(root)),
+                patch.object(engine, "_schema_ready", False),
+                patch.object(engine, "load_project_env"),
                 patch.object(server, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "_auth_attempts", OrderedDict()),

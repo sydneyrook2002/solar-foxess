@@ -16,7 +16,7 @@ from analytics import SOLAR_TIMEZONE
 from foxess_client import drain_pending_calls
 from foxess_gateway import add_call_listener
 from storage import add_foxess_usage, add_usage_log, get_foxess_usage, get_usage_log
-from weather_client import drain_weather_calls
+from weather_http import drain_weather_calls
 
 # FoxESS calls and database work are added up in memory by (day, source, plant, reason, detail) and written once a minute.
 FOXESS_DAILY_LIMIT = 1440  # FoxESS allows this many calls per interface per API key per day

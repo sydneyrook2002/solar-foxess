@@ -27,6 +27,7 @@ __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .en
 from collections import OrderedDict
 import foxess_client
 import storage
+from storage import engine
 
 
 class _FakeResponse:
@@ -154,10 +155,10 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True):
             db_path = Path(root) / "solar.db"
             with (
-                patch.object(storage, "SQLITE_PATH", db_path),
-                patch.object(storage, "DATA_DIR", Path(root)),
-                patch.object(storage, "_schema_ready", False),
-                patch.object(storage, "load_project_env"),
+                patch.object(engine, "SQLITE_PATH", db_path),
+                patch.object(engine, "DATA_DIR", Path(root)),
+                patch.object(engine, "_schema_ready", False),
+                patch.object(engine, "load_project_env"),
                 patch.object(server, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "RUNNING_ON_RENDER", False),
                 patch.object(cache_mod, "_cache", OrderedDict()),
@@ -256,10 +257,10 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                 }
 
             with (
-                patch.object(storage, "SQLITE_PATH", db_path),
-                patch.object(storage, "DATA_DIR", Path(root)),
-                patch.object(storage, "_schema_ready", False),
-                patch.object(storage, "load_project_env"),
+                patch.object(engine, "SQLITE_PATH", db_path),
+                patch.object(engine, "DATA_DIR", Path(root)),
+                patch.object(engine, "_schema_ready", False),
+                patch.object(engine, "load_project_env"),
                 patch.object(server, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "_auth_attempts", OrderedDict()),
@@ -545,10 +546,10 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
                 return {"data": []}
 
             with (
-                patch.object(storage, "SQLITE_PATH", db_path),
-                patch.object(storage, "DATA_DIR", Path(root)),
-                patch.object(storage, "_schema_ready", False),
-                patch.object(storage, "load_project_env"),
+                patch.object(engine, "SQLITE_PATH", db_path),
+                patch.object(engine, "DATA_DIR", Path(root)),
+                patch.object(engine, "_schema_ready", False),
+                patch.object(engine, "load_project_env"),
                 patch.object(server, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "RUNNING_ON_RENDER", False),
                 patch.object(auth_mod, "_auth_attempts", OrderedDict()),

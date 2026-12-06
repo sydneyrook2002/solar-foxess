@@ -7,16 +7,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 import storage
+from storage import engine
 
 
 class ViewerOverrideTest(unittest.TestCase):
     def test_override_is_private_to_the_viewer(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True):
             with (
-                patch.object(storage, "SQLITE_PATH", Path(root) / "t.db"),
-                patch.object(storage, "DATA_DIR", Path(root)),
-                patch.object(storage, "_schema_ready", False),
-                patch.object(storage, "load_project_env"),
+                patch.object(engine, "SQLITE_PATH", Path(root) / "t.db"),
+                patch.object(engine, "DATA_DIR", Path(root)),
+                patch.object(engine, "_schema_ready", False),
+                patch.object(engine, "load_project_env"),
             ):
                 storage.init_storage()
                 conn = storage._connect()
@@ -64,10 +65,10 @@ class SharedDetailsTest(unittest.TestCase):
     def _ctx(self, root):
         return (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(storage, "SQLITE_PATH", Path(root) / "t.db"),
-            patch.object(storage, "DATA_DIR", Path(root)),
-            patch.object(storage, "_schema_ready", False),
-            patch.object(storage, "load_project_env"),
+            patch.object(engine, "SQLITE_PATH", Path(root) / "t.db"),
+            patch.object(engine, "DATA_DIR", Path(root)),
+            patch.object(engine, "_schema_ready", False),
+            patch.object(engine, "load_project_env"),
         )
 
     def _as(self, ws, fn):

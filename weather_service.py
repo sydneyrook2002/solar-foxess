@@ -22,12 +22,12 @@ from weather_client import fetch_hourly_solar_weather, get_last_weather_error
 from windows import resolve_window
 
 
-def fleet_weather_fallback(acc_list: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, float | None, float | None, str | None]:
-    """Plants are in different places, so a plant without its own location gets no sunlight data.
+def plant_weather_place(profile: dict[str, Any], acc_snap: dict[str, Any]) -> tuple[dict[str, Any] | None, float | None, float | None, str | None]:
+    """Where to ask for a plant's sunlight: (plant record, latitude, longitude, label), all from the plant itself.
 
-    It used to borrow the first pinned plant's coordinates, which gave other plants the wrong sky.
+    Plants are in different places, so a plant without its own pinned location gets no sunlight data rather than another plant's sky.
     """
-    return None, None, None, None
+    return acc_snap.get("plant"), profile.get("latitude"), profile.get("longitude"), profile.get("locationLabel")
 
 
 def latest_wash_before(account_id: str, cutoff: date) -> date | None:
@@ -115,11 +115,7 @@ def account_weather_compute(account_id: str, hours: int, start_date: str | None,
         return cached
 
     profile = resolve_site_profile(acc.site_meta, acc.array_spec)
-    fb_plant, fb_lat, fb_lon, fb_label = fleet_weather_fallback(acc_list)
-    lat = profile.get("latitude") if profile.get("latitude") is not None else fb_lat
-    lon = profile.get("longitude") if profile.get("longitude") is not None else fb_lon
-    loc_label = profile.get("locationLabel") or fb_label
-    plant_geo = acc_snap.get("plant") or fb_plant
+    plant_geo, lat, lon, loc_label = plant_weather_place(profile, acc_snap)
 
     weather_data = None
     wx_err = None

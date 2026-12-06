@@ -1,7 +1,8 @@
 """Readings and reports from FoxESS, read from the database first.
 
 A finished day (see sun.solar_day_final) is fetched from FoxESS once, saved, and never fetched again; today is fetched live and shared for
-a few minutes. Every function here follows the same order: memory, then database, then FoxESS (through foxess_gateway, labelled with why).
+a few minutes. Every function here follows the same order: memory, then database, then FoxESS (through foxess_gateway, labelled with why). `copy_is_good` and
+`stored_copy` are the one rule for whether a saved copy is still good.
 No routes. The route handlers in server.py call these.
 """
 
@@ -29,6 +30,21 @@ def fetch_purpose(finished: bool):
         yield
 
 
+def copy_is_good(hit: tuple[Any, int] | None, final_at: float, fresh_for: float = 0) -> bool:
+    """The one rule for a saved copy (payload, saved_at): good if it was saved after the thing stopped changing (final_at),
+    or, for something still running, saved less than fresh_for seconds ago."""
+    return bool(hit) and (hit[1] >= final_at or time.time() - hit[1] < fresh_for)
+
+
+def stored_copy(sn: str, store_key: str, name: str, final_at: float, fresh_for: float = 0, prefetched: dict[str, Any] | None = None) -> Any | None:
+    """Database first: the saved payload for (sn, store_key, name) if it is still good, else None (the caller then asks FoxESS and saves).
+    With nothing fresh allowed and the thing not finished yet, no copy can be good, so the database is not even asked."""
+    if prefetched is None and fresh_for <= 0 and time.time() < final_at:
+        return None
+    hit = (prefetched if prefetched is not None else get_history_day(sn, store_key, [name])).get(name)
+    return hit[0] if copy_is_good(hit, final_at, fresh_for) else None
+
+
 def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """variable -> series for one solar day. A finished day is read from the database; only what it lacks is fetched
     from FoxESS (and kept). Today is always fetched live, since it is still changing."""
@@ -51,7 +67,7 @@ def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: lis
     for v in variables:
         hit = stored.get(v)
         # Kept only if fetched after the day's data stopped changing; otherwise fetch it once more and keep that.
-        if hit and hit[1] >= final_ts:
+        if copy_is_good(hit, final_ts):
             out[v] = hit[0]
         else:
             missing.append(v)
@@ -103,12 +119,12 @@ def report_raw(acc: StoredAccount, sn: str, dimension: str, year: int, month: in
     """An energy report (day, month or year). A finished period is read from the database for good; the running one briefly."""
     store_key = f"rep:{dimension}:{year}-{month or 0}-{day or 0}"
     var = ",".join(variables or ["default"])
-    hit = get_history_day(sn, store_key, [var]).get(var)
     night = not is_daytime()
     running_fresh = 6 * 3600 if night else (CACHE_TTL_SECONDS if dimension == "day" else 900)  # after dark nothing changes
     final = solar_day_final(f"{year:04d}-{month or 1:02d}-{day or 1:02d}") if dimension == "day" else period_end(dimension, year, month, day) + 3600
-    if hit and (hit[1] >= final or time.time() - hit[1] < running_fresh):
-        return hit[0]["res"]
+    saved = stored_copy(sn, store_key, var, final, running_fresh)
+    if saved is not None:
+        return saved["res"]
     client = foxess(acc)
     with fetch_purpose(time.time() >= final):
         res = client.get_report(sn=sn, dimension=dimension, year=year, month=month, day=day, variables=variables)
@@ -120,9 +136,9 @@ def fault_history_raw(acc: StoredAccount, sn: str, day_iso: str) -> Any:
     """Fault records for one day. A finished day is read from the database for good; today is always live."""
     final_ts = solar_day_final(day_iso)
     finished = time.time() >= final_ts
-    hit = get_history_day(sn, day_iso, ["faults"]).get("faults") if finished else None
-    if hit and hit[1] >= final_ts:
-        return hit[0]["raw"]
+    saved = stored_copy(sn, day_iso, "faults", final_ts)
+    if saved is not None:
+        return saved["raw"]
     with fetch_purpose(finished):
         raw = foxess(acc).get_fault_history(sn, day_iso)
     if finished:
@@ -138,11 +154,10 @@ def fetch_monthly_daily_kwh(acc_cfg: StoredAccount, sn: str, year: int, month: i
     # A finished month is read from the database for good; the running month is kept for half an hour.
     store_key = f"report:{year:04d}-{month:02d}"
     if not refresh:
-        hit = (stored if stored is not None else get_history_day(sn, store_key, ["generation"])).get("generation")
-        if hit:
-            month_end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=SOLAR_TIMEZONE).timestamp()
-            if hit[1] >= month_end + 86_400 or time.time() - hit[1] < 1800:
-                return set_cached(cache_key, hit[0]["days"])
+        month_end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=SOLAR_TIMEZONE).timestamp()
+        saved = stored_copy(sn, store_key, "generation", month_end + 86_400, 1800, prefetched=stored)
+        if saved is not None:
+            return set_cached(cache_key, saved["days"])
     client = foxess(acc_cfg)
     daily_map: dict[str, float] = {}
     try:

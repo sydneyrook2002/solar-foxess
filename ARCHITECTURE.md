@@ -12,8 +12,9 @@ solar_model/       the solar model: pure functions (no database, no FoxESS, no H
 diagnostics/       side-by-side diagnostics statistics: pure functions
 cache.py           memory cache, stale-while-revalidate, the activity-gated warmer
 foxess_gateway.py  the one door to FoxESS (log, count, policy)      foxess_client.py  signing, rate limit, endpoints
-weather_client.py  Open-Meteo / NASA fetching, backoff, day cache
-storage.py         database access; local_first.py  SQLite primary, background sync to Neon
+weather_client.py  hourly sunlight from Open-Meteo: day cache, back-off    weather_http.py   every weather request + its log
+weather_places.py  place to coordinates                                    weather_satellite.py  NASA POWER / model checks
+storage/           database access, one module per job (below); local_first.py  SQLite primary, background sync to Neon
 accounts_store.py, auth.py, usage.py, sun.py, windows.py, config.py   small shared helpers
 server.py          builds `app`: middleware, CORS, routers, hooks, SPA mount (kept last)
 analytics.py       facade re-exporting solar_model/ and diagnostics/ under the old import path
@@ -32,7 +33,8 @@ analytics.py       facade re-exporting solar_model/ and diagnostics/ under the o
 | when FoxESS may be called | `foxess_gateway.py` (`allow_live`) and `history_service.py` (finished days) |
 | cache lifetimes, the warmer | `cache.py`, `config.py` |
 | sign-in, sessions, vault | `auth.py`, `routes/auth.py` |
-| what is stored, schema | `storage.py` |
+| what is stored, schema | `storage/` (`engine` connection, `schema`, `accounts`, `settings`, `cache_store`, `usage_store`, ...) |
+| whether a saved copy of FoxESS data is still good | `history_service.copy_is_good` / `stored_copy` |
 
 ## FoxESS calls: one door, with a reason
 
@@ -68,12 +70,16 @@ The warmer refreshes registered `swr` entries only while someone has used the ap
 .\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-- Importing `server` loads `.env` (the real database), so test modules pop `DATABASE_URL` and use a temporary SQLite file for anything that writes.
+- Importing `server` loads `.env` (the real database), so test modules pop `DATABASE_URL` and run against a temporary SQLite file for anything that can save (the warmer and usage counters save too).
+- Connection state is read in `storage.engine`, so patch it there: `patch.object(engine, "SQLITE_PATH", ...)`, `DATA_DIR`, `_schema_ready`, `load_project_env`, `_open_postgres`, `_outbox_ready`.
 - Patch a name in the module that owns it (`cache`, `sun`, `auth`, `history_service`, `overview_service`, `cleaning_service`, `routes.accounts`), not in `server`.
-- `weather_client` globals (`_http_get_json`, `_backoff_until`, `_wx_cache`, `_day_cache_put_many`) are patched by name; keep them where `fetch_hourly_solar_weather` reads them.
+- Weather requests go through `weather_http.get_json`; patch that. Backoff and the memory cache (`_backoff_until`, `_wx_cache`) live in `weather_client`.
+- A quick check that no test touches the real file: note `data/solar.db`'s modified time, run the suite, compare.
+
+## Saved copies: one rule
+
+`history_service.copy_is_good(hit, final_at, fresh_for)` decides whether a saved copy may stand in for a FoxESS call: saved after the thing stopped changing, or (for something still running) saved less than `fresh_for` seconds ago. `stored_copy` is the database-first read built on it, and skips the database when nothing can be good yet. Day readings, reports, fault history and monthly kWh all use it.
 
 ## Known open items
 
-- `weather_client.py` and `storage.py` are still single large modules (their globals are patched by name in tests).
-- The four history read paths each have their own freshness rule; a shared `db_first` helper is not written yet.
-- `weather_service.fleet_weather_fallback` deliberately returns no fallback location: plants are in different places, so a plant without its own pinned location gets no sunlight data rather than the wrong sky.
+- None structural. Possible later work: the sunlight model improvements (measured fleet reference instead of the fixed `EXPECTED_PR_FACTOR`, sky-index and temperature correction), which live in `solar_model/`.

@@ -22,7 +22,8 @@ from history_service import fetch_monthly_daily_kwh, history_day_series
 from overview_service import overview_any_age
 from storage import StoredAccount, get_history_days
 from sun import solar_day_final
-from weather_client import fetch_hourly_solar_weather, fetch_model_daily_ghi, fetch_nasa_daily_ghi
+from weather_client import fetch_hourly_solar_weather
+from weather_satellite import fetch_model_daily_ghi, fetch_nasa_daily_ghi
 
 
 _BENCH_DAY_CACHE: dict[tuple[str, str, str], list[tuple[int, float]]] = {}

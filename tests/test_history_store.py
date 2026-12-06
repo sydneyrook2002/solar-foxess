@@ -14,6 +14,7 @@ import history_service
 import server
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 import storage
+from storage import engine
 from analytics import SOLAR_TIMEZONE
 
 
@@ -25,10 +26,10 @@ class HistoryStoreTest(unittest.TestCase):
     def _env(self, root):
         return (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(storage, "SQLITE_PATH", Path(root) / "t.db"),
-            patch.object(storage, "DATA_DIR", Path(root)),
-            patch.object(storage, "_schema_ready", False),
-            patch.object(storage, "load_project_env"),
+            patch.object(engine, "SQLITE_PATH", Path(root) / "t.db"),
+            patch.object(engine, "DATA_DIR", Path(root)),
+            patch.object(engine, "_schema_ready", False),
+            patch.object(engine, "load_project_env"),
         )
 
     def test_store_round_trips_and_keeps_empty_series(self):
@@ -161,3 +162,28 @@ class HistoryStoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SavedCopyRule(unittest.TestCase):
+    """history_service.copy_is_good / stored_copy: the one rule for whether a saved copy may be used instead of asking FoxESS."""
+
+    def test_copy_saved_after_the_thing_finished_is_good_forever(self):
+        import history_service as hs
+        import time as _t
+        self.assertTrue(hs.copy_is_good(({"x": 1}, int(_t.time()) - 10_000), final_at=_t.time() - 50_000))
+
+    def test_copy_saved_before_it_finished_is_refused_unless_fresh(self):
+        import history_service as hs
+        import time as _t
+        saved = ({"x": 1}, int(_t.time()) - 600)
+        self.assertFalse(hs.copy_is_good(saved, final_at=_t.time() + 3600))
+        self.assertTrue(hs.copy_is_good(saved, final_at=_t.time() + 3600, fresh_for=900))
+        self.assertFalse(hs.copy_is_good(saved, final_at=_t.time() + 3600, fresh_for=300))
+        self.assertFalse(hs.copy_is_good(None, final_at=0, fresh_for=900))
+
+    def test_unfinished_thing_with_no_fresh_window_does_not_even_ask_the_database(self):
+        import history_service as hs
+        import time as _t
+        from unittest.mock import patch
+        with patch.object(hs, "get_history_day", side_effect=AssertionError("must not query")):
+            self.assertIsNone(hs.stored_copy("SN", "k", "faults", final_at=_t.time() + 3600))

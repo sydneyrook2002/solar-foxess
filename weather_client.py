@@ -1,189 +1,39 @@
-"""Free, zero-key solar irradiance & weather fetcher backed by Open-Meteo."""
+"""Hourly sunlight and weather for a plant, from Open-Meteo, with a per-day database cache and a back-off after rate limits.
+
+The pieces around it: weather_http (requests and their log), weather_places (place to coordinates), weather_satellite (NASA POWER and model checks).
+"""
 
 from __future__ import annotations
 
-import json
-import re
 import time
 import urllib.error
-import urllib.parse
-import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from threading import Lock
 from typing import Any
+import weather_http
+from weather_places import geocode_plant_location
 
 SOLAR_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 
-_GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 _FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+
 _ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+
 _SATELLITE_URL = "https://satellite-api.open-meteo.com/v1/archive"
 
-_geo_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _wx_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+
 _lock = Lock()
+
 _last_wx_error: str | None = None
+
 _backoff_until: float = 0.0
 
-GEO_TTL_SECONDS = 30 * 24 * 3600
 WEATHER_TTL_SECONDS = 30 * 60
 
 
 def get_last_weather_error() -> str | None:
     return _last_wx_error
-
-
-_WX_CALLS: list[tuple[float, str, str]] = []
-_WX_CALLS_LOCK = Lock()
-
-
-def drain_weather_calls() -> list[tuple[float, str, str]]:
-    """Requests sent to the weather providers since the last call: (time, endpoint, provider)."""
-    with _WX_CALLS_LOCK:
-        out = list(_WX_CALLS)
-        _WX_CALLS.clear()
-    return out
-
-
-def _http_get_json(base_url: str, params: dict[str, Any], timeout: float = 9.0) -> dict[str, Any]:
-    host = urllib.parse.urlparse(base_url)
-    with _WX_CALLS_LOCK:
-        _WX_CALLS.append((time.time(), host.path.strip("/").split("/")[-1] or host.netloc, "NASA POWER" if "nasa" in host.netloc else "Open-Meteo"))
-        del _WX_CALLS[:-2000]
-    url = f"{base_url}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; FoxESS-Solar-Monitor/1.1)",
-            "Accept": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def _extract_location_candidates(plant: dict[str, Any] | None) -> list[str]:
-    """Build ordered city/locality search queries from FoxESS plant metadata."""
-    if not isinstance(plant, dict):
-        return []
-    candidates: list[str] = []
-    city = str(plant.get("city") or "").strip()
-    address = str(plant.get("address") or "").strip()
-    if city:
-        candidates.append(city)
-    # Extract larger town/city tokens from Indian/regional street addresses (e.g., '... Salem 30, ... Tamil Nadu ...')
-    for part in [p.strip() for p in address.replace("+", " ").split(",") if p.strip()]:
-        cleaned = " ".join(w for w in part.split() if not w.isdigit())
-        if len(cleaned) >= 3 and cleaned not in candidates and not any(ch.isdigit() for ch in cleaned):
-            candidates.append(cleaned)
-    return candidates
-
-
-def geocode_plant_location(plant: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Resolve plant city/address to coordinates via Open-Meteo Geocoding."""
-    candidates = _extract_location_candidates(plant)
-    country_code = str((plant or {}).get("country") or "").strip().upper()
-    if len(country_code) != 2:
-        country_code = ""
-    if not candidates:
-        return None
-
-    cache_key = f"{country_code}|{'|'.join(candidates[:4])}"
-    now = time.monotonic()
-    with _lock:
-        hit = _geo_cache.get(cache_key)
-        if hit and now - hit[0] < GEO_TTL_SECONDS:
-            return hit[1]
-
-    resolved: dict[str, Any] | None = None
-    for query in candidates[:4]:
-        try:
-            params: dict[str, Any] = {"name": query, "count": 5, "language": "en", "format": "json"}
-            if country_code:
-                params["countryCode"] = country_code
-            data = _http_get_json(_GEO_URL, params, timeout=5.0)
-            results = data.get("results") or []
-            if results:
-                top = results[0]
-                resolved = {
-                    "name": top.get("name") or query,
-                    "admin1": top.get("admin1"),
-                    "country": top.get("country") or country_code,
-                    "latitude": float(top["latitude"]),
-                    "longitude": float(top["longitude"]),
-                }
-                break
-        except Exception:
-            continue
-
-    with _lock:
-        _geo_cache[cache_key] = (now, resolved)
-    return resolved
-
-
-_MAPS_HOSTS = {"maps.app.goo.gl", "goo.gl", "www.google.com", "google.com", "maps.google.com"}
-_LAT_LON_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$")
-
-
-def _extract_coords_from_maps_url(url: str) -> tuple[float, float] | None:
-    """Extract (lat, lon) from Google Maps URL path or query parameters."""
-    for pat in (
-        r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)",
-        r"@(-?\d+\.\d+),(-?\d+\.\d+)",
-        r"[?&](?:q|ll|destination|center)=(-?\d+\.\d+),(-?\d+\.\d+)",
-    ):
-        m = re.search(pat, url)
-        if m:
-            lat, lon = float(m.group(1)), float(m.group(2))
-            if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
-                return round(lat, 6), round(lon, 6)
-    return None
-
-
-def resolve_location_query(query: str) -> dict[str, Any] | None:
-    """Resolve coordinates, a Google Maps share link, or a city/town query to {latitude, longitude, label}."""
-    text = str(query or "").strip()
-    if not text:
-        return None
-
-    m = _LAT_LON_RE.match(text)
-    if m:
-        lat, lon = float(m.group(1)), float(m.group(2))
-        if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
-            return {"latitude": round(lat, 6), "longitude": round(lon, 6), "label": f"Pinned ({lat:.4f}, {lon:.4f})"}
-
-    parsed_url = urllib.parse.urlparse(text)
-    if parsed_url.scheme in ("http", "https") and parsed_url.netloc.lower() in _MAPS_HOSTS:
-        coords = _extract_coords_from_maps_url(text)
-        if not coords:
-            try:
-                req = urllib.request.Request(text, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=8.0) as resp:
-                    final_url = resp.geturl()
-                final_parsed = urllib.parse.urlparse(final_url)
-                if final_parsed.netloc.lower() in _MAPS_HOSTS or final_parsed.netloc.lower().endswith(".google.com"):
-                    coords = _extract_coords_from_maps_url(final_url)
-            except Exception:
-                coords = None
-        if coords:
-            lat, lon = coords
-            return {"latitude": lat, "longitude": lon, "label": f"Pinned ({lat:.4f}, {lon:.4f})"}
-        return None
-
-    try:
-        data = _http_get_json(_GEO_URL, {"name": text, "count": 5, "language": "en", "format": "json"}, timeout=5.0)
-        results = data.get("results") or []
-        if results:
-            top = results[0]
-            label = ", ".join(p for p in (top.get("name"), top.get("admin1")) if p) or text
-            return {
-                "latitude": round(float(top["latitude"]), 6),
-                "longitude": round(float(top["longitude"]), 6),
-                "label": label,
-            }
-    except Exception:
-        pass
-    return None
 
 
 def compass_to_open_meteo_azimuth(compass_deg: float) -> float:
@@ -415,7 +265,7 @@ def fetch_hourly_solar_weather(
 
     for req_params, req_tilted in attempts:
         try:
-            raw = _http_get_json(endpoint, req_params, timeout=9.0)
+            raw = weather_http.get_json(endpoint, req_params, timeout=9.0)
             hourly = raw.get("hourly") or {}
             times = hourly.get("time") or []
             ghi = hourly.get("shortwave_radiation") or []
@@ -480,7 +330,7 @@ def fetch_hourly_solar_weather(
                         if req_tilted:
                             sat_params["tilt"] = tilt_val
                             sat_params["azimuth"] = om_az
-                        sat_raw = _http_get_json(_SATELLITE_URL, sat_params, timeout=9.0)
+                        sat_raw = weather_http.get_json(_SATELLITE_URL, sat_params, timeout=9.0)
                         sat_h = sat_raw.get("hourly") or {}
                         sat_times = sat_h.get("time") or []
                         sat_ghi = sat_h.get("shortwave_radiation") or []
@@ -555,70 +405,3 @@ def fetch_hourly_solar_weather(
     if stored:
         return {**stored[0], "stale": True, "asOf": stored[1]}
     return _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True)
-
-
-_NASA_URL = "https://power.larc.nasa.gov/api/temporal/daily/point"
-_nasa_cache: dict[str, tuple[float, dict[str, float]]] = {}
-
-
-def fetch_nasa_daily_ghi(latitude: float, longitude: float, begin_date: date, end_date: date) -> dict[str, float]:
-    """Daily horizontal sunlight (kWh/m2) from NASA POWER, a free satellite-derived series. Lags the present by a few days.
-
-    Returns {YYYY-MM-DD: kWh/m2}; days NASA has not published yet (value -999) are left out.
-    """
-    key = f"{latitude:.2f},{longitude:.2f}:{begin_date}:{end_date}"
-    now = time.monotonic()
-    with _lock:
-        hit = _nasa_cache.get(key)
-        if hit and now - hit[0] < 6 * 3600:
-            return hit[1]
-    params = {
-        "parameters": "ALLSKY_SFC_SW_DWN", "community": "RE", "format": "JSON",
-        "latitude": f"{latitude:.3f}", "longitude": f"{longitude:.3f}",
-        "start": begin_date.strftime("%Y%m%d"), "end": end_date.strftime("%Y%m%d"),
-    }
-    data = _http_get_json(_NASA_URL, params, timeout=15.0)
-    raw = (((data or {}).get("properties") or {}).get("parameter") or {}).get("ALLSKY_SFC_SW_DWN") or {}
-    out: dict[str, float] = {}
-    for k, v in raw.items():
-        try:
-            if v is not None and float(v) >= 0 and len(k) == 8:
-                out[f"{k[:4]}-{k[4:6]}-{k[6:]}"] = float(v)
-        except (TypeError, ValueError):
-            continue
-    with _lock:
-        _nasa_cache[key] = (now, out)
-    return out
-
-
-_HIST_FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
-_model_cache: dict[str, tuple[float, dict[str, dict[str, float]]]] = {}
-
-
-def fetch_model_daily_ghi(latitude: float, longitude: float, begin_date: date, end_date: date, models: tuple[str, ...] = ("ecmwf_ifs025", "icon_global")) -> dict[str, dict[str, float]]:
-    """Daily horizontal sunlight (kWh/m2) from independent weather models, {model: {date: kWh/m2}}. A failed model is left out."""
-    key = f"{latitude:.2f},{longitude:.2f}:{begin_date}:{end_date}:{','.join(models)}"
-    now = time.monotonic()
-    with _lock:
-        hit = _model_cache.get(key)
-        if hit and now - hit[0] < 3 * 3600:
-            return hit[1]
-    out: dict[str, dict[str, float]] = {}
-    for m in models:
-        try:
-            data = _http_get_json(_HIST_FORECAST_URL, {
-                "latitude": f"{latitude:.3f}", "longitude": f"{longitude:.3f}", "hourly": "shortwave_radiation",
-                "start_date": begin_date.isoformat(), "end_date": end_date.isoformat(), "models": m, "timezone": "Asia/Kolkata",
-            }, timeout=15.0)
-        except Exception:  # noqa: BLE001 - one model failing must not lose the others
-            continue
-        days: dict[str, float] = {}
-        h = (data or {}).get("hourly") or {}
-        for t, v in zip(h.get("time") or [], h.get("shortwave_radiation") or []):
-            if v is not None:
-                days[t[:10]] = days.get(t[:10], 0.0) + max(0.0, float(v)) / 1000.0
-        if days:
-            out[m] = days
-    with _lock:
-        _model_cache[key] = (now, out)
-    return out

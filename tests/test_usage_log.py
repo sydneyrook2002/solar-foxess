@@ -12,6 +12,7 @@ import server
 from routes import system as system_routes
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 import storage
+from storage import engine
 from analytics import SOLAR_TIMEZONE
 
 
@@ -19,10 +20,10 @@ class UsageLogTest(unittest.TestCase):
     def _env(self, root):
         return (
             patch.dict(os.environ, {}, clear=True),
-            patch.object(storage, "SQLITE_PATH", Path(root) / "t.db"),
-            patch.object(storage, "DATA_DIR", Path(root)),
-            patch.object(storage, "_schema_ready", False),
-            patch.object(storage, "load_project_env"),
+            patch.object(engine, "SQLITE_PATH", Path(root) / "t.db"),
+            patch.object(engine, "DATA_DIR", Path(root)),
+            patch.object(engine, "_schema_ready", False),
+            patch.object(engine, "load_project_env"),
         )
 
     def test_route_reason_collapses_ids(self):

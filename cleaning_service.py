@@ -20,7 +20,7 @@ from history_service import fault_history_raw, fetch_monthly_daily_kwh
 from overview_service import overview_any_age
 from storage import create_cleaning_log, delete_cleaning_log, get_history_days, list_cleaning_logs
 from weather_client import fetch_hourly_solar_weather
-from weather_service import fleet_weather_fallback
+from weather_service import plant_weather_place
 
 from fastapi import HTTPException
 
@@ -108,18 +108,14 @@ def active_dates(daily_by_plant: dict[str, dict[str, float]], today_date: date, 
 
 
 def fetch_plant_weather(
-    cfg_by_label: dict[str, tuple[Any, dict[str, Any]]], acc_list: list[dict[str, Any]], wx_begin: date, today_date: date
+    cfg_by_label: dict[str, tuple[Any, dict[str, Any]]], wx_begin: date, today_date: date
 ) -> dict[str, dict[str, Any] | None]:
     """Sunlight over the window for each plant, so a cloudy day is not read as dust. Plants at the same place share one request."""
-    fb_plant, fb_lat, fb_lon, fb_label = fleet_weather_fallback(acc_list)
     wx_memo: dict[tuple[Any, ...], dict[str, Any] | None] = {}
     plant_weather_map: dict[str, dict[str, Any] | None] = {}
     for label, (acc_cfg, acc_snap) in cfg_by_label.items():
         prof = resolve_site_profile(acc_cfg.site_meta, acc_cfg.array_spec)
-        lat = prof.get("latitude") if prof.get("latitude") is not None else fb_lat
-        lon = prof.get("longitude") if prof.get("longitude") is not None else fb_lon
-        loc_label = prof.get("locationLabel") or fb_label
-        plant_geo = acc_snap.get("plant") or fb_plant
+        plant_geo, lat, lon, loc_label = plant_weather_place(prof, acc_snap)
         tilt_deg = prof.get("tiltDeg")
         facing_deg = prof.get("facingDeg")
         memo_key = (
@@ -278,7 +274,7 @@ def cleaning_payload(account_ids: list[str] | None, reference_id: str | None, da
 
     dates = active_dates(daily_by_plant, today_date, days)
     wx_begin = datetime.strptime(dates[0], "%Y-%m-%d").date() if dates else (today_date - timedelta(days=min(days, 45)))
-    plant_weather_map = fetch_plant_weather(cfg_by_label, acc_list, wx_begin, today_date)
+    plant_weather_map = fetch_plant_weather(cfg_by_label, wx_begin, today_date)
 
     fault_jobs = flag_low_output_days(cfg_by_label, daily_by_plant, plant_capacities, plant_weather_map, dates, today_date.isoformat())
     faults_by_plant_day = load_fault_events(fault_jobs, refresh)

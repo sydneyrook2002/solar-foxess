@@ -10,6 +10,28 @@ import server
 __import__("os").environ.pop("DATABASE_URL", None)  # importing server loads .env; tests must never touch the real database
 import sun
 
+_isolation = None
+
+
+def setUpModule():
+    # Every test here runs against a throwaway database: the warmer and the usage counters save to storage, and importing server
+    # loaded .env, so without this a run would write into the real data/solar.db.
+    import contextlib, os, tempfile
+    from pathlib import Path
+    from storage import engine
+    global _isolation
+    _isolation = contextlib.ExitStack()
+    root = _isolation.enter_context(tempfile.TemporaryDirectory())
+    _isolation.enter_context(patch.dict(os.environ, {}, clear=True))
+    _isolation.enter_context(patch.object(engine, "SQLITE_PATH", Path(root) / "t.db"))
+    _isolation.enter_context(patch.object(engine, "DATA_DIR", Path(root)))
+    _isolation.enter_context(patch.object(engine, "_schema_ready", False))
+    _isolation.enter_context(patch.object(engine, "load_project_env"))
+
+
+def tearDownModule():
+    _isolation.close()
+
 
 class WarmerOnlyWorksWhileSomeoneIsUsingTheApp(unittest.TestCase):
     def setUp(self):
@@ -143,13 +165,14 @@ class MetadataComesFromDatabaseFirst(unittest.TestCase):
 class SunlightRequestsAreCounted(unittest.TestCase):
     def test_weather_requests_are_queued_with_their_provider(self):
         import weather_client as wc
-        wc.drain_weather_calls()
+        import weather_http
+        weather_http.drain_weather_calls()
         with patch("urllib.request.urlopen", side_effect=OSError("offline")):
             try:
-                wc._http_get_json("https://api.open-meteo.com/v1/forecast", {"a": 1})
+                weather_http.get_json("https://api.open-meteo.com/v1/forecast", {"a": 1})
             except OSError:
                 pass
-        got = wc.drain_weather_calls()
+        got = weather_http.drain_weather_calls()
         self.assertEqual([(h, p) for _t, h, p in got], [("forecast", "Open-Meteo")])
 
     def test_a_failing_warm_entry_backs_off_instead_of_retrying_every_pass(self):
@@ -171,6 +194,7 @@ class SunlightRequestsAreCounted(unittest.TestCase):
 class BrowserContributedSunlightIsUsedByTheServer(unittest.TestCase):
     def test_contributed_days_are_stored_under_the_servers_own_key_and_junk_is_dropped(self):
         import weather_client as wc
+        import weather_http
         stored = {}
         hours = [{"isoHour": f"2026-12-05T{h:02d}:00", "ghiWm2": 500 if h == 12 else 0, "gtiWm2": 520 if h == 12 else 0, "cloudPct": 10, "tempC": 28} for h in range(24)]
         hours.append({"isoHour": "garbage"})
@@ -191,10 +215,11 @@ class FewerDatabaseTrips(unittest.TestCase):
         import os, tempfile
         from pathlib import Path
         import storage
+        from storage import engine
         with tempfile.TemporaryDirectory() as root:
             # Isolated: importing server loads .env, so without this the test would write to the real database.
-            patches = [patch.dict(os.environ, {}, clear=True), patch.object(storage, "SQLITE_PATH", Path(root) / "t.db"),
-                       patch.object(storage, "DATA_DIR", Path(root)), patch.object(storage, "_schema_ready", False), patch.object(storage, "load_project_env")]
+            patches = [patch.dict(os.environ, {}, clear=True), patch.object(engine, "SQLITE_PATH", Path(root) / "t.db"),
+                       patch.object(engine, "DATA_DIR", Path(root)), patch.object(engine, "_schema_ready", False), patch.object(engine, "load_project_env")]
             for p in patches:
                 p.start()
             try:

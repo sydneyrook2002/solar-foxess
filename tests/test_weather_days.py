@@ -8,7 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import storage
+from storage import engine
 import weather_client as wc
+import weather_http
 from analytics import SOLAR_TIMEZONE
 
 
@@ -30,13 +32,13 @@ def _fake_http(calls):
 class WeatherDaysTest(unittest.TestCase):
     def test_days_are_reused_and_saved_days_back_up_a_refused_provider(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True), \
-                patch.object(storage, "SQLITE_PATH", Path(root) / "t.db"), patch.object(storage, "DATA_DIR", Path(root)), \
-                patch.object(storage, "_schema_ready", False), patch.object(storage, "load_project_env"):
+                patch.object(engine, "SQLITE_PATH", Path(root) / "t.db"), patch.object(engine, "DATA_DIR", Path(root)), \
+                patch.object(engine, "_schema_ready", False), patch.object(engine, "load_project_env"):
             calls: list[str] = []
             today = datetime.now(SOLAR_TIMEZONE).date()
             kw = dict(latitude=11.6, longitude=78.0, tilt_deg=15, compass_facing_deg=213)
             wc._wx_cache.clear()
-            with patch.object(wc, "_backoff_until", 0.0), patch.object(wc, "_http_get_json", _fake_http(calls)):
+            with patch.object(wc, "_backoff_until", 0.0), patch.object(weather_http, "get_json", _fake_http(calls)):
                 first = wc.fetch_hourly_solar_weather(None, today - timedelta(days=3), today, **kw)
                 n = len(calls)
                 self.assertTrue(first and len(first["hours"]) == 4 * 24)
@@ -47,7 +49,7 @@ class WeatherDaysTest(unittest.TestCase):
                 self.assertTrue({h["date"] for h in one["hours"]} == {(today - timedelta(days=2)).isoformat(), (today - timedelta(days=1)).isoformat()})
             # The provider refuses: a window that includes today (copy now old) still comes back, marked stale.
             wc._wx_cache.clear()
-            with patch.object(wc, "_http_get_json", side_effect=__import__("urllib.error").error.HTTPError("u", 429, "limit", {}, None)), \
+            with patch.object(weather_http, "get_json", side_effect=__import__("urllib.error").error.HTTPError("u", 429, "limit", {}, None)), \
                     patch("weather_client.time.time", return_value=__import__("time").time() + 2 * 3600), patch.object(wc, "_backoff_until", 0.0):
                 stale = wc.fetch_hourly_solar_weather(None, today - timedelta(days=1), today, **kw)
             self.assertTrue(stale and stale.get("stale"))

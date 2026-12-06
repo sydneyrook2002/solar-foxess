@@ -55,9 +55,9 @@ _stop = threading.Event()
 
 
 def enabled() -> bool:
-    import storage
+    from storage import engine
 
-    return bool(storage._normalized_db_url()) and os.getenv("SOLAR_LOCAL_FIRST", "1").strip() != "0"
+    return bool(engine._normalized_db_url()) and os.getenv("SOLAR_LOCAL_FIRST", "1").strip() != "0"
 
 
 # ---- the wrapper around the local connection ---------------------------------------------------------------------
@@ -119,15 +119,15 @@ class LocalConnection:
         return getattr(self._c, name)
 
     def _run(self, fn: Any, sql: str, params: Any, many: bool) -> None:
-        import storage
+        from storage import engine
 
-        stats = storage.DB_STATS.get()
+        stats = engine.DB_STATS.get()
         started = time.perf_counter()
         try:
             fn(sql, params)
         finally:
             if stats is not None:
-                with storage._stats_lock:
+                with engine._stats_lock:
                     stats[0] += 1
                     stats[1] += (time.perf_counter() - started) * 1000
                     if len(stats) > 2:
@@ -211,10 +211,10 @@ def to_postgres(sql: str) -> str:
 # ---- sending to Neon ---------------------------------------------------------------------------------------------
 
 def _local() -> sqlite3.Connection:
-    import storage
+    from storage import engine
 
-    storage.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(storage.SQLITE_PATH), timeout=30)
+    engine.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(engine.SQLITE_PATH), timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -267,7 +267,7 @@ def _is_data_error(exc: Exception) -> bool:
 
 def flush() -> int:
     """Send queued writes to Neon, oldest first. Returns how many statements were delivered."""
-    import storage
+    from storage import engine
 
     if not enabled():
         return 0
@@ -280,7 +280,7 @@ def flush() -> int:
                 with _state_lock:
                     _state["last_error"] = None
                 return 0
-            remote = storage._open_postgres()
+            remote = engine._open_postgres()
             try:
                 delivered_ids: list[int] = []
                 try:
@@ -344,7 +344,7 @@ def _plain(value: Any) -> Any:
 
 def hydrate() -> bool:
     """Replace the local tables with Neon's rows. Never runs while writes are still waiting (they would be wiped)."""
-    import storage
+    from storage import engine
 
     if not enabled():
         return False
@@ -356,7 +356,7 @@ def hydrate() -> bool:
         _log.warning("local_first: not pulling from Neon yet, writes are still queued")
         return False
     try:
-        remote = storage._open_postgres()
+        remote = engine._open_postgres()
     except Exception as exc:  # noqa: BLE001
         with _state_lock:
             _state["last_error"] = f"{type(exc).__name__}: {exc}"[:200]
@@ -412,18 +412,18 @@ def hydrate() -> bool:
 
 def _bootstrap() -> bool:
     """Neon schema (once), then send anything queued, then pull. False if Neon was not reachable."""
-    import storage
+    from storage import engine, schema
 
-    token = storage._FORCE_REMOTE.set(True)
+    token = engine._FORCE_REMOTE.set(True)
     try:
-        storage._initialize_storage()
+        schema._initialize_storage()
     except Exception as exc:  # noqa: BLE001
         with _state_lock:
             _state["last_error"] = f"neon schema: {type(exc).__name__}: {exc}"[:200]
         _log.warning("local_first: could not prepare Neon, %s", _state["last_error"])
         return False
     finally:
-        storage._FORCE_REMOTE.reset(token)
+        engine._FORCE_REMOTE.reset(token)
     return hydrate()
 
 
