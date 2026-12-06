@@ -32,6 +32,20 @@ _backoff_until: float = 0.0
 WEATHER_TTL_SECONDS = 30 * 60
 
 
+SHORT_BACKOFF_SECONDS = 600
+
+
+def backoff_seconds(error: str, now: datetime | None = None) -> float:
+    """How long to stop asking after a refusal. A used-up DAILY limit only resets at 00:00 UTC, so wait until then (asking every
+    10 minutes cannot help and only burns requests); an hourly or per-minute limit clears sooner, so the short wait stays."""
+    if "daily" not in error.lower():
+        return SHORT_BACKOFF_SECONDS
+    now = now or datetime.now(timezone.utc)
+    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    # A little past midnight, never less than the short wait.
+    return max(SHORT_BACKOFF_SECONDS, (midnight - now).total_seconds() + 60)
+
+
 def get_last_weather_error() -> str | None:
     return _last_wx_error
 
@@ -403,7 +417,7 @@ def fetch_hourly_solar_weather(
         _store_days(day_base, payload, today_ist)
         return payload
     if _last_wx_error and ("429" in _last_wx_error or "limit" in _last_wx_error.lower()):
-        _backoff_until = time.monotonic() + 600
+        _backoff_until = time.monotonic() + backoff_seconds(_last_wx_error)
     if stored:
         return {**stored[0], "stale": True, "asOf": stored[1]}
     return _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True)
