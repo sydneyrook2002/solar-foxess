@@ -39,6 +39,8 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [backgroundError, setBackgroundError] = useState('');
+  const hasData = useRef(false); // something is already on screen: a failed refresh must keep it, not replace it with an error
+  const [serverDown, setServerDown] = useState(false); // this browser cannot reach our server (no network here, or the server is down)
   // Remembered across refreshes so reloading the page stays on the plant you were looking at.
   const [selectedAccountId, setSelectedAccountId] = useState(() => localStorage.getItem('solar-plant-v1') || '');
   const [globalTime, setGlobalTime] = useState(() => ({
@@ -98,9 +100,11 @@ export default function App() {
         setSavedAt(null);
         setDayWindow(data.dayWindow);
         setOverview(data);
+        hasData.current = true;
         putSnap('overview', data);
         setError('');
         setBackgroundError('');
+        setServerDown(false);
         setSelectedAccountId((current) => {
           if (accounts.some((a) => a.id === current)) return current;
           const ownedPrimary = accounts.find((a) => a.isPrimary || a.canEdit);
@@ -113,7 +117,10 @@ export default function App() {
           setSession((prev) => ({ ...(prev || {}), authRequired: true, authenticated: false }));
           return;
         }
-        if (background || savedShown.current) setBackgroundError('Refresh failed. Showing the last available readings.');
+        // No status means the request never got an answer; 5xx means the server could not serve it. Either way nothing on screen is current.
+        const unreachable = !err.status || err.status >= 500;
+        setServerDown(unreachable);
+        if (background || savedShown.current || hasData.current) setBackgroundError(unreachable ? "Can't reach the app server. Check your internet connection. Showing the last readings this device received." : 'Refresh failed. Showing the last available readings.');
         else setError(err.message || 'Failed to load FoxESS overview.');
       } finally {
         if (pending.current === requestId) {
@@ -170,16 +177,23 @@ export default function App() {
       setSession((prev) => ({ ...(prev || {}), authRequired: true, authenticated: false }));
     };
     window.addEventListener('solar:unauthorized', onUnauthorized);
+    const onOffline = () => { setServerDown(true); setBackgroundError("No internet on this device. Showing the last readings it received."); };
+    const onOnline = () => loadData(false, true);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
     const interval = window.setInterval(refreshVisible, REFRESH_INTERVAL);
     document.addEventListener('visibilitychange', refreshVisible);
     return () => {
       window.removeEventListener('solar:unauthorized', onUnauthorized);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
       window.clearInterval(interval);
       document.removeEventListener('visibilitychange', refreshVisible);
     };
   }, [loadData, refreshSessionAndLoad]);
 
-  const accounts = overview?.accounts || [];
+  // Without the server every reading on screen is old, so each plant is marked as such and no page judges it as live.
+  const accounts = (overview?.accounts || []).map((a) => (serverDown ? { ...a, staleReading: { readAt: a.staleReading?.readAt || overview.fetchedAt, source: 'server' } } : a));
   // The newest reading any inverter has sent (not when we last asked), so the label shows how current the data really is.
   const latestReading = accounts.flatMap((a) => (a.devices || []).map((d) => String(d.lastUpdateTime || '').slice(0, 16))).filter((t) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(t)).sort().at(-1)?.slice(11) || null;
   const settings = overview?.settings || {
@@ -235,6 +249,8 @@ export default function App() {
     await logoutDashboard().catch(() => {});
     clearSnaps();
     savedShown.current = false;
+    hasData.current = false;
+    setServerDown(false);
     setSavedAt(null);
     sessionGeneration.current += 1;
     pending.current = null;

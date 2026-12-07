@@ -370,7 +370,8 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
   const first = day[0]?.timestamp;
   const last = day.at(-1)?.timestamp;
   // The inverter going idle at dusk is not 'offline', but the day is over: stop saying 'now' and 'on track'.
-  const live = isToday && (num(t.generationPower) ?? 0) > 0.02;
+  const readAt = account.staleReading ? String(account.staleReading.readAt).slice(11, 16) : null; // FoxESS is not answering
+  const live = isToday && !readAt && (num(t.generationPower) ?? 0) > 0.02;
   const pastSunset = sunset != null && Date.now() > sunset;
   const nearSunset = sunset != null && sunset - Date.now() < 30 * 60_000;
   const finished = isToday && !live && (pastSunset || nearSunset || (last != null && Date.now() - last > 15 * 60_000));
@@ -408,7 +409,7 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
   const vsUsual = prMed && w?.performanceRatioPct != null ? (w.performanceRatioPct / prMed - 1) * 100 : null;
   const agrees = soFarPct != null && vsUsual != null && Math.abs(soFarPct - 100) <= 10 && Math.abs(vsUsual) <= 10;
   const stats = [
-    ['Now', isToday ? (live ? f(t.generationPower, 2) : stale ? 'No data' : 'Idle') : null, live ? 'kW' : '', Zap],
+    [readAt && isToday ? `At ${readAt}` : 'Now', isToday ? (readAt ? f(t.generationPower, 2) : live ? f(t.generationPower, 2) : stale || account.status === 'error' || account.devices?.[0]?.realTimeError ? 'No data' : 'Idle') : null, live || readAt ? 'kW' : '', Zap],
     ['Peak', peak ? f(peak.value, 2) : null, 'kW', Gauge],
     [isToday ? 'Yield today' : 'Yield', account.dcCapacityKwp && energy != null ? f(energy / account.dcCapacityKwp, 2) : null, 'kWh/kWp', Sun],
     ['PR', w?.performanceRatioPct != null ? f(w.performanceRatioPct, 0) : null, '%', Percent],
@@ -421,6 +422,7 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
     <Card className="pd-hero" span="2">
       <p className="pd-eyebrow">{isToday ? 'Generated today' : `Generated on ${date}`}</p>
       <p className="pd-big">{energy != null ? f(energy, 1) : '—'}<span>kWh</span></p>
+      {isToday && readAt && <p className="pd-proj" data-tone="watch">Can't reach {account.staleReading.source === 'server' ? 'the app server' : 'FoxESS'} right now. These are the readings from <b>{readAt}</b>; they will update when it answers.</p>}
       {projected && (leftKwh >= 1
         ? <p className="pd-proj">The sunlight model has about <b>{f(projected, 0)} kWh</b> for a healthy plant of this size by sunset</p>
         : <p className="pd-proj">About <b>{f(leftKwh, 1)} kWh</b> more expected before sunset: the sun is low, so little is left to make</p>)}

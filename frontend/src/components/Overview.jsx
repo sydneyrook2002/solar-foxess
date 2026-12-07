@@ -5,15 +5,22 @@ import { getDeviceFaults } from '../api';
 import { ChevronDown, Zap } from 'lucide-react';
 import PlantDashboard from './PlantDashboard';
 
-const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+const num = (v) => { if (v == null || v === '') return null; const n = Number(v); return Number.isFinite(n) ? n : null; };
 const fmt = (v, d = 1) => (v == null ? '–' : v.toLocaleString('en-IN', { maximumFractionDigits: d, minimumFractionDigits: d }));
 
 // What the overview readings alone say about one plant. Daylight is the plant's own sun (45 minutes either side are left out, where
 // output is too low to judge), not a fixed clock window: "Done for now" must only appear once the day is really over.
 function readState(a) {
   const t = a.totals || {};
-  const now = num(t.generationPower); const today = num(t.todayGeneration); const kwp = num(a.dcCapacityKwp);
-  const online = (a.devices || []).some((d) => d.status === 1);
+  // FoxESS not answering leaves the live totals at their empty zeros: that is 'unknown', never 'zero output'.
+  // When it did answer earlier today, the server keeps that reading and says when it was taken: today's kWh stands, 'now' does not.
+  const readDay = a.staleReading ? String(a.staleReading.readAt).slice(0, 10) : null;
+  const earlierDay = !!readDay && readDay !== new Date(Date.now() + 19_800_000).toISOString().slice(0, 10);
+  const readAt = a.staleReading ? `${earlierDay ? `${readDay.slice(8)}/${readDay.slice(5, 7)} ` : ''}${String(a.staleReading.readAt).slice(11, 16)}` : null;
+  const down = a.staleReading?.source === 'server' ? 'the app' : 'FoxESS';
+  const noReading = !!readAt || a.status === 'error' || !!a.devices?.[0]?.realTimeError;
+  const now = noReading ? null : num(t.generationPower); const today = earlierDay ? null : num(t.todayGeneration); const kwp = num(a.dcCapacityKwp);
+  const online = !noReading && (a.devices || []).some((d) => d.status === 1);
   const faults = num(t.faultCount) ?? 0;
   const stamp = String(a.devices?.[0]?.lastUpdateTime || '');
   const lastTs = Date.parse(stamp.replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(stamp) ? '' : '+05:30'));
@@ -25,7 +32,7 @@ function readState(a) {
   // No grid voltage means a power cut: the inverter stops by design and restarts about a minute after the grid is back.
   const gridDown = online && num(t.rVolt) != null && num(t.rVolt) < 50;
   const sn = a.devices?.[0]?.deviceSN || a.devices?.[0]?.sn || null;
-  return { now, today, kwp, online, faults, stale, daylight, gridDown, idle: !(now != null && now > 0.02), sn, stamp };
+  return { now, today, kwp, online, faults, stale, daylight, gridDown, noReading, readAt, down, idle: !(now != null && now > 0.02), sn, stamp };
 }
 
 // Every plant at a glance: tap one to open its full page below.
@@ -37,7 +44,7 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
   // cleared from the live count while the inverter is still restarting. One read per plant per new telemetry report.
   const [recent, setRecent] = useState({});
   const states = ordered.map((a) => ({ a, ...readState(a) }));
-  const wanted = states.filter((x) => x.daylight && x.idle && x.online && x.faults === 0 && !x.gridDown && x.sn);
+  const wanted = states.filter((x) => x.daylight && x.idle && x.online && x.faults === 0 && !x.gridDown && !x.noReading && x.sn);
   const wantedKey = wanted.map((x) => `${x.a.id}:${x.sn}:${x.stamp}`).join('|');
   useEffect(() => {
     let live = true;
@@ -51,11 +58,12 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
     return () => { live = false; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wantedKey]);
-  const rows = states.map(({ a, now, today, kwp, online, faults, daylight, gridDown, idle, stale }) => {
+  const rows = states.map(({ a, now, today, kwp, online, faults, daylight, gridDown, idle, stale, noReading, readAt, down }) => {
     const ev = recent[a.id];
     const at = ev ? new Date(ev.ts + 19_800_000).toISOString().slice(11, 16) : null;
     const cut = ev && Date.now() - ev.ts < 20 * 60_000;
-    const status = gridDown ? { tone: 'bad', label: faults > 0 ? `Grid down · ${faults} fault${faults === 1 ? '' : 's'}` : 'Grid down' }
+    const status = noReading ? { tone: 'warn', label: readAt ? `Can't reach ${down} · last reading ${readAt}` : 'No reading from FoxESS' }
+      : gridDown ? { tone: 'bad', label: faults > 0 ? `Grid down · ${faults} fault${faults === 1 ? '' : 's'}` : 'Grid down' }
       : faults > 0 ? { tone: 'bad', label: `${faults} fault${faults === 1 ? '' : 's'}` }
       : daylight && (!online || stale) ? { tone: 'warn', label: 'No data in daylight' }
       : !idle ? { tone: 'good', label: 'Producing' }
@@ -64,10 +72,11 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
       : daylight ? { tone: 'warn', label: 'Stopped, sun is up' }
       : { tone: 'idle', label: today != null && today > 0.05 ? 'Done for now' : 'Idle' };
     const flag = !kwp ? 'Needs details' : null;
-    return { status, flag, a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
+    return { status, flag, readAt, a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
   });
-  const totalNow = rows.reduce((s, r) => s + (r.now || 0), 0);
-  const totalToday = rows.reduce((s, r) => s + (r.today || 0), 0);
+  const total = (key) => (rows.some((r) => r[key] != null) ? rows.reduce((s, r) => s + (r[key] || 0), 0) : null);
+  const totalNow = total('now');
+  const totalToday = total('today');
   return (
     <section className="pd-fleet" aria-label="All plants">
       <header>
@@ -79,7 +88,7 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
         <div key={label} className="pd-fleet-group">
           {rows.some((r) => r.a.canEdit === false) && <h3>{label}</h3>}
           <ul>
-            {list.map(({ a, now, today, kwp, online, share, yieldKwp, flag, status }) => (
+            {list.map(({ a, now, today, kwp, online, share, yieldKwp, flag, status, readAt }) => (
               <li key={a.id}>
                 <button type="button" aria-pressed={a.id === selectedId} onClick={() => onSelect(a.id)}>
                   <span className="pd-fleet-name"><i data-on={online} aria-hidden="true" />{a.name}</span>
@@ -87,7 +96,7 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
                   <span className="pd-fleet-status" data-tone={status.tone}>{status.label}</span>
                   {flag && <span className="pd-flag" data-soft>{flag}</span>}
                   {share != null && <span className="pd-fbar"><i style={{ width: `${Math.max(2, share)}%` }} /></span>}
-                  <span className="pd-fleet-foot">{now != null && now > 0.02 ? <><b>{fmt(today, 1)}</b> kWh today</> : 'Idle'}{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} kWh/kWp` : ''}</span>
+                  <span className="pd-fleet-foot">{now != null && now > 0.02 ? <><b>{fmt(today, 1)}</b> kWh today</> : readAt ? `As of ${readAt}` : now == null ? 'Output unknown' : 'Idle'}{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} kWh/kWp` : ''}</span>
                 </button>
               </li>
             ))}

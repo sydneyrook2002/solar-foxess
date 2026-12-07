@@ -406,6 +406,49 @@ def fetch_account_snapshot(acc: StoredAccount, force_refresh: bool = False) -> d
     return account_data
 
 
+# ---- when FoxESS does not answer ---------------------------------------------------------------------------------
+
+def _read_failure(snap: dict[str, Any]) -> str | None:
+    """Why this plant got no live reading, or None if it got one. An offline inverter that was never asked is not a failure."""
+    if snap.get("status") == "error":
+        return snap.get("error") or "FoxESS could not be reached."
+    errors = [d.get("realTimeError") for d in snap.get("devices", [])]
+    return errors[0] if errors and all(errors) else None
+
+
+def keep_last_readings(snapshots: list[dict[str, Any]], previous: dict[str, Any] | None, today: str) -> list[dict[str, Any]]:
+    """A plant FoxESS did not answer for keeps its last reading from today, marked with when it was read and why it is old.
+
+    Settings (name, size, location) stay as just loaded; only the readings are carried. A reading from an earlier day is never
+    carried: its "today" figures would be a lie.
+    """
+    if not previous:
+        return snapshots
+    before = {a.get("id"): a for a in previous.get("accounts", [])}
+    out = []
+    for snap in snapshots:
+        reason, old = _read_failure(snap), before.get(snap.get("id"))
+        read_at = ((old or {}).get("staleReading") or {}).get("readAt") or previous.get("fetchedAt")
+        usable = old is not None and (old.get("staleReading") or _read_failure(old) is None) and str(read_at or "")[:10] == today
+        if not reason or not usable:
+            out.append(snap)
+            continue
+        out.append({
+            **snap, "status": "ok", "error": None,
+            **{k: old.get(k) for k in ("devices", "totals", "plant", "modules")},
+            "staleReading": {"readAt": read_at, "reason": reason},
+        })
+    return out
+
+
+def _previous_overview() -> dict[str, Any] | None:
+    previous = peek_cached("overview")
+    if previous is None:
+        stored = get_weather_cache(f"overview-snapshot:{workspace_id.get()}")
+        previous = stored[0] if stored is not None else None
+    return previous
+
+
 # ---- the whole workspace -----------------------------------------------------------------------------------------
 
 def overview_any_age() -> dict[str, Any]:
@@ -452,6 +495,7 @@ def overview_compute(refresh: bool) -> dict[str, Any]:
         with ThreadPoolExecutor(max_workers=4) as executor:
             jobs = [executor.submit(copy_context().run, fetch_account_snapshot, a, refresh) for a in accounts]
             snapshots = [job.result() for job in jobs]
+        snapshots = keep_last_readings(snapshots, _previous_overview(), datetime.now(SOLAR_TIMEZONE).date().isoformat())
         update_site_center(snapshots)
         result = {
             "fetchedAt": datetime.now(SOLAR_TIMEZONE).isoformat(timespec="seconds"),
