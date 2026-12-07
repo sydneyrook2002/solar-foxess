@@ -15,11 +15,12 @@ from typing import Any
 from fastapi import HTTPException
 
 from accounts_store import get_account_or_404
-from analytics import CLEAR_CUF, SOLAR_TIMEZONE, build_clear_benchmark, clear_day_cutoff_kwh, pick_clear_days
+from analytics import CLEAR_CUF, SOLAR_TIMEZONE, build_clear_benchmark, clear_day_cutoff_kwh, pick_clear_days, resolve_site_profile
 from cache import run_in_pool, swr
 from foxess_gateway import FoxESSError
 from history_service import fetch_monthly_daily_kwh, history_day_series
 from overview_service import overview_any_age
+from solar_model.season import season_adjust
 from storage import StoredAccount, get_history_days
 from sun import solar_day_final
 from weather_client import fetch_hourly_solar_weather
@@ -85,9 +86,14 @@ def clear_benchmark_data(account_id: str, sn: str, date_text: str) -> dict[str, 
         except FoxESSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         bins = build_clear_benchmark(day_pts)
+        site = resolve_site_profile(acc.site_meta, acc.array_spec)
+        adjusted = site.get("latitude") is not None and site.get("longitude") is not None
+        if bins and adjusted:  # compare with those days as the sun stands on the viewed date, not clock time for clock time
+            bins = season_adjust(bins, [datetime.strptime(d, "%Y-%m-%d").date() for d in chosen], viewed, float(site["latitude"]),
+                                 float(site["longitude"]), float(site.get("tiltDeg") or 0), float(site.get("facingDeg") or 180))
         out = {
             "available": bool(bins), "kwp": float(kwp), "cutoffKwh": cutoff, "cuf": CLEAR_CUF, "days": sorted(chosen),
-            "kwhOfDays": {d: daily[d] for d in chosen}, "bins": bins,
+            "kwhOfDays": {d: daily[d] for d in chosen}, "bins": bins, "seasonAdjusted": adjusted,
         }
     with _BENCH_LOCK:
         if len(_BENCH_CACHE) > 100:

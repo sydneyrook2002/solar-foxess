@@ -393,6 +393,10 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
   // Hours still to come at which this plant has been consistently below the model on its finished days (shade, roof angle).
   const lowAhead = (shape?.lowWindows || []).filter((win) => win.to >= hourNow);
   const projected = isToday && live && !finished && !pastSunset && (w?.expectedAcKwh ?? 0) >= 1 && leftKwh != null ? (energy ?? 0) + leftKwh : null;
+  // Two different figures, never mixed: what a healthy plant should make in the whole day, and where THIS plant is heading (what it has made
+  // plus the rest of the day at its own usual level, or at today's pace when it is running above the model).
+  const healthyDay = w?.referenceFullDayAcKwh > 0 ? w.referenceFullDayAcKwh : projected;
+  const heading = projected != null && modelLeft != null ? (energy ?? 0) + (leftRatio > 1 ? leftKwh : modelLeft) : null;
   const lastTs = Date.parse(String(account.devices?.[0]?.lastUpdateTime || '').replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(String(account.devices?.[0]?.lastUpdateTime || '')) ? '' : '+05:30'));
   // Idle is only a fair word when the sun is down; in daylight a silent logger means the data stopped.
   const stale = isToday && !live && !pastSunset && Number.isFinite(lastTs) && Date.now() - lastTs > 20 * 60_000 && new Date(Date.now() + 19_800_000).getUTCHours() >= 8;
@@ -404,10 +408,11 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
   const prMed = prPast.length >= 3 ? prPast[Math.floor(prPast.length / 2)] : null;
   const vsAvg = prMed && w?.performanceRatioPct != null && (!isToday || finished) ? (w.performanceRatioPct / prMed - 1) * 100 : null;
   const vsAvgRaw = vsAvg == null && avg7 && full != null && (!isToday || finished) ? (full / avg7 - 1) * 100 : null;
-  // 'On track' needs two readings to agree: today against the sunlight model, and today against this plant's own recent level.
+  // 'On track' needs both: today near (or over) the sunlight model, and not well below this plant's own recent level. Doing better than usual
+  // is never a reason to doubt it.
   const soFarPct = w?.actualVsExpectedPct != null ? w.actualVsExpectedPct * healthyScale : null;
   const vsUsual = prMed && w?.performanceRatioPct != null ? (w.performanceRatioPct / prMed - 1) * 100 : null;
-  const agrees = soFarPct != null && vsUsual != null && Math.abs(soFarPct - 100) <= 10 && Math.abs(vsUsual) <= 10;
+  const agrees = soFarPct != null && vsUsual != null && soFarPct >= 90 && vsUsual >= -10;
   const stats = [
     [readAt && isToday ? `At ${readAt}` : 'Now', isToday ? (readAt ? f(t.generationPower, 2) : live ? f(t.generationPower, 2) : stale || account.status === 'error' || account.devices?.[0]?.realTimeError ? 'No data' : 'Idle') : null, live || readAt ? 'kW' : '', Zap],
     ['Peak', peak ? f(peak.value, 2) : null, 'kW', Gauge],
@@ -424,15 +429,15 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
       <p className="pd-big">{energy != null ? f(energy, 1) : '—'}<span>kWh</span></p>
       {isToday && readAt && <p className="pd-proj" data-tone="watch">Can't reach {account.staleReading.source === 'server' ? 'the app server' : 'FoxESS'} right now. These are the readings from <b>{readAt}</b>; they will update when it answers.</p>}
       {projected && (leftKwh >= 1
-        ? <p className="pd-proj">The sunlight model has about <b>{f(projected, 0)} kWh</b> for a healthy plant of this size by sunset</p>
+        ? <p className="pd-proj">A healthy plant of this size should make about <b>{f(healthyDay, 0)} kWh</b> today, going by the sunlight</p>
         : <p className="pd-proj">About <b>{f(leftKwh, 1)} kWh</b> more expected before sunset: the sun is low, so little is left to make</p>)}
+      {projected && leftKwh >= 1 && heading != null && heading < healthyDay * 0.9 && (
+        <p className="pd-proj" data-tone="watch">At its usual level this plant is heading for about <b>{f(heading, 0)} kWh</b>, {Math.round((100 * heading) / healthyDay)}% of that.</p>
+      )}
       {projected && soFarPct != null && (
         <p className="pd-proj" data-tone={agrees ? undefined : 'watch'}>{agrees
           ? <>On track: so far <b>{f(soFarPct, 0)}%</b> of the sunlight model and {f(Math.abs(vsUsual), 0)}% {vsUsual >= 0 ? 'above' : 'below'} this plant's usual level over its last {prPast.length} days.</>
-          : <>Not simply on track: so far <b>{f(soFarPct, 0)}%</b> of the sunlight model{vsUsual != null ? <>, and {f(Math.abs(vsUsual), 0)}% {vsUsual >= 0 ? 'above' : 'below'} this plant's usual level over its last {prPast.length} days</> : ''}. {soFarPct < 90 ? 'It is running under what the sunlight should give, so the model figure may not be reached.' : soFarPct > 110 ? 'It is running over the model, so the day may finish above that figure.' : 'The two readings disagree, so treat the figure as a guide only.'}</>}</p>
-      )}
-      {projected && w?.referenceFullDayAcKwh > 0 && projected < w.referenceFullDayAcKwh * 0.85 && (
-        <p className="pd-proj" data-tone="watch">The sunlight model expects about <b>{f(w.referenceFullDayAcKwh, 0)} kWh</b> today from a healthy plant of this size ({Math.round(w.referencePrFactor * 100)}% PR: sunlight on the roof, cell temperature, wiring and inverter losses). At this pace this one reaches {Math.round(projected / w.referenceFullDayAcKwh * 100)}% of that.</p>
+          : <>{soFarPct < 90 ? 'Behind' : 'Check'}: so far <b>{f(soFarPct, 0)}%</b> of the sunlight model{vsUsual != null ? <>, and {f(Math.abs(vsUsual), 0)}% {vsUsual >= 0 ? 'above' : 'below'} this plant's usual level over its last {prPast.length} days</> : ''}. {soFarPct < 90 ? 'It is running under what the sunlight should give.' : vsUsual != null ? 'The sunlight says fine but it is below its own usual, so keep an eye on it.' : ''}</>}</p>
       )}
       {projected && lowAhead.length > 0 && (
         <p className="pd-proj" data-tone="watch">{lowAhead.map((win) => `${String(win.from).padStart(2, '0')}:00 to ${String(win.to).padStart(2, '0')}:00 has run at about ${win.medianPct}% of the sunlight model, low on ${win.lowDays} of ${win.days} finished days`).join('; ')}. The figure above is what the model says should be made; if that pattern repeats the plant will fall short of it (shade or roof angle, not weather).</p>
@@ -1020,7 +1025,7 @@ function BenchmarkCard({ data, account, device, date }) {
           {res.found.length > 0 && (
             <ul className="pd-bench">{res.found.map((w) => <li key={w.from}><b>{mm(w.from - 7)}–{mm(w.to + 8)}</b> was {Math.round(w.pct)}% under its best days in clear sky, about {f(w.lostKwh, 2)} kWh lost.</li>)}</ul>
           )}
-          <p className="pd-foot">Compared with {b.days.length} of the plant's own clear days (above {f(b.cutoffKwh, 1)} kWh, {Math.round(b.cuf * 100)}% CUF scaled to {f(b.kwp, 2)} kWp), most recent {b.days.at(-1)}. The shaded band is how much those days varied.{(Date.parse(`${date}T00:00:00Z`) - Date.parse(`${b.days.at(-1)}T00:00:00Z`)) / 86_400_000 > 21 ? ' Those days are over three weeks old and the sun has dropped since, so its best today may sit a little lower.' : ''}{res.found.length ? ' If the same stretch is red on several sunny days, it is a fixed shadow.' : ''}</p>
+          <p className="pd-foot">Compared with {b.days.length} of the plant's own clear days (above {f(b.cutoffKwh, 1)} kWh, {Math.round(b.cuf * 100)}% CUF scaled to {f(b.kwp, 2)} kWp), most recent {b.days.at(-1)}. The shaded band is how much those days varied.{b.seasonAdjusted ? ' Their curve is shifted to the sun on this date, so a later sunrise is not counted as a loss.' : (Date.parse(`${date}T00:00:00Z`) - Date.parse(`${b.days.at(-1)}T00:00:00Z`)) / 86_400_000 > 21 ? ' Those days are over three weeks old and the sun has moved since: set the plant location so they can be adjusted.' : ''}{res.found.length ? ' If the same stretch is red on several sunny days, it is a fixed shadow.' : ''}</p>
         </>
       )}
       {state.status === 'done' && b?.available && !res && <p className="pd-foot">Too little of the day to compare yet.</p>}
