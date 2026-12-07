@@ -30,7 +30,8 @@ from routes import accounts as accounts_routes, auth as auth_routes, benchmark, 
 from sun import day_window_hours as _day_window_hours, solar_day_final as _solar_day_final, sun_times as _sun_times
 
 
-app = FastAPI(title="FoxESS Solar Monitor API", version="1.1.0")
+# The interactive API pages are for local work only; the live site does not advertise its routes.
+app = FastAPI(title="FoxESS Solar Monitor API", version="1.1.0", **({"docs_url": None, "redoc_url": None, "openapi_url": None} if RUNNING_ON_RENDER else {}))
 
 
 @app.middleware("http")
@@ -124,9 +125,13 @@ for _router in (
 
 @app.on_event("shutdown")
 def _flush_local_first_on_exit() -> None:
-    """A deploy stops the server: send whatever is still queued for Neon so nothing is lost."""
+    """A deploy stops the server: save the counted calls, then send whatever is still queued for Neon so nothing is lost."""
     import local_first
 
+    try:
+        _flush_usage()
+    except Exception:  # noqa: BLE001
+        pass
     local_first.stop()
 
 
@@ -135,7 +140,8 @@ def _start_warmer() -> None:
     # On Render (it sets RENDER) or when asked for with SOLAR_WARMER=1; never inside tests, which start the app with a cleared environment.
     if os.environ.get("SOLAR_WARMER") == "1" or (os.environ.get("RENDER") and os.environ.get("SOLAR_WARMER") != "0"):
         Thread(target=_warmer_loop, daemon=True, name="cache-warmer").start()
-        Thread(target=_usage_flush_loop, daemon=True, name="usage-flush").start()
+    # Calls are counted in memory and saved once a minute, everywhere the server runs: otherwise a restart loses them.
+    Thread(target=_usage_flush_loop, daemon=True, name="usage-flush").start()
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
 if FRONTEND_DIST_DIR.is_dir():

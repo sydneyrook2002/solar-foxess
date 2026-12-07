@@ -6,6 +6,7 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import server
@@ -37,6 +38,9 @@ class UsageLogTest(unittest.TestCase):
                 p.start()
             try:
                 server._usage_pending.clear()
+                mine = patch.object(system_routes, "load_accounts", return_value=[SimpleNamespace(name="Pugal")])
+                mine.start()
+                self.addCleanup(mine.stop)
                 now = time.time()
                 for _ in range(3):
                     server._record_foxess_event({"op": "get_real_time_data", "plant": "Pugal", "reason": "warmer", "ms": 100, "at": now, "skipped": False})
@@ -69,7 +73,10 @@ class UsageLogTest(unittest.TestCase):
                 day = datetime.now(SOLAR_TIMEZONE).date().isoformat()
                 server._usage_add((day, "foxess", "Kumar", "user:overview", "get_real_time_data"), n=1000, ms=1)
                 server._flush_usage()
-                out = system_routes.get_foxess_usage_report(days=1)
+                with patch.object(system_routes, "load_accounts", return_value=[SimpleNamespace(name="Someone else")]):
+                    self.assertEqual(system_routes.get_foxess_usage_report(days=1)["quota"], [])  # not their plant, not shown
+                with patch.object(system_routes, "load_accounts", return_value=[SimpleNamespace(name="Kumar")]):
+                    out = system_routes.get_foxess_usage_report(days=1)
                 self.assertTrue(any("Kumar" in w and "69.4%" in w for w in out["warnings"]), out["warnings"])
             finally:
                 for p in reversed(ps):

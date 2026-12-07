@@ -25,6 +25,7 @@ from typing import Any
 from foxess_client import (
     FoxESSClient,
     FoxESSError,
+    REQUEST_TALLY,
     _KEY_LABELS,
     _PURPOSE,
     _fingerprint,
@@ -79,13 +80,19 @@ def _observe(op: str, plant: str, fn: Callable[..., Any], *args: Any, **kwargs: 
     purpose = _PURPOSE.get() or ""
     reason = current_reason()
     ok, error = True, None
+    tally = [0]
+    token = REQUEST_TALLY.set(tally)
     try:
         return fn(*args, **kwargs)
     except Exception as exc:  # noqa: BLE001 - recorded, then raised again unchanged
         ok, error = False, f"{type(exc).__name__}: {exc}"[:200]
         raise
     finally:
+        REQUEST_TALLY.reset(token)
+        # A long chart range is sent as several requests; a call refused while paused sends none.
+        requests_sent = tally[0] or (0 if error and "paused" in error else 1)
         event = {
+            "requests": requests_sent,
             "op": op, "plant": plant, "purpose": purpose, "reason": reason, "ok": ok, "error": error, "skipped": False,
             "ms": int((time.perf_counter() - started) * 1000), "at": time.time(),
         }

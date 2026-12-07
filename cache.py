@@ -25,7 +25,7 @@ from config import CACHE_TTL_SECONDS
 from foxess_gateway import _REASON
 from storage import DB_STATS, get_weather_cache, put_weather_cache, workspace_id
 from sun import is_daytime
-from usage import record_db_work
+from usage import note_saved, record_db_work
 
 # When a signed-in person last used the app, per workspace. Health pings and rejected requests do not count.
 _workspace_activity: dict[str, float] = {}
@@ -190,7 +190,7 @@ def clear_all_caches() -> None:
         invalidate_accounts_cache(all_workspaces=True)
 
 
-def cached_foxess_read(key: str, ttl: int, fetch):
+def cached_foxess_read(key: str, ttl: int, fetch, plant: str = "unknown"):
     """Memory first, then the database, and only then FoxESS. After dark nothing changes, so a stored copy stays good for hours;
     a restart therefore costs no metadata calls."""
     cached = get_cached(key, ttl=ttl)
@@ -201,6 +201,7 @@ def cached_foxess_read(key: str, ttl: int, fetch):
     if stored is not None:
         payload, saved_at = stored
         if time.time() - saved_at < (ttl if is_daytime() else max(ttl, 6 * 3600)):
+            note_saved("database", plant, key.split(":")[0])
             return set_cached(key, payload)
     result = fetch()
     try:

@@ -47,6 +47,10 @@ def _fingerprint(api_key: str) -> str:
     return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:10]
 
 
+# The gateway puts a one-item list here for the length of a call, to learn how many requests that call really sent.
+REQUEST_TALLY: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar("foxess_request_tally", default=None)
+
+
 def register_key_label(api_key: str, label: str) -> None:
     """Remember which plant an API key belongs to, so calls can be counted per plant (the key itself is never stored)."""
     if api_key:
@@ -74,6 +78,9 @@ def _classify(path: str) -> str:
 
 
 def _record_call(path: str, api_key: str) -> None:
+    tally = REQUEST_TALLY.get()
+    if tally is not None:
+        tally[0] += 1
     entry = (time.time(), path, _classify(path), _KEY_LABELS.get(_fingerprint(api_key), "unknown"))
     _CALL_LOG.append(entry)
     with _PENDING_LOCK:
@@ -141,9 +148,9 @@ class FoxESSClient:
         json_body: dict[str, Any] | None = None,
     ) -> Any:
         now = time.time()
-        _record_call(path, self.api_key)
         if _RATE_LIMITS.get(self._rate_limit_key, 0) > now:
             raise FoxESSError("FoxESS requests are paused after rate limiting. Try again later.")
+        _record_call(path, self.api_key)
         url = f"{self.base_url}{path}"
         headers = self._build_headers(path)
         try:

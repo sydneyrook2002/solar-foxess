@@ -20,7 +20,8 @@ from config import CACHE_TTL_SECONDS
 from solar_model.timeutil import parse_foxess_time
 from foxess_gateway import foxess, foxess_purpose
 from storage import StoredAccount, get_history_day, get_history_days, put_history_day
-from sun import is_daytime, solar_day_final
+from sun import is_daytime, solar_day_final, sun_phase
+from usage import note_saved
 from windows import local_ms, period_end
 
 
@@ -46,15 +47,30 @@ def stored_copy(sn: str, store_key: str, name: str, final_at: float, fresh_for: 
     return hit[0] if copy_is_good(hit, final_at, fresh_for) else None
 
 
-def behind_last_report(series: dict[str, dict[str, Any]], sn: str) -> bool:
-    """Whether the overview has a newer report from this inverter than the newest reading in these series."""
+def last_report(sn: str) -> datetime | None:
+    """When this inverter last reported, going by the overview held in memory."""
     reports = [
         parse_foxess_time(str(device.get("lastUpdateTime") or ""))
         for account in (peek_cached("overview") or {}).get("accounts", [])
         for device in account.get("devices", [])
         if device.get("deviceSN") == sn
     ]
-    report = next((r for r in reports if r is not None), None)
+    return next((r for r in reports if r is not None), None)
+
+
+def done_copy(key: str, sn: str) -> Any | None:
+    """Today's copy under `key`, once the day is over for this inverter: the sun has set, it has been quiet for 15 minutes,
+    and the copy was taken after it went quiet. Nothing more can arrive, so FoxESS is not asked again."""
+    report = last_report(sn)
+    if report is None or sun_phase() != "down":
+        return None
+    quiet_for = time.time() - report.replace(tzinfo=SOLAR_TIMEZONE).timestamp()
+    return get_cached(key, ttl=int(quiet_for - 600)) if quiet_for > 900 else None
+
+
+def behind_last_report(series: dict[str, dict[str, Any]], sn: str) -> bool:
+    """Whether the overview has a newer report from this inverter than the newest reading in these series."""
+    report = last_report(sn)
     if report is None:
         return False
     times = [parse_foxess_time(str(point.get("time") or "")) for s in series.values() for point in s.get("data", [])[-1:]]
@@ -78,6 +94,14 @@ def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: lis
         # Today is still changing, but FoxESS only reports every 5 minutes. Every screen and every period (today, 3 days, 7 days)
         # shares one copy for four minutes instead of each asking FoxESS again.
         live_key = f"live-day:{sn}:{day_iso}:{','.join(variables)}"
+        # Before sunrise there is nothing to read yet.
+        if now < day_start or (now < day_end and sun_phase() == "before"):
+            note_saved("asleep", getattr(acc, "name", "unknown"), "get_history_data")
+            return {v: {"variable": v, "unit": "", "name": v, "data": []} for v in variables}
+        over = done_copy(live_key, sn)
+        if over is not None:
+            note_saved("asleep", getattr(acc, "name", "unknown"), "get_history_data")
+            return over
         shared = get_cached(live_key, ttl=240)
         # ... unless the inverter has since reported something this copy does not have (asked at most once a minute).
         if shared is not None and (not behind_last_report(shared, sn) or get_cached(live_key, ttl=60) is not None):
@@ -89,6 +113,8 @@ def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: lis
             out[v] = hit[0]
         else:
             missing.append(v)
+    if finished and not missing:
+        note_saved("database", getattr(acc, "name", "unknown"), "get_history_data")
     if missing:
         client = foxess(acc)
         with fetch_purpose(finished):
@@ -142,6 +168,7 @@ def report_raw(acc: StoredAccount, sn: str, dimension: str, year: int, month: in
     final = solar_day_final(f"{year:04d}-{month or 1:02d}-{day or 1:02d}") if dimension == "day" else period_end(dimension, year, month, day) + 3600
     saved = stored_copy(sn, store_key, var, final, running_fresh)
     if saved is not None:
+        note_saved("database", getattr(acc, "name", "unknown"), "get_report")
         return saved["res"]
     client = foxess(acc)
     with fetch_purpose(time.time() >= final):
@@ -156,11 +183,19 @@ def fault_history_raw(acc: StoredAccount, sn: str, day_iso: str) -> Any:
     finished = time.time() >= final_ts
     saved = stored_copy(sn, day_iso, "faults", final_ts)
     if saved is not None:
+        note_saved("database", getattr(acc, "name", "unknown"), "get_fault_history")
         return saved["raw"]
+    live_key = f"live-faults:{sn}:{day_iso}"
+    over = None if finished else done_copy(live_key, sn)
+    if over is not None:
+        note_saved("asleep", getattr(acc, "name", "unknown"), "get_fault_history")
+        return over
     with fetch_purpose(finished):
         raw = foxess(acc).get_fault_history(sn, day_iso)
     if finished:
         put_history_day(sn, day_iso, {"faults": {"variable": "faults", "raw": raw}})
+    else:
+        set_cached(live_key, raw)
     return raw
 
 
@@ -175,11 +210,13 @@ def fetch_monthly_daily_kwh(acc_cfg: StoredAccount, sn: str, year: int, month: i
         month_end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=SOLAR_TIMEZONE).timestamp()
         saved = stored_copy(sn, store_key, "generation", month_end + 86_400, 1800, prefetched=stored)
         if saved is not None:
+            note_saved("database", getattr(acc_cfg, "name", "unknown"), "get_report")
             return set_cached(cache_key, saved["days"])
     client = foxess(acc_cfg)
     daily_map: dict[str, float] = {}
     try:
-        res = client.get_report(sn=sn, dimension="month", year=year, month=month, variables=["generation"])
+        with fetch_purpose(time.time() >= period_end("month", year, month, None) + 3600):
+            res = client.get_report(sn=sn, dimension="month", year=year, month=month, variables=["generation"])
         if isinstance(res, list) and res:
             for idx, val in enumerate(res[0].get("values", [])[:calendar.monthrange(year, month)[1]], start=1):
                 if isinstance(val, (int, float)) and val > 0:

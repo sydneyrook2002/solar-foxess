@@ -34,7 +34,8 @@ from storage import (
     update_account_primary_sn,
     workspace_id,
 )
-from sun import day_window_hours, is_daytime, update_site_center
+from sun import day_window_hours, is_daytime, update_site_center, sun_phase
+from usage import note_saved
 
 _TOTAL_KEYS_TO_ROUND = (
     "dcCapacityKwp", "inverterCapacityKw", "pvPower", "generationPower", "loadsPower", "feedinPower",
@@ -108,7 +109,7 @@ def empty_account_data(acc: StoredAccount) -> dict[str, Any]:
 
 def load_devices(acc: StoredAccount, client: FoxessConnection) -> list[dict[str, Any]]:
     """The plant's inverters (kept in the database copy for a while). A comparison plant only shows its own device."""
-    devices_resp = cached_foxess_read(f"devices:{acc.id}", 900, client.list_devices)
+    devices_resp = cached_foxess_read(f"devices:{acc.id}", 900, client.list_devices, acc.name)
     raw_devices = devices_resp.get("data", []) if isinstance(devices_resp, dict) else []
     if not acc.can_edit:
         raw_devices = [device for device in raw_devices if acc.primary_sn and device.get("deviceSN") == acc.primary_sn]
@@ -121,14 +122,14 @@ def load_plant_metadata(acc: StoredAccount, client: FoxessConnection, account_da
     if not acc.can_edit:
         return plant_details_by_id
     try:
-        plant_list_resp = cached_foxess_read(f"plants:{acc.id}", DEVICE_METADATA_SECONDS, client.get_plant_list)
+        plant_list_resp = cached_foxess_read(f"plants:{acc.id}", DEVICE_METADATA_SECONDS, client.get_plant_list, acc.name)
         plant_items = plant_list_resp.get("data", []) if isinstance(plant_list_resp, dict) else []
         for p_item in plant_items[:3]:
             sid = p_item.get("stationID")
             if not sid:
                 continue
             try:
-                p_det = cached_foxess_read(f"plant:{acc.id}:{sid}", DEVICE_METADATA_SECONDS, lambda: client.get_plant_detail(sid))
+                p_det = cached_foxess_read(f"plant:{acc.id}:{sid}", DEVICE_METADATA_SECONDS, lambda: client.get_plant_detail(sid), acc.name)
                 if isinstance(p_det, dict):
                     plant_details_by_id[sid] = {
                         "stationID": sid,
@@ -153,7 +154,7 @@ def load_plant_metadata(acc: StoredAccount, client: FoxessConnection, account_da
     except Exception:
         pass
     try:
-        mod_resp = cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list)
+        mod_resp = cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list, acc.name)
         if isinstance(mod_resp, dict):
             account_data["modules"] = mod_resp.get("data", [])
     except Exception:
@@ -165,7 +166,7 @@ def load_quota(acc: StoredAccount, client: FoxessConnection, account_data: dict[
     """Every linked plant's key has its own daily allowance, so the owner and the people comparing can all see it."""
     try:
         quota_key = f"quota:{acc.id}"
-        quota_resp = client.get_access_count() if force_refresh else cached_foxess_read(quota_key, 600, client.get_access_count)
+        quota_resp = client.get_access_count() if force_refresh else cached_foxess_read(quota_key, 3600, client.get_access_count, acc.name)
         if force_refresh and quota_resp is not None:
             set_cached(quota_key, quota_resp)
         if isinstance(quota_resp, dict):
@@ -209,7 +210,7 @@ def read_device_detail(acc: StoredAccount, client: FoxessConnection, sn: str) ->
     if not sn:
         return {}
     try:
-        det_res = cached_foxess_read(f"device:{acc.id}:{sn}", DEVICE_METADATA_SECONDS, lambda: client.get_device_detail(sn=sn))
+        det_res = cached_foxess_read(f"device:{acc.id}:{sn}", DEVICE_METADATA_SECONDS, lambda: client.get_device_detail(sn=sn), acc.name)
         if isinstance(det_res, dict):
             return det_res
     except Exception:
@@ -220,7 +221,7 @@ def read_device_detail(acc: StoredAccount, client: FoxessConnection, sn: str) ->
 def read_scheduler(acc: StoredAccount, client: FoxessConnection, sn: str, detail_data: dict[str, Any]) -> dict[str, Any] | None:
     if sn and isinstance(detail_data.get("function"), dict) and detail_data["function"].get("scheduler"):
         try:
-            sched_res = cached_foxess_read(f"scheduler:{acc.id}:{sn}", 900, lambda: client.get_scheduler(sn=sn))
+            sched_res = cached_foxess_read(f"scheduler:{acc.id}:{sn}", 900, lambda: client.get_scheduler(sn=sn), acc.name)
             if isinstance(sched_res, dict):
                 return sched_res
         except Exception:
@@ -457,6 +458,7 @@ CLOUD_DELAY = timedelta(seconds=30)      # time for FoxCloud to publish it
 SILENT_AFTER = timedelta(minutes=15)     # an inverter quiet this long is not waited for
 MIN_REASK = timedelta(seconds=60)        # a late report is asked for again, but never more often than this
 MIN_WAKE = timedelta(seconds=15)         # plants report seconds apart: do not wake for each one separately
+SILENT_RECHECK = timedelta(minutes=15)   # a silent inverter in daylight: how often to see whether it is back
 
 
 def plant_due_at(snapshot: dict[str, Any], now: datetime) -> datetime | None:
@@ -477,14 +479,19 @@ def plant_due_at(snapshot: dict[str, Any], now: datetime) -> datetime | None:
     return max(min(times), datetime.fromisoformat(read) + MIN_REASK) if read else min(times)
 
 
+def day_done(snapshot: dict[str, Any], now: datetime) -> bool:
+    """The sun is not up and this plant's inverter is not reporting: there is nothing to ask FoxESS for."""
+    return sun_phase(now) != "up" and plant_due_at(snapshot, now) is None
+
+
 def needs_reading(snapshot: dict[str, Any], now: datetime) -> bool:
     """Whether to ask FoxESS about this plant again, or keep what was read for it."""
     read = snapshot.get("readAt")
     if not read or snapshot.get("staleReading") or snapshot.get("status") == "error":
         return True
     due = plant_due_at(snapshot, now)
-    if due is None:  # silent or offline: look again at the ordinary live pace
-        return (now - datetime.fromisoformat(read)).total_seconds() >= live_ttl()
+    if due is None:  # silent or offline: look now and then while the sun is up, not at all once the day is done
+        return sun_phase(now) == "up" and now - datetime.fromisoformat(read) >= SILENT_RECHECK
     return now >= due
 
 
@@ -497,8 +504,12 @@ def next_report_at(snapshots: list[dict[str, Any]], now: datetime) -> datetime |
 def read_plants(accounts: list[StoredAccount], previous: dict[str, Any] | None, refresh: bool) -> list[dict[str, Any]]:
     """Every plant's snapshot: asked afresh when its reading is due (or on a forced refresh), else the one already held."""
     now = datetime.now(SOLAR_TIMEZONE)
-    held = {} if refresh or previous is None else {a.get("id"): a for a in previous.get("accounts", [])}
-    wanted = [a for a in accounts if a.id not in held or needs_reading(held[a.id], now)]
+    held = {} if previous is None else {a.get("id"): a for a in previous.get("accounts", [])}
+    # The Refresh button re-reads everything except plants whose day is done.
+    wanted = [a for a in accounts if a.id not in held or needs_reading(held[a.id], now) or (refresh and not day_done(held[a.id], now))]
+    for account in accounts:
+        if account not in wanted and day_done(held[account.id], now):
+            note_saved("asleep", account.name, "get_real_time_data")
     fresh: dict[str, dict[str, Any]] = {}
     if wanted:
         with ThreadPoolExecutor(max_workers=4) as executor:
@@ -565,6 +576,8 @@ def overview_compute(refresh: bool) -> dict[str, Any]:
                 age = time.time() - saved_at
                 if still_current(snap, age) or (not is_daytime() and age < 18 * 3600):
                     update_site_center(snap.get("accounts", []))
+                    for plant in snap.get("accounts", []):
+                        note_saved("database", plant.get("name", "unknown"), "overview")
                     return set_cached("overview", {**snap, "cached": True, "fromStore": True})
 
         accounts = load_accounts()

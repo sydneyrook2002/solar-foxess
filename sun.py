@@ -58,6 +58,16 @@ def is_daytime() -> bool:
     return start <= now.hour + now.minute / 60 < end
 
 
+def sun_phase(now: datetime | None = None) -> str:
+    """'before' the working day starts, 'up', or 'down' once the sun has set."""
+    now = now or datetime.now(SOLAR_TIMEZONE)
+    start, end = day_window_hours(now.date())
+    hour = now.hour + now.minute / 60
+    if hour < start:
+        return "before"
+    return "down" if hour >= end - 1.5 else "up"
+
+
 def solar_day_final(day_iso: str) -> float:
     """When a day's data stops changing: the end of that day's sun window (sunset plus 90 minutes), for today and for any past day.
     Anything fetched after that moment is the whole day and is kept for good; it is never fetched again."""

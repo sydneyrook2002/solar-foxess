@@ -74,7 +74,7 @@ class HistoryStoreTest(unittest.TestCase):
                     today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
                     n = len(calls)
                     # Daytime: today is never saved, and is shared for four minutes only (FoxESS reports every five).
-                    with patch.object(history_service, "solar_day_final", lambda d: time.time() + 3600):
+                    with patch.object(history_service, "solar_day_final", lambda d: time.time() + 3600), patch.object(history_service, "sun_phase", lambda: "up"):
                         server._history_day_series(acc, "SN9", today, ["generationPower"])
                         server._history_day_series(acc, "SN9", today, ["generationPower"])
                         self.assertEqual(len(calls), n + 1)

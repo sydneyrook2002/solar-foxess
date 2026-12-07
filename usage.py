@@ -14,7 +14,7 @@ from typing import Any
 
 from analytics import SOLAR_TIMEZONE
 from foxess_client import drain_pending_calls
-from foxess_gateway import add_call_listener
+from foxess_gateway import add_call_listener, current_reason, recent_calls
 from storage import add_foxess_usage, add_usage_log, get_foxess_usage, get_usage_log
 from weather_http import drain_weather_calls
 
@@ -40,13 +40,22 @@ def route_reason(path: str) -> str:
     return "user:" + "/".join(parts)
 
 
+def note_saved(kind: str, plant: str, op: str) -> None:
+    """A FoxESS request that was not needed: "database" (answered from what we stored) or "asleep" (inverter off or day done)."""
+    day = datetime.now(SOLAR_TIMEZONE).date().isoformat()
+    usage_add((day, kind, str(plant), current_reason(), op), skipped=1)
+
+
 def record_foxess_event(event: dict[str, Any]) -> None:
     day = datetime.fromtimestamp(event["at"], SOLAR_TIMEZONE).date().isoformat()
     key = (day, "foxess", event["plant"], event["reason"], event["op"])
     if event.get("skipped"):
         usage_add(key, skipped=1)
     else:
-        usage_add(key, n=1, ms=event["ms"])
+        sent = event.get("requests", 1)
+        usage_add(key, n=sent, ms=event["ms"])
+        hour = datetime.fromtimestamp(event["at"], SOLAR_TIMEZONE).hour
+        usage_add((day, "hour", event["plant"], f"{hour:02d}", "calls"), n=sent)  # shows that FoxESS is left alone once the day is done
 
 
 add_call_listener(record_foxess_event)
@@ -67,7 +76,7 @@ def flush_usage() -> None:
         rows[(day, label, "weather", host)] = rows.get((day, label, "weather", host), 0) + 1
     for ts, path, purpose, plant in drain_pending_calls():
         day = datetime.fromtimestamp(ts, SOLAR_TIMEZONE).date().isoformat()
-        key = (day, plant, purpose, path.rsplit("/", 1)[-1])
+        key = (day, plant, purpose, "/".join(path.split("/")[-2:]))
         rows[key] = rows.get(key, 0) + 1
     add_foxess_usage(rows)
     with _usage_pending_lock:
@@ -85,27 +94,43 @@ def usage_flush_loop() -> None:
             logging.getLogger("uvicorn.error").exception("usage flush failed")
 
 
-def build_report(days: int) -> dict[str, Any]:
-    """FoxESS calls made by this server, per day, split by why they were made and per plant."""
+def latest_calls(plants: set[str] | None, limit: int) -> list[dict[str, Any]]:
+    """The newest calls with who caused each, only for the plants named (a person sees their own list, not everyone's)."""
+    return [c for c in recent_calls(500) if plants is None or c["plant"] in plants][:limit]
+
+
+def build_report(days: int, plants: set[str] | None = None) -> dict[str, Any]:
+    """FoxESS calls made by this server, per day, split by why they were made and per plant, limited to `plants`."""
     flush_usage()
     since = (datetime.now(SOLAR_TIMEZONE).date() - timedelta(days=days - 1)).isoformat()
-    rows = get_foxess_usage(since)
+    rows = [r for r in get_foxess_usage(since) if plants is None or r["purpose"] == "weather" or r["plant"] in plants]
     per_day: dict[str, dict[str, Any]] = {}
     for r in rows:
-        d = per_day.setdefault(r["day"], {"day": r["day"], "total": 0, "byPurpose": {}, "byPlant": {}, "weather": {}})
+        d = per_day.setdefault(r["day"], {"day": r["day"], "total": 0, "byPurpose": {}, "byPlant": {}, "weather": {}, "calls": {}})
         if r["purpose"] == "weather":  # sunlight-provider requests are counted apart from FoxESS calls
             d["weather"][r["plant"]] = d["weather"].get(r["plant"], 0) + r["n"]
             continue
         d["total"] += r["n"]
+        call = f"{r['purpose']}|{r['endpoint']}"
+        d["calls"][call] = d["calls"].get(call, 0) + r["n"]
         d["byPurpose"][r["purpose"]] = d["byPurpose"].get(r["purpose"], 0) + r["n"]
         d["byPlant"][r["plant"]] = d["byPlant"].get(r["plant"], 0) + r["n"]
     # Why: FoxESS calls by the reason that started them, per day, and the database cost per screen or job.
-    log = get_usage_log(since)
+    log = [r for r in get_usage_log(since) if plants is None or r["source"] == "db" or r["plant"] in plants]
     today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
     by_reason: dict[str, dict[str, Any]] = {}
     db_by_reason: dict[str, dict[str, Any]] = {}
     today_by_plant_op: dict[tuple[str, str], int] = {}
+    saved = {"database": 0, "asleep": 0}
+    saved_by_plant: dict[str, int] = {}
+    by_hour = [0] * 24
     for r in log:
+        if r["day"] == today:
+            if r["source"] == "hour":
+                by_hour[int(r["reason"])] += r["n"]
+            elif r["source"] in ("foxess", "database", "asleep") and r["skipped"]:
+                saved["database" if r["source"] == "database" else "asleep"] += r["skipped"]
+                saved_by_plant[r["plant"]] = saved_by_plant.get(r["plant"], 0) + r["skipped"]
         if r["source"] == "foxess":
             row = by_reason.setdefault(r["reason"], {"reason": r["reason"], "calls": 0, "skipped": 0, "ms": 0, "today": 0})
             row["calls"] += r["n"]
@@ -139,6 +164,9 @@ def build_report(days: int) -> dict[str, Any]:
 
     return {
         "sync": local_first.status(),
+        "saved": {**saved, "byPlant": saved_by_plant},
+        "byHour": by_hour,
+        "recent": latest_calls(plants, 12),
         "byReason": sorted(by_reason.values(), key=lambda x: -x["calls"]),
         "db": sorted(db_by_reason.values(), key=lambda x: -x["ms"]),
         "quota": sorted(quota.values(), key=lambda x: -x["usedPct"]),

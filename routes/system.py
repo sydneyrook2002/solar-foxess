@@ -14,6 +14,7 @@ from storage import check_storage
 from storage import get_storage_mode
 from storage import list_stored_accounts
 import usage
+from accounts_store import load_accounts
 
 router = APIRouter()
 
@@ -21,14 +22,13 @@ router = APIRouter()
 @router.get("/api/usage")
 def get_foxess_usage_report(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]:
     """FoxESS calls made by this server, per day, split by why they were made and per plant."""
-    return usage.build_report(days)
+    return usage.build_report(days, {a.name for a in load_accounts()})
 
 
 @router.get("/api/usage/recent")
 def get_recent_foxess_calls(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
     """The newest FoxESS calls and skipped calls of this server process, with who caused each (for debugging)."""
-    from foxess_gateway import recent_calls
-    return {"calls": recent_calls(limit)}
+    return {"calls": usage.latest_calls({a.name for a in load_accounts()}, limit)}
 
 
 @router.get("/api/health")
