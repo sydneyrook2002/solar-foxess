@@ -377,15 +377,17 @@ function Hero({ account, data: loaded, date, settings, sunset }) {
   const modelLeft = w?.expectedFullDayAcKwh != null && w?.expectedAcKwh != null ? Math.max(0, w.expectedFullDayAcKwh - w.expectedAcKwh) : null;
   const hourNow = new Date(Date.now() + 19_800_000).getUTCHours() + 1;
   const modelNow = (w?.hourly || []).filter((h) => h.date === date && h.hour === hourNow).map((h) => h.expectedKw)[0];
-  const nowRatio = modelNow > 0.05 && num(t.generationPower) != null ? num(t.generationPower) / modelNow : null;
   // The anchor is the sunlight model: what is left is the model's own remaining output for a plant of this size and efficiency. The
   // morning's ratio is NOT carried into the afternoon (a plant that is high now and shaded later would be over-projected), and a
   // plant's own repeating pattern never lowers what the model says should be there: a shortfall is the finding, not the baseline.
   // Only when the plant is running ABOVE the model right now does the rest of the day follow the plant.
-  const leftRatio = nowRatio != null && nowRatio > 1 ? Math.min(1.5, nowRatio) : 1;
   // Against a healthy plant of this size, not against the plant's own fitted baseline (which already contains its own faults, so about
   // 100% of it is automatic). With no other plant to measure a healthy level on, the plant's own baseline is all there is.
   const healthyScale = w?.referencePrFactor > 0 && w?.expectedPrFactor > 0 ? Math.max(0.3, w.expectedPrFactor / w.referencePrFactor) : 1;
+  // Power right now against the same healthy yardstick. The hourly expectation uses the plant's own efficiency, so it is scaled up first:
+  // compared unscaled, a plant with a low fitted baseline reads 'above the model' and its whole day gets inflated.
+  const nowRatio = modelNow > 0.05 && num(t.generationPower) != null ? num(t.generationPower) / (modelNow / healthyScale) : null;
+  const leftRatio = nowRatio != null && nowRatio > 1 ? Math.min(1.5, nowRatio) : 1;
   const leftKwh = modelLeft != null ? (modelLeft / healthyScale) * leftRatio : null;
   // Hours still to come at which this plant has been consistently below the model on its finished days (shade, roof angle).
   const lowAhead = (shape?.lowWindows || []).filter((win) => win.to >= hourNow);
