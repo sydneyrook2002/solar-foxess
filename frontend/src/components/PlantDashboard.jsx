@@ -14,7 +14,7 @@ import RoofSunView from './RoofSunView';
 import { believableFit, directionSentence } from '../roofAngleReading';
 import { analyzePlantPeriods, analyzePlantWindow, compareWeatherPacing } from '../plantAnalysis';
 import { historyRows, nonnegative } from '../diagnosticReadings';
-import { MIN_DIM_MS } from '../updating';
+import { MIN_DIM_MS, reportLine, useNow } from '../updating';
 import { powerFlowReadings } from '../powerFlowReadings';
 import { buildInsights, verdict, partStatus } from '../plantInsights';
 import { diagnoseElectrical } from '../electricalDiagnosis';
@@ -387,6 +387,7 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
   const data = loaded.ready ? loaded : { ...loaded, rows: [], weather: null, series: [], model: null };
   const t = account.totals || {};
   const isToday = date === todayStr();
+  const clockNow = useNow();
   // The plant's own hour-by-hour pattern against the sunlight model, learned from its finished days (the server keeps it for an hour).
   const [shape, setShape] = useState(null);
   useEffect(() => {
@@ -460,6 +461,7 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
     <Card className="pd-hero" span="2">
       <p className="pd-eyebrow">{isToday ? 'Generated today' : `Generated on ${date}`}</p>
       <p className="pd-big">{energy != null ? f(energy, 2) : '—'}<span>kWh</span></p>
+      {isToday && !readAt && !silent && reportLine(account.devices?.[0]?.lastUpdateTime, clockNow) && <p className="pd-proj pd-reported">{account.updating ? 'Updating…' : reportLine(account.devices?.[0]?.lastUpdateTime, clockNow)}</p>}
       {isToday && readAt && <p className="pd-proj" data-tone="watch">Can't reach {account.staleReading.source === 'server' ? 'the app server' : 'FoxESS'} right now. These are the readings from <b>{readAt}</b>; they will update when it answers.</p>}
       {isToday && silent && <p className="pd-proj" data-tone="watch">{silent}</p>}
       {projected && (leftKwh >= 1
