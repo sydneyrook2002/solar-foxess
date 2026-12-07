@@ -11,7 +11,8 @@ import {
 import { resolveWeatherWithFallback } from '../openMeteoFallback';
 import { contributeWeather } from '../weatherContribute';
 import RoofSunView from './RoofSunView';
-import { believableFit, directionSentence } from '../roofAngleReading';
+import { sunPosition } from '../sunPosition';
+import { believableFit, directionSentence, oneSidedShortfall, twoCauses } from '../roofAngleReading';
 import { analyzePlantPeriods, analyzePlantWindow, compareWeatherPacing } from '../plantAnalysis';
 import { historyRows, nonnegative } from '../diagnosticReadings';
 import { MIN_DIM_MS, reportLine, useNow } from '../updating';
@@ -335,12 +336,12 @@ function Header({ account, date, setDate, v, conf }) {
   return (
     <header className="pd-header">
       <div>
-        <div className="pd-title"><h1>{account.name}</h1>{conf?.provisional ? <span className="pd-chip" data-tone="info" title="The details came from another user and the output does not fit the roof angle entered, so the verdicts are provisional.">Details need confirming</span> : v ? <span className="pd-chip" data-tone={v.tone}>{v.text}</span> : <span className="pd-skel pd-bone" style={{ height: 24, width: 96, borderRadius: 12 }} />}{conf && <span className="pd-chip pd-conf" data-level={conf.level} title={`${conf.basis}. More data and verified details make the verdicts more reliable.`}>{conf.label}</span>}</div>
+        <div className="pd-title"><h1>{account.name}</h1>{conf?.provisional ? <span className="pd-chip" data-tone="info" title="The details came from another user and the output does not fit the roof angle entered, so the verdicts are provisional.">{conf.shade ? 'Shade or details to check' : 'Details need confirming'}</span> : v ? <span className="pd-chip" data-tone={v.tone}>{v.text}</span> : <span className="pd-skel pd-bone" style={{ height: 24, width: 96, borderRadius: 12 }} />}{conf && <span className="pd-chip pd-conf" data-level={conf.level} title={`${conf.basis}. More data and verified details make the verdicts more reliable.`}>{conf.label}</span>}</div>
         <p className="pd-sub">
           <MapPin size={13} aria-hidden="true" />{meta?.locationLabel || 'Location not set'}
           {account.dcCapacityKwp ? ` · ${account.dcCapacityKwp} kWp` : ''}
           {meta?.facingCardinal ? ` · faces ${meta.facingCardinal}` : ''}
-          {conf?.provisional && <small className="pd-why"> · The model cannot judge this plant until the owner confirms the roof direction, tilt and panel count. The verdicts below are provisional.</small>}
+          {conf?.provisional && <small className="pd-why"> · {conf.shade ? `${twoCauses(conf.shade)} Check both: if the roof differs from Settings, correct it there. Until then the verdicts below are provisional.` : 'The model cannot judge this plant until the owner confirms the roof direction, tilt and panel count. The verdicts below are provisional.'}</small>}
           {!conf?.provisional && v?.reason && v.tone !== 'good' && <small className="pd-why"> · {v.reason}</small>}
           {conf && conf.level !== 'solid' && conf.steps.length > 0 && <small className="pd-why"> · {conf.basis}. To raise confidence: {conf.steps.join('; ')}.</small>}
           {(account.siteSource === 'community' || account.dcSource === 'community') && <small className="pd-unverified" title="Details came from another user of this app, not the plant's owner. They may be wrong."> · details from another user, unverified</small>}
@@ -496,7 +497,11 @@ function FlowCard({ flow, device, account, profile, date, expectedKw, active }) 
   const strings = [1, 2, 3, 4].map((n) => ({ n, v: num(t[`pv${n}Volt`]), a: num(t[`pv${n}Current`]), w: num(t[`pv${n}Power`]) })).filter((s) => s.v > 0 || s.a > 0);
   const loss = flow.pv != null && flow.ac != null ? Math.max(0, flow.pv - flow.ac) : null;
   // What the sunlight allows right now, not the nameplate: 2.3 kW from a 3.7 kWp array is fine at 10 am.
-  const sunShare = expectedKw > 0.2 && flow.ac != null ? (flow.ac / expectedKw) * 100 : null;
+  // Not judged with a low sun: the figure for the current hour is a forecast, and near sunset it is far too rough (it read 179%).
+  const lat = Number(account.siteMeta?.latitude); const lon = Number(account.siteMeta?.longitude);
+  const clockAt = new Date((isToday ? Date.now() : flow.peakTs || 0) + 19_800_000);
+  const lowSun = !!(lat && lon) && sunPosition(lat, lon, date, clockAt.getUTCHours() + clockAt.getUTCMinutes() / 60).elevation < 25;
+  const sunShare = !lowSun && expectedKw > 0.2 && flow.ac != null ? (flow.ac / expectedKw) * 100 : null;
   const dcShare = sunShare;
   const acShare = profile.acKw && flow.ac != null ? (flow.ac / profile.acKw) * 100 : null;
   const grid = flow.phases?.[0];
@@ -514,7 +519,8 @@ function FlowCard({ flow, device, account, profile, date, expectedKw, active }) 
           <small>Panels</small>
           <strong>{f(flow.pv, 2) ?? '–'}<em>kW</em></strong>
           {dcShare != null && <Bar v={dcShare} />}
-          {dcShare != null && <p><b>{f(dcShare, 0)}%</b> of what the sunlight model gives a healthy plant right now (about {f(expectedKw, 2)} kW out)</p>}
+          {dcShare != null && <p><b>{f(dcShare, 0)}%</b> of what the sunlight {isToday ? 'forecast for this hour' : 'model'} gives a healthy plant (about {f(expectedKw, 2)} kW out)</p>}
+          {lowSun && live && <p>The sun is low, so this moment is not compared. The day's total above is the fair check.</p>}
           <small className="pd-cap">Sunlight turned into DC power</small>
         </div>
         <div className="pd-pipe" data-on={flow.pv > 0.005} aria-hidden="true"><i /></div>
@@ -535,7 +541,7 @@ function FlowCard({ flow, device, account, profile, date, expectedKw, active }) 
           <p>{grid?.volts ? <><b>{f(grid.volts, 0)} V</b>{grid.frequency ? ` · ${f(grid.frequency, 1)} Hz` : ''}{grid.volts >= (profile.gridWarn || 245) ? ', high' : ', normal'}{live || !isToday ? '' : ' · idle'}</> : ''}</p>
           <small className="pd-cap">{hasLoad ? 'Power reaching your home and the grid' : 'Power leaving the inverter, and the grid voltage. With no CT meter, what your home uses and what reaches the grid are not known.'}</small>
         </div>
-      </div></div>
+      </div>{!hasLoad && <p className="pd-flownote">No CT meter, so home use and grid export are not known.</p>}</div>
       {sun && (
         <div className="pd-sunstrip">
           <p className="pd-sunhead"><b>{isToday ? 'Daylight today' : `Daylight on ${date}`}</b>{left ? <span>{f(pctDay, 0)}% used · {Math.floor(left / 3_600_000)} h {Math.round((left % 3_600_000) / 60_000)} min left</span> : <span>{f(sun.dayLengthH, 1)} h of daylight</span>}</p>
@@ -720,7 +726,7 @@ function IssuesCard({ insights, diagnosis, onOpenSettings, rows, date, profile, 
     <Card title="Where to look" icon={Compass} className="pd-issues" span="2"
       subtitle={r.open.length ? `${r.open.length} area${r.open.length === 1 ? '' : 's'} to look at, ${r.clear.length} checked and fine` : 'Nothing needs attention today'}
       help="Every finding is grouped by where the loss comes from: the grid, shade, the panels, the inverter, dust or the plant details. An area with no data is never shown as fine.">
-      {provisional && <p className="pd-foot" data-tone="watch"><b>Provisional.</b> These findings rest on roof details entered by someone else, and the output does not fit them. Treat every verdict here as a pointer until the owner confirms the direction, tilt and panel count.</p>}
+      {provisional && <p className="pd-foot" data-tone="watch"><b>Provisional.</b> These findings rest on roof details entered by someone else, and the output does not fit them. Treat every verdict here as a pointer until the owner {oneSidedShortfall(orient) ? `says whether something shades the panels in the ${oneSidedShortfall(orient).side} and confirms the direction and tilt` : 'confirms the direction, tilt and panel count'}.</p>}
       <ul className="pd-areas" role="tablist" aria-label="Root-cause areas">
         {r.areas.map((a) => {
           const Icon = AREA_ICON[a.area];
@@ -861,7 +867,7 @@ function RoofAngleNote({ res }) {
     ? <>A roof facing about <b>{compassName(fit.facingDeg)}</b>, tilted about <b>{fit.tiltDeg}°</b> would give this output. So either the angle entered is wrong (check the roof's real direction and slope; the slope is best measured with the tilt helper in Settings) or the roof is as entered and the low hours are shaded. {lows.length ? 'A shadow on one side looks like a roof leaning the other way, so look at the roof at that hour.' : ''}</>
     : res.verdict === 'ok'
       ? <>The angle entered explains the shape of a clear day within the normal scatter, so this is not a direction problem. Look at the roof at that hour.</>
-      : <>No believable roof angle reproduces this output, so a wrong direction does not explain it. Shade, a wrong panel count or panels on two roof planes could. Look at the roof at that hour.</>;
+      : <>No believable roof angle reproduces this output, so a wrong direction does not explain it. Shade{oneSidedShortfall(res) ? '' : ', a wrong panel count'} or panels on two roof planes could. Look at the roof at that hour.</>;
   if (lows.length) {
     return (
       <div className="pd-foot" data-tone="watch">
@@ -1558,8 +1564,11 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
     if (!pts.length) return null;
     const at = isToday ? Date.now() : peakRow?.timestamp;
     if (!at) return null;
-    const near = pts.reduce((b, p) => (Math.abs(p[0] - at) < Math.abs(b[0] - at) ? p : b), pts[0]);
-    return Math.abs(near[0] - at) <= 1_800_000 ? near[1] : null;
+    // Between two model points, read the line joining them rather than jumping to whichever is nearer.
+    const before = pts.filter((p) => p[0] <= at).at(-1); const after = pts.find((p) => p[0] > at);
+    if (before && after && after[0] - before[0] <= 3_600_000) return before[1] + ((after[1] - before[1]) * (at - before[0])) / (after[0] - before[0]);
+    const near = before && (!after || at - before[0] <= after[0] - at) ? before : after;
+    return near && Math.abs(near[0] - at) <= 1_800_000 ? near[1] : null;
   }, [data.weather, isToday, peakRow]);
   const partsVisible = !data.ready || (data.weather?.timeOfDay || []).filter((p) => p.vsExpectedPct != null && p.samples >= 12).length >= 2;
   const rowCount = 2 + (partsVisible ? 1 : 0) + (!data.ready || data.match ? 1 : 0);

@@ -4,6 +4,7 @@ import { Card } from './PlantDashboard';
 import './dashboard.css';
 import { getUsage, answerSuggestion, createAccount, deleteAccount, loginWithFoxess, testAccountConnection, updateAccount } from '../api';
 import { distanceKm } from '../geo';
+import { RoofThumb } from './Roof3D';
 import SiteSetupEditor, { buildArraySpecSummary } from './SiteSetupEditor';
 
 const REASONS = [
@@ -422,6 +423,7 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
     }
     return (
       <li className="pd-plant">
+        <RoofThumb meta={acc.siteMeta} />
         <div className="pd-plant-main">
           <div className="pd-plant-name">
             <i className="pd-status" data-on={online > 0} aria-hidden="true" />

@@ -89,7 +89,9 @@ def fit_orientation(obs: list[dict[str, Any]], lat: float, lon: float, entered_t
         if rms > GOOD_FIT_RMS:
             verdict = "mismatch"
     angular = lambda a, b: abs((a - b + 180) % 360 - 180)  # noqa: E731
+    direction_tilt = entered_tilt if entered_tilt is not None else best[1]
     return {
+        "direction": direction_estimate(obs, lat, lon, direction_tilt),
         "verdict": verdict,
         "angleFits": best[0] <= GOOD_FIT_RMS and (entered is None or entered["rms"] - best[0] >= CLEAR_GAIN),
         "noiseFloor": GOOD_FIT_RMS,
@@ -103,6 +105,27 @@ def fit_orientation(obs: list[dict[str, Any]], lat: float, lon: float, entered_t
             "count": len(near),
         },
     }
+
+
+def direction_estimate(obs: list[dict[str, Any]], lat: float, lon: float, tilt: float) -> dict[str, Any]:
+    """Which way the panels face, going only by the output, at the tilt entered. `obs` are already the clear hours.
+
+    Says so only when the output really pins it down: some direction explains the day, turning the roof changes the fit by more than
+    the noise, and the directions that fit about as well span a quarter turn at most. Otherwise `canTell` is False and `why` says which
+    of those failed. On low roofs this is the usual answer: turning a nearly flat panel hardly changes what it makes."""
+    scores = [(_score(obs, _predictions(obs, lat, lon, tilt, f))[0], f) for f in FACING_GRID]
+    scores = [s for s in scores if math.isfinite(s[0])]
+    if not scores:
+        return {"canTell": False, "why": "few"}
+    best_rms, best = min(scores)
+    if max(scores)[0] - best_rms < CLEAR_GAIN:
+        return {"canTell": False, "why": "flat"}
+    if best_rms > GOOD_FIT_RMS:
+        return {"canTell": False, "why": "noFit"}
+    offsets = [(f - best + 180) % 360 - 180 for r, f in scores if r <= best_rms + 0.01]
+    if max(offsets) - min(offsets) > 90:
+        return {"canTell": False, "why": "wide"}
+    return {"canTell": True, "facingDeg": best, "fromDeg": (best + min(offsets)) % 360, "toDeg": (best + max(offsets)) % 360}
 
 
 def date_of(iso: str) -> date:

@@ -1,6 +1,8 @@
 // How far to trust this plant's verdicts. It is a plain count of what the plant has: details that are verified and
 // enough finished days of output set against the measured sunlight. It does NOT wait for the plant's own sunny days: a plant with
 // shade or a fault never reaches them, and the sunlight model is the anchor, not the plant's own best. More days raise it on its own.
+import { oneSidedShortfall } from './roofAngleReading';
+
 const SOLID_DAYS = 10;
 const DAY_FLOOR_CUF = 0.17;
 
@@ -36,5 +38,5 @@ export function plantConfidence({ account = {}, weather, series = [], orient = n
   // Details from someone else AND output that does not fit the roof angle entered: the model's inputs are in doubt, so every verdict built on
   // them is provisional until the owner confirms the roof direction, tilt and panel count.
   const provisional = fromOthers && orient?.verdict === 'mismatch';
-  return { level, label, basis, steps, clear, days, provisional };
+  return { level, label, basis, steps, clear, days, provisional, shade: oneSidedShortfall(orient) };
 }
