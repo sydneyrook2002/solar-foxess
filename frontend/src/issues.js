@@ -25,7 +25,7 @@ export const CHECKS = {
 const RANK = { issue: 3, watch: 2, info: 1, good: 0 };
 const worst = (a, b) => (RANK[b] > RANK[a] ? b : a);
 
-export function buildIssues({ diagnosis, insights, quality }) {
+export function buildIssues({ diagnosis, insights, quality, baseline }) {
   const groups = Object.fromEntries(AREAS.map((a) => [a, { area: a, tone: null, items: [], good: [] }]));
   (diagnosis || []).forEach((d) => {
     const g = groups[DIAG_AREA[d.area]];
@@ -47,6 +47,16 @@ export function buildIssues({ diagnosis, insights, quality }) {
     const item = { id: 'quality', tone: low ? 'watch' : 'good', title: low ? `Only ${Math.round(quality.coverage * 100)}% of the daylight readings arrived` : `${Math.round(quality.coverage * 100)}% of the daylight readings arrived`, body: `${quality.samples} of about ${quality.expected} readings (one every ~${quality.stepMin} min). Longest silence ${quality.gapMin} min.${low ? ' Gaps weaken every verdict on this page and hide short dips.' : ''}` };
     g.tone = g.tone ? worst(g.tone, item.tone) : item.tone;
     (low ? g.items : g.good).push(item);
+  }
+  // Panels and Dust are judged against the plant's own learned level, which already contains any permanent loss. When that level is far under
+  // a healthy plant's, 'fine' would hide the loss, so those two say what they cannot see.
+  const own = Number(baseline?.ownPr); const ref = Number(baseline?.refPr);
+  if (baseline?.fitted && own > 0 && ref > 0 && own < 0.7 * ref) {
+    const note = { tone: 'watch', title: `Judged against this plant's own usual level, which is only ${Math.round((100 * own) / ref)}% of a healthy plant's`, body: 'A loss that has always been there is part of that usual level, so this check cannot see it. Look at the Output and Shade findings, and confirm the plant details with the owner.' };
+    for (const a of ['Panels', 'Dust']) {
+      const g = groups[a];
+      if (g.tone == null || g.tone === 'good' || g.tone === 'info') { g.tone = 'watch'; g.items.push({ id: `base-${a}`, ...note }); }
+    }
   }
   const areas = AREAS.map((a) => {
     const g = groups[a];

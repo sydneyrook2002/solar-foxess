@@ -317,7 +317,7 @@ export default function SiteSetupEditor({
         </div>
         <p className="sp-site-hint">
           Bifacial panels also collect light bounced up from the roof. Only one gain has been measured so far: panels on a raised frame over a white roof make about 8% more than the same panels over an ordinary roof (one white roof against two frame roofs about 1 km away).
-          Nothing is assumed for any other roof, so choosing a different mounting or surface changes nothing in the model. Set both if yours is a frame over white.
+          Nothing is assumed for any other roof, so choosing a different mounting or surface changes nothing in the model. Set both if yours is a frame over white. This only holds for bifacial (two-sided) panels: with ordinary single-sided panels, leave the roof surface unset.
         </p>
         <div className="sp-pill-picker" role="group" aria-label="How the panels are mounted">
           <span className="sp-site-sub inline-flex items-center mr-1">Mounting:</span>

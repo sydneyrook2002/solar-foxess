@@ -1,3 +1,4 @@
+import { directionSentence } from './roofAngleReading.js';
 // Turns raw telemetry, weather model and cleaning stats into a short ranked list of findings.
 // Each finding carries a plain-language explanation (learn) so the page teaches as well as reports.
 import { clippedRun } from './electricalDiagnosis.js';
@@ -247,7 +248,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     const afternoonStrong = leanOff && windows[0].to <= 12;   // the low hours are in the morning
     const hh = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
     const cause = leanOff
-      ? ` Against this roof's own sunlight model it is consistently low at ${windows.map((w) => `${hh(w)} (about ${w.medianPct}% of its usual level, low on ${w.lowDays} of ${w.days} days)`).join(' and ')}, while the rest of the day is close to normal, so the panels and inverter can deliver. ${orient.angleFits ? 'A roof leaning another way would explain that, so either the direction entered in Settings is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${windows.some((w) => w.days < 8) ? ` Only ${Math.min(...windows.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`
+      ? ` Against this roof's own sunlight model it is consistently low at ${windows.map((w) => `${hh(w)} (about ${w.medianPct}% of its usual level, low on ${w.lowDays} of ${w.days} days)`).join(' and ')}, while the rest of the day is close to normal, so the panels and inverter can deliver. ${directionSentence(orient) ? ` ${directionSentence(orient)}` : orient.angleFits ? 'A roof leaning another way would explain that, so either the direction entered in Settings is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${windows.some((w) => w.days < 8) ? ` Only ${Math.min(...windows.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`
       : '';
     out.push({
       key: 'fleet', tone: level <= 70 ? 'issue' : 'watch', rank: 0,
@@ -266,8 +267,8 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     const morning = lowWins[0].to <= 12;
     out.push({
       key: 'roofdir', tone: 'watch', rank: 1,
-      title: `${lowWins.map(hh).join(' and ')} runs below the sunlight model on most days`,
-      body: `Against the sunlight model for this roof as entered in Settings, ${lowWins.map((w) => `${hh(w)} makes about ${w.medianPct}% of this plant's usual level (low on ${w.lowDays} of ${w.days} days)`).join(' and ')}. A dip that comes at the same hours every day is not cloud. ${orient.angleFits ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
+      title: directionSentence(orient) ? `${lowWins.map(hh).join(' and ')} is low, but other hours are far above the model: the roof angle may be wrong` : `${lowWins.map(hh).join(' and ')} runs below the sunlight model on most days`,
+      body: `Against the sunlight model for this roof as entered in Settings, ${lowWins.map((w) => `${hh(w)} makes about ${w.medianPct}% of this plant's usual level (low on ${w.lowDays} of ${w.days} days)`).join(' and ')}. A dip that comes at the same hours every day is not cloud. ${directionSentence(orient) ? directionSentence(orient) : orient.angleFits ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
       learn: {
         what: 'Every hour of the day is compared with what the sunlight model says this roof should give at that hour, on all of its finished days, in any weather. Other plants are not used: roofs that face another way follow a different shape.',
         why: 'The rest of the day is close to normal, so the panels, strings and inverter can deliver. A shadow can only lower output, so the usual causes are a fixed shadow at those hours or a roof direction or tilt that differs from Settings.',

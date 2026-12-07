@@ -15,9 +15,9 @@ from accounts_store import get_account_or_404
 from cache import get_cached, set_cached
 from history_service import history_range
 from overview_service import overview_any_age
-from solar_model.geometry import sun_position
+from solar_model.geometry import sun_position, tilted_irradiance
 from solar_model.orientation import date_of, fit_orientation
-from solar_model.profile import hour_profile
+from solar_model.profile import hour_kw_table, hour_profile
 from solar_model.reference import MODEL_LAG_MS
 from solar_model.yield_by_angle import suggest_rotation
 from solar_model.site import resolve_site_profile
@@ -69,11 +69,17 @@ def orientation_check_data(account_id: str, days: int = DEFAULT_DAYS, refresh: b
         return {"verdict": "unknown", "reason": "The plant needs a pinned location and an inverter before the roof angle can be checked."}
 
     hourly: list[dict[str, Any]] = []
+    model_kw: dict[tuple[str, int], float] = {}   # what the solar model (healthy plant, this roof as entered) gives each hour
     for chunk_start in range(0, days, WEATHER_WINDOW_DAYS):  # the weather window is limited to a week at a time
         a = first + timedelta(days=chunk_start)
         b = min(last, a + timedelta(days=WEATHER_WINDOW_DAYS - 1))
         weather = get_account_weather_data(account_id, 24, a.isoformat(), b.isoformat(), False)
         hourly += [h for h in (weather or {}).get("hourly", []) if h.get("ghiWm2") is not None and h.get("date")]
+        own, ref = (weather or {}).get("expectedPrFactor"), (weather or {}).get("referencePrFactor")
+        if own and ref:  # the hourly expectation uses the plant's own efficiency; scale it to the physics model
+            for h in (weather or {}).get("hourly", []):
+                if h.get("expectedKw") is not None and h.get("date"):
+                    model_kw[(h["date"], h["hour"])] = float(h["expectedKw"]) * float(ref) / float(own)
     begin_ms = int(datetime.combine(first, datetime.min.time()).replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
     end_ms = int(datetime.combine(last, datetime.max.time()).replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
     series = history_range(acc, sn, begin_ms, end_ms, ["pvPower", "generationPower"])
@@ -90,6 +96,26 @@ def orientation_check_data(account_id: str, days: int = DEFAULT_DAYS, refresh: b
     tilt_deg, facing_deg = angle.get("tiltDeg", profile.get("tiltDeg")), angle.get("facingDeg", profile.get("facingDeg"))
     if tilt_deg is not None and facing_deg is not None:
         result["hourProfile"] = hour_profile(obs, float(lat), float(lon), float(tilt_deg), float(facing_deg))
+        # Real kW against the solar model's kW for the same hours (AC against AC), so the page can draw the gap.
+        ac = _hourly_power(series, "generationPower")
+        best = result.get("best") or {}
+        ghi_of = {(h["date"], h["hour"]): float(h["ghiWm2"]) for h in hourly}
+
+        def alt_kw(d: str, hr: int) -> float | None:
+            """The model's kW for this hour if the roof were at the best-fit angle: entered-angle kW scaled by the sunlight ratio between the two angles."""
+            ghi = ghi_of.get((d, hr))
+            if ghi is None or best.get("tiltDeg") is None or best.get("facingDeg") is None:
+                return None
+            here = tilted_irradiance(ghi, float(lat), float(lon), date_of(d), hr, float(tilt_deg), float(facing_deg))
+            there = tilted_irradiance(ghi, float(lat), float(lon), date_of(d), hr, float(best["tiltDeg"]), float(best["facingDeg"]))
+            return model_kw[(d, hr)] * there / here if here > 1 else None
+
+        table = hour_kw_table([
+            {"date": d, "hour": hr, "real": kw, "model": model_kw[(d, hr)], "alt": alt_kw(d, hr)}
+            for (d, hr), kw in ac.items() if (d, hr) in model_kw and 8 <= hr <= 17
+        ])
+        for entry in result["hourProfile"].get("hours", []):
+            entry.update(table.get(entry["hour"], {}))
     # A design estimate, separate from the fit above: what a different direction or tilt would give over a typical year here.
     if profile.get("tiltDeg") is not None and profile.get("facingDeg") is not None:
         result["rotation"] = suggest_rotation(float(lat), float(lon), float(profile["tiltDeg"]), float(profile["facingDeg"]), profile.get("mounting"))

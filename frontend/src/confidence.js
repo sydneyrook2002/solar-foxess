@@ -12,7 +12,7 @@ export function clearDayCount(series = [], kwp) {
   return { clear: days.filter((k) => k >= cutoff).length, days: days.length };
 }
 
-export function plantConfidence({ account = {}, weather, series = [] }) {
+export function plantConfidence({ account = {}, weather, series = [], orient = null }) {
   const meta = account.siteMeta || {};
   const kwp = Number(account.dcCapacityKwp) || 0;
   const { clear, days } = clearDayCount(series, kwp);
@@ -33,5 +33,8 @@ export function plantConfidence({ account = {}, weather, series = [] }) {
   else if (!fromOthers && hasAim && sunlight && days >= SOLID_DAYS) level = 'solid';
   const label = { early: 'Early read', fair: 'Fair confidence', solid: 'Solid confidence' }[level];
   const basis = hasSize ? `${days} finished day${days === 1 ? '' : 's'} compared with the measured sunlight` : 'panel size not set';
-  return { level, label, basis, steps, clear, days };
+  // Details from someone else AND output that does not fit the roof angle entered: the model's inputs are in doubt, so every verdict built on
+  // them is provisional until the owner confirms the roof direction, tilt and panel count.
+  const provisional = fromOthers && orient?.verdict === 'mismatch';
+  return { level, label, basis, steps, clear, days, provisional };
 }
