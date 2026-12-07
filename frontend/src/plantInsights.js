@@ -18,6 +18,8 @@ export function partStatus(p, isToday = true) {
   return d.getUTCHours() * 60 + d.getUTCMinutes() >= Number(m[3]) * 60 + Number(m[4]) ? 'done' : 'live';
 }
 
+const MIN_PACING_HOURS = 4;
+
 export function buildInsights({ isToday = true, date, account, flow, weather, previousWeather, match, pacing, cleaning, rows, device, soil, profile, diagnosis, lean, orient }) {
   const noise = Math.max(5, Math.round(soil?.model?.noise ?? 8));
   const out = [];
@@ -77,7 +79,10 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
   }
 
   // Both days need real sunlight behind them: a ratio of two tiny numbers swings wildly.
-  if (pacing && pacing.yesterdayKwh > 0.2 && pacing.yesterdayExpected >= 1 && pacing.todayExpected >= 1) {
+  // A short early window is the least reliable stretch of the day for the satellite sunlight (low sun, cloud placed an hour off), so the day-before
+  // verdict waits until the matched window spans at least 4 hours; the 'Same hours' card still shows the raw figures meanwhile.
+  const matchedHours = match?.first != null && match?.last != null ? (match.last - match.first) / 3600000 : 0;
+  if (pacing && matchedHours >= MIN_PACING_HOURS && pacing.yesterdayKwh > 0.2 && pacing.yesterdayExpected >= 1 && pacing.todayExpected >= 1) {
     const raw = (pacing.todayKwh / pacing.yesterdayKwh - 1) * 100;
     const weatherEffect = (pacing.todayExpected / pacing.yesterdayExpected - 1) * 100;
     const adjusted = ((pacing.todayKwh / pacing.todayExpected) / (pacing.yesterdayKwh / pacing.yesterdayExpected) - 1) * 100;
@@ -124,14 +129,15 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     });
   }
   if (pw && pw.clear && pw.jumpPct >= 3) {
+    const washedSince = ow && ow.date >= pw.date; // this plant was washed after the neighbour: the "wash yours" advice is already done
     out.push({
-      key: 'wash', tone: 'watch', rank: 1,
+      key: 'wash', tone: washedSince ? 'info' : 'watch', rank: 1,
       title: `${pw.plant}'s wash lifted it ${pct(pw.jumpPct)} above yours`,
       body: `Before the wash on ${pw.date} it made ${pct(pw.beforePct)} of your per-kWp output day after day (steady within ±${pw.noisePct.toFixed(1)}%). Since then it is ${pct(pw.jumpPct)} higher against yours. That gap is consistent with the dust it removed.`,
       learn: {
         what: `Two plants close enough to share a sky should keep the same ratio from day to day. ${pw.plant} kept a steady ratio against yours for ${pw.beforeDays} days, then jumped by ${pct(pw.jumpPct)} after its wash. That jump is measured, not modelled.`,
         why: 'No other change was logged for that plant besides the wash, so the jump is consistent with the energy dust was costing it. Roof direction and local sky can differ between the two plants, so the comparison is approximate.',
-        action: pw.afterDays < 3 ? `Only ${pw.afterDays} day since the wash, so treat the number as preliminary. Wash yours and log it: your own before and after will confirm it.` : 'Wash yours and log it: your own before and after will confirm the gain.',
+        action: washedSince ? `You washed on ${ow.date}. Your own result against ${ow.peer} will be measured after ${MIN_AFTER_DAYS} full days, and that settles whether dust was costing you too.` : pw.afterDays < 3 ? `Only ${pw.afterDays} day since the wash, so treat the number as preliminary. Wash yours and log it: your own before and after will confirm it.` : 'Wash yours and log it: your own before and after will confirm the gain.',
       },
     });
   } else if (m && m.verdict === 'washed') {
@@ -265,10 +271,13 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
   if (lowWins.length) {
     const hh = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
     const morning = lowWins[0].to <= 12;
+    // The entered tilt may simply be too flat: a much steeper tilt that clearly fits better is a rival to a fixed shadow.
+    const steeperFits = !!(orient.entered && orient.best && orient.best.tiltDeg - orient.entered.tiltDeg >= 15 && orient.entered.rms - orient.best.rms >= 0.04);
+    const unverifiedSite = account?.siteSource === 'community' || account?.dcSource === 'community';
     out.push({
       key: 'roofdir', tone: 'watch', rank: 1,
       title: directionSentence(orient) ? `${lowWins.map(hh).join(' and ')} is low, but other hours are far above the model: the roof angle may be wrong` : `${lowWins.map(hh).join(' and ')} runs below the sunlight model on most days`,
-      body: `Against the sunlight model for this roof as entered in Settings, ${lowWins.map((w) => `${hh(w)} makes about ${w.medianPct}% of this plant's usual level (low on ${w.lowDays} of ${w.days} days)`).join(' and ')}. A dip that comes at the same hours every day is not cloud. ${directionSentence(orient) ? directionSentence(orient) : orient.angleFits ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
+      body: `Against the sunlight model for this roof as entered in Settings, ${lowWins.map((w) => `${hh(w)} makes about ${w.medianPct}% of this plant's usual level (low on ${w.lowDays} of ${w.days} days)`).join(' and ')}. A dip that comes at the same hours every day is not cloud. ${directionSentence(orient) ? directionSentence(orient) : steeperFits ? `A roof steeper than the ${Math.round(orient.entered.tiltDeg)}° entered would give the same slide (the output fits best at ${Math.round(orient.best.tiltDeg)}°, ${Math.round(100 * (1 - orient.best.rms / orient.entered.rms))}% closer than as entered), so shade is only one of two explanations${unverifiedSite ? ', and the roof details came from another user' : ''}. Check the real slope before blaming a shadow.` : orient.angleFits ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
       learn: {
         what: 'Every hour of the day is compared with what the sunlight model says this roof should give at that hour, on all of its finished days, in any weather. Other plants are not used: roofs that face another way follow a different shape.',
         why: 'The rest of the day is close to normal, so the panels, strings and inverter can deliver. A shadow can only lower output, so the usual causes are a fixed shadow at those hours or a roof direction or tilt that differs from Settings.',
