@@ -362,12 +362,14 @@ function Header({ account, date, setDate, v, conf }) {
 
 /* ------------------------------------------------------------------ hero */
 // An inverter that has stopped reporting in daylight: its last values (often zeros from yesterday evening) say nothing about now.
-function silentSince(lastUpdateTime, sun) {
-  const raw = String(lastUpdateTime || '');
-  const last = Date.parse(raw.replace(/ IST.*$/, '').replace(' ', 'T') + '+05:30');
+function silentSince(lastSeen, sun, offline) {
+  // The inverter's own last report, or failing that the newest reading in today's history.
+  const last = typeof lastSeen === 'number' ? lastSeen : Date.parse(String(lastSeen || '').replace(/ IST.*$/, '').replace(' ', 'T') + '+05:30');
   const now = Date.now();
-  if (!sun || !Number.isFinite(last) || now < sun.sunrise + 3_600_000) return null;
-  const gone = last < sun.sunrise || (now < sun.sunset - 1_800_000 && now - last > 3_600_000);
+  if (!sun || now < sun.sunrise + 3_600_000) return null;
+  const sunUp = now < sun.sunset - 1_800_000;
+  if (!Number.isFinite(last)) return offline && sunUp ? 'The inverter is offline, so what it is making now is unknown. Check that the inverter is on and its Wi-Fi dongle is connected.' : null;
+  const gone = last < sun.sunrise || (sunUp && (offline || now - last > 3_600_000));
   if (!gone) return null;
   const when = new Date(last).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
   return `Nothing has arrived from the inverter since ${when}, so what it is making now is unknown. Check that the inverter is on and its Wi-Fi dongle is connected.`;
@@ -407,7 +409,7 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
   const live = isToday && !readAt && (num(t.generationPower) ?? 0) > 0.02;
   const pastSunset = sunset != null && Date.now() > sunset;
   const nearSunset = sunset != null && sunset - Date.now() < 30 * 60_000;
-  const finished = isToday && !live && (pastSunset || nearSunset || (last != null && Date.now() - last > 15 * 60_000));
+  const finished = isToday && !silent && !live && (pastSunset || nearSunset || (last != null && Date.now() - last > 15 * 60_000));
   const modelLeft = w?.expectedFullDayAcKwh != null && w?.expectedAcKwh != null ? Math.max(0, w.expectedFullDayAcKwh - w.expectedAcKwh) : null;
   const hourNow = new Date(Date.now() + 19_800_000).getUTCHours() + 1;
   const modelNow = (w?.hourly || []).filter((h) => h.date === date && h.hour === hourNow).map((h) => h.expectedKw)[0];
@@ -448,19 +450,19 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
   const agrees = soFarPct != null && vsUsual != null && soFarPct >= 90 && vsUsual >= -10;
   const stats = [
     ['Solar now', isToday && (live || readAt) && num(t.pvPower) != null ? f(t.pvPower, 2) : null, 'kW', Sun],
-    [readAt && isToday ? `Output at ${readAt}` : 'Output now', isToday ? (readAt ? f(t.generationPower, 2) : live ? f(t.generationPower, 2) : stale || account.status === 'error' || account.devices?.[0]?.realTimeError ? 'No data' : 'Idle') : null, live || readAt ? 'kW' : '', Zap],
+    [readAt && isToday ? `Output at ${readAt}` : 'Output now', isToday ? (readAt ? f(t.generationPower, 2) : live ? f(t.generationPower, 2) : silent || stale || account.status === 'error' || account.devices?.[0]?.realTimeError ? 'No data' : 'Idle') : null, live || readAt ? 'kW' : '', Zap],
     ['Peak', peak ? f(peak.value, 2) : null, 'kW', Gauge],
     [isToday ? 'Yield today' : 'Yield', account.dcCapacityKwp && energy != null ? f(energy / account.dcCapacityKwp, 2) : null, 'kWh/kWp', Sun],
-    ['PR', w?.performanceRatioPct != null ? f(w.performanceRatioPct, 0) : null, '%', Percent],
+    ['PR', !silent && w?.performanceRatioPct != null ? f(w.performanceRatioPct, 0) : null, '%', Percent],
     ['PR vs 7 days', vsAvg != null ? `${vsAvg >= 0 ? '+' : ''}${f(vsAvg, 0)}` : null, '%', ArrowUpDown],
     ['Energy vs 7 days', vsAvgRaw != null ? `${vsAvgRaw >= 0 ? '+' : ''}${f(vsAvgRaw, 0)}` : null, '%', ArrowUpDown],
-    ['Producing', first ? `${hhmm(first)}–${isToday && !finished ? 'now' : hhmm(last)}` : null, '', Sunrise],
+    ['Producing', first ? `${hhmm(first)}–${isToday && !finished && !silent ? 'now' : hhmm(last)}` : null, '', Sunrise],
   ].filter((x) => x[1] != null);
   const waiting = !data.ready || !data.extraReady ? ['Peak', 'PR', 'PR vs 7 days'].filter((l) => !stats.some((x) => x[0] === l)) : [];
   return (
     <Card className="pd-hero" span="2">
-      <p className="pd-eyebrow">{isToday ? 'Generated today' : `Generated on ${date}`}</p>
-      <p className="pd-big">{energy != null ? f(energy, 2) : '—'}<span>kWh</span></p>
+      <p className="pd-eyebrow">{isToday ? `Generated today${account.devices?.[0]?.generation?.todayUpTo ? `, up to ${String(account.devices[0].generation.todayUpTo).slice(11, 16)}` : ''}` : `Generated on ${date}`}</p>
+      {energy != null || !data.ready ? <p className="pd-big">{energy != null ? f(energy, 2) : '…'}<span>kWh</span></p> : <p className="pd-unknown">Total not known</p>}
       {isToday && !readAt && !silent && reportLine(account.devices?.[0]?.lastUpdateTime, clockNow) && <p className="pd-proj pd-reported">{account.updating ? 'Updating…' : reportLine(account.devices?.[0]?.lastUpdateTime, clockNow)}</p>}
       {isToday && readAt && <p className="pd-proj" data-tone="watch">Can't reach {account.staleReading.source === 'server' ? 'the app server' : 'FoxESS'} right now. These are the readings from <b>{readAt}</b>; they will update when it answers.</p>}
       {isToday && silent && <p className="pd-proj" data-tone="watch">{silent}</p>}
@@ -1528,7 +1530,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   const diagnosis = useMemo(() => (data.ready ? diagnoseElectrical({ rows: data.rows || [], begin: solarDateWindow(date).begin, device, account, weather: data.weather, faults: data.faults, profile }) : null), [data, date, device, account, profile]);
   const sunNow = profile.sun?.(date);
   const inProgress = isToday && !(sunNow && Date.now() > sunNow.sunset);
-  const silent = isToday && !account.staleReading ? silentSince(device?.lastUpdateTime, sunNow) : null;
+  const silent = isToday && !account.staleReading ? silentSince(device?.lastUpdateTime || data.rows?.at(-1)?.timestamp, sunNow, device?.status != null && device.status !== 1) : null;
   const lean = null; // the old neighbour comparison is gone; the roof-angle check below covers the direction question
   // The plant against ITS OWN roof's sunlight model, hour by hour (the server keeps it for an hour).
   const [orient, setOrient] = useState(null);
@@ -1539,7 +1541,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   }, [account.id]);
   const insights = useMemo(() => (data.ready && data.extraReady ? buildInsights({ account, flow, device, profile, diagnosis, isToday: inProgress, date, lean, orient, ...data }) : null), [inProgress, data, account, flow, profile, diagnosis, isToday, lean, orient]);
   // A silent inverter cannot be 'running well'.
-  const v = silent ? { tone: 'watch', text: 'No readings' } : insights ? verdict(insights, diagnosis) : null;
+  const v = silent ? { tone: 'watch', text: device?.status != null && device.status !== 1 ? 'Offline' : 'No readings' } : insights ? verdict(insights, diagnosis) : null;
   // One figure for the day's energy, shown wherever a card needs it: the inverter's own daily counter (today) or the saved day total.
   const dayKwhTotal = (date === todayStr() ? num(account.totals?.todayGeneration) : null) ?? (data.series || []).find((r) => r.date === date)?.kwh ?? null;
   const confidence = useMemo(() => (data.ready && data.extraReady ? plantConfidence({ account, weather: data.weather, series: data.series, orient }) : null), [data.ready, data.extraReady, account, data.weather, data.series, orient]);

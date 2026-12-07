@@ -36,6 +36,7 @@ from storage import (
 )
 from sun import day_window_hours, is_daytime, update_site_center, sun_phase
 from usage import note_saved
+from history_service import history_day_series
 
 _TOTAL_KEYS_TO_ROUND = (
     "dcCapacityKwp", "inverterCapacityKw", "pvPower", "generationPower", "loadsPower", "feedinPower",
@@ -204,6 +205,36 @@ def read_generation(client: FoxessConnection, sn: str) -> dict[str, Any]:
     except Exception:
         pass
     return {}
+
+
+def honest_generation(data: dict[str, Any], status: Any) -> dict[str, Any]:
+    """An inverter that is offline reports 0 for "today" even on a day it produced. That is no figure, not zero."""
+    if status != 1 and not data.get("today") and sun_phase() != "before":
+        return {k: v for k, v in data.items() if k != "today"}
+    return data
+
+
+def meter_today(points: list[dict[str, Any]]) -> dict[str, Any]:
+    """Today's energy from the inverter's lifetime meter readings, the figure the FoxESS app shows for an offline inverter."""
+    read = [p for p in points if isinstance(p.get("value"), (int, float)) and p["value"] > 0]
+    if len(read) < 2:
+        return {}
+    return {"today": round(read[-1]["value"] - read[0]["value"], 2), "todayUpTo": str(read[-1].get("time", ""))}
+
+
+def generation_for(acc: StoredAccount, client: FoxessConnection, dev: dict[str, Any]) -> dict[str, Any]:
+    """The inverter's counters. When "today" is no figure, it is worked out from the meter readings that did arrive."""
+    sn = dev.get("deviceSN", "")
+    counters = read_generation(client, sn)
+    data = honest_generation(counters, dev.get("status"))
+    if data is counters or not sn:
+        return data
+    try:
+        today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
+        series = history_day_series(acc, sn, today, ["generation"]).get("generation", {})
+        return {**data, **meter_today(series.get("data", []))}
+    except Exception:  # noqa: BLE001 - without the meter readings the total stays unknown
+        return data
 
 
 def read_device_detail(acc: StoredAccount, client: FoxessConnection, sn: str) -> dict[str, Any]:
@@ -391,7 +422,7 @@ def fetch_account_snapshot(acc: StoredAccount, force_refresh: bool = False) -> d
         if online:
             totals["onlineCount"] += 1
         real_entry, real_datas, real_error = read_live(client, sn, online)
-        generation_data = read_generation(client, sn)
+        generation_data = generation_for(acc, client, dev)
         detail_data = read_device_detail(acc, client, sn)
         metric_map = extract_metric_map(real_datas)
         add_device_to_totals(totals, metric_map, generation_data, detail_data, soc_values)

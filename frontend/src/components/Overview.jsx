@@ -68,7 +68,7 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
     const status = noReading ? { tone: 'warn', label: readAt ? `Can't reach ${down} · last reading ${readAt}` : 'No reading from FoxESS' }
       : gridDown ? { tone: 'bad', label: faults > 0 ? `Grid down · ${faults} fault${faults === 1 ? '' : 's'}` : 'Grid down' }
       : faults > 0 ? { tone: 'bad', label: `${faults} fault${faults === 1 ? '' : 's'}` }
-      : daylight && (!online || stale) ? { tone: 'warn', label: 'No data in daylight' }
+      : daylight && (!online || stale) ? { tone: 'warn', label: online ? 'No data in daylight' : 'Inverter offline' }
       : !idle ? { tone: 'good', label: 'Producing' }
       : daylight && ev ? { tone: 'warn', label: cut ? `${ev.message} at ${at}, restarting` : `Stopped since ${ev.message} at ${at}` }
       : daylight && (today ?? 0) < 0.05 ? { tone: 'warn', label: 'Not producing in daylight' }
@@ -102,7 +102,7 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
                   <span className="pd-fleet-status" data-tone={status.tone}>{status.label}</span>
                   {flag && <span className="pd-flag" data-soft>{flag}</span>}
                   {share != null && <span className="pd-fbar"><i style={{ width: `${Math.max(2, share)}%` }} /></span>}
-                  <span className="pd-fleet-foot">{now != null && now > 0.02 ? <><b>{fmt(today, 2)}</b> kWh today</> : readAt ? `As of ${readAt}` : heard ? heard : now == null ? 'Output unknown' : 'Idle'}{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} kWh/kWp` : ''}</span>
+                  <span className="pd-fleet-foot">{now != null && now > 0.02 ? <><b>{fmt(today, 2)}</b> kWh today</> : readAt ? `As of ${readAt}` : heard ? heard : status.label === 'Inverter offline' ? (a.devices?.[0]?.generation?.todayUpTo ? `Up to ${String(a.devices[0].generation.todayUpTo).slice(11, 16)}` : 'Output unknown') : now == null ? 'Output unknown' : 'Idle'}{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} kWh/kWp` : ''}</span>
                   {reported && <span className="pd-fleet-foot">{a.updating ? 'Updating…' : reported}</span>}
                 </button>
               </li>
