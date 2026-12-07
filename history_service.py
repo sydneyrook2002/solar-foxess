@@ -15,8 +15,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from analytics import SOLAR_TIMEZONE
-from cache import get_cached, run_in_pool, set_cached
+from cache import get_cached, run_in_pool, set_cached, peek_cached
 from config import CACHE_TTL_SECONDS
+from solar_model.timeutil import parse_foxess_time
 from foxess_gateway import foxess, foxess_purpose
 from storage import StoredAccount, get_history_day, get_history_days, put_history_day
 from sun import is_daytime, solar_day_final
@@ -45,6 +46,22 @@ def stored_copy(sn: str, store_key: str, name: str, final_at: float, fresh_for: 
     return hit[0] if copy_is_good(hit, final_at, fresh_for) else None
 
 
+def behind_last_report(series: dict[str, dict[str, Any]], sn: str) -> bool:
+    """Whether the overview has a newer report from this inverter than the newest reading in these series."""
+    reports = [
+        parse_foxess_time(str(device.get("lastUpdateTime") or ""))
+        for account in (peek_cached("overview") or {}).get("accounts", [])
+        for device in account.get("devices", [])
+        if device.get("deviceSN") == sn
+    ]
+    report = next((r for r in reports if r is not None), None)
+    if report is None:
+        return False
+    times = [parse_foxess_time(str(point.get("time") or "")) for s in series.values() for point in s.get("data", [])[-1:]]
+    newest = max((t for t in times if t is not None), default=None)
+    return newest is None or newest < report
+
+
 def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """variable -> series for one solar day. A finished day is read from the database; only what it lacks is fetched
     from FoxESS (and kept). Today is always fetched live, since it is still changing."""
@@ -62,7 +79,8 @@ def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: lis
         # shares one copy for four minutes instead of each asking FoxESS again.
         live_key = f"live-day:{sn}:{day_iso}:{','.join(variables)}"
         shared = get_cached(live_key, ttl=240)
-        if shared is not None:
+        # ... unless the inverter has since reported something this copy does not have (asked at most once a minute).
+        if shared is not None and (not behind_last_report(shared, sn) or get_cached(live_key, ttl=60) is not None):
             return shared
     for v in variables:
         hit = stored.get(v)

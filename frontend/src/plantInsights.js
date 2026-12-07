@@ -1,4 +1,4 @@
-import { directionSentence } from './roofAngleReading.js';
+import { believableFit, directionSentence } from './roofAngleReading.js';
 // Turns raw telemetry, weather model and cleaning stats into a short ranked list of findings.
 // Each finding carries a plain-language explanation (learn) so the page teaches as well as reports.
 import { clippedRun } from './electricalDiagnosis.js';
@@ -63,14 +63,18 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     // the plant. When that baseline is far under a healthy plant's, say so instead of calling the day 'in line with the model'.
     const lowBase = fitted && refPr > 0 && ownPr > 0 && ownPr < 0.85 * refPr;
     const baseTone = dev >= -noise ? 'good' : dev >= -(noise + 12) || !fitted ? 'watch' : 'issue';
-    const tone = lowBase && baseTone === 'good' ? 'watch' : baseTone;
+    // A low baseline is flagged by the healthy-plant finding below; a good day against it is not a second problem.
+    const tone = lowBase && baseTone === 'good' ? 'info' : baseTone;
+    const ownLevel = fitted && refPr > 0 && ownPr > 0 && Math.abs(ownPr / refPr - 1) > 0.03;
+    const yard = ownLevel ? "this plant's long-run usual level" : 'the sunlight model';
     out.push({
       key: 'sky', tone, rank: tone === 'issue' ? 0 : 5,
-      title: lowBase && inside ? `In line with its own usual level, which is only ${pct(100 * ownPr / refPr)} of a healthy plant's` : inside ? 'In line with the sunlight model' : dev > 0 ? `${pct(dev)} above the sunlight model` : `${pct(-dev)} below the sunlight model`,
-      body: `${kwh(weather.actualAcKwh)} ${isToday ? 'so far ' : ''}against ${kwh(weather.expectedAcKwh)} the model expects. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.${lowBase ? ` That level is this plant's own fitted ${pct(100 * ownPr)} PR; the sunlight model gives a healthy plant of this size ${pct(100 * refPr)}, so a steady loss is already built into what this plant is compared with.` : ''}`,
+      title: lowBase && inside ? `In line with its own usual level, which is only ${pct(100 * ownPr / refPr)} of a healthy plant's` : inside ? `In line with ${yard}` : `${pct(Math.abs(dev))} ${dev > 0 ? 'above' : 'below'} ${yard}${lowBase ? `, which is only ${pct(100 * ownPr / refPr)} of a healthy plant's` : ''}`,
+      body: `${kwh(weather.actualAcKwh)} ${isToday ? 'so far ' : ''}against ${kwh(weather.expectedAcKwh)} ${ownLevel ? 'it usually makes from this much sun' : 'the model expects'}. The model is a rough guide for this plant (about ±${noise}% day to day), so only bigger gaps mean something.${lowBase ? ` That level is this plant's own fitted ${pct(100 * ownPr)} PR; the sunlight model gives a healthy plant of this size ${pct(100 * refPr)}, so a steady loss is already built into what this plant is compared with.` : ''}`,
       learn: {
         what: `The model turns satellite-measured sunlight at your location into expected energy, using your configured panel size, direction and tilt. ${isToday ? 'So far it says' : 'It says'} ${kwh(weather.expectedAcKwh)}; the plant made ${kwh(weather.actualAcKwh)}. ${weather?.calibration?.status && !['browser-fallback', 'default'].includes(weather.calibration.status) ? MODEL_NOTE_CAL : MODEL_NOTE_DEFAULT}`,
         why: inside ? `The difference is smaller than this plant's normal day-to-day swing (about ±${noise}%), so it carries no signal either way.`
+          : dev > 0 && ownLevel ? 'A better day than this plant usually has from this much sun. It is not evidence of anything wrong.'
           : dev > 0 ? 'Above the model usually means the model is conservative here: satellite sunlight is averaged over an area and an hour, and it misses short bright spells when sun breaks through cloud edges. It is not evidence of anything wrong.'
             : 'Well below the model can mean shade, dust, a limiting inverter or a fault, but it can also be a satellite timing error. Treat it as a prompt to look at the checks in Electrical health, not as proof.',
         action: inside ? 'No action needed.' : dev > 0 ? 'No action needed.' : 'Check the diagnosis in Electrical health and compare with a neighbouring plant under the same sky.',
@@ -254,7 +258,7 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     const afternoonStrong = leanOff && windows[0].to <= 12;   // the low hours are in the morning
     const hh = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
     const cause = leanOff
-      ? ` Against this roof's own sunlight model it is consistently low at ${windows.map((w) => `${hh(w)} (about ${w.medianPct}% of its usual level, low on ${w.lowDays} of ${w.days} days)`).join(' and ')}, while the rest of the day is close to normal, so the panels and inverter can deliver. ${directionSentence(orient) ? ` ${directionSentence(orient)}` : orient.angleFits ? 'A roof leaning another way would explain that, so either the direction entered in Settings is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${windows.some((w) => w.days < 8) ? ` Only ${Math.min(...windows.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`
+      ? ` Against this roof's own sunlight model it is consistently low at ${windows.map((w) => `${hh(w)} (about ${w.medianPct}% of its usual level, low on ${w.lowDays} of ${w.days} days)`).join(' and ')}, while the rest of the day is close to normal, so the panels and inverter can deliver. ${directionSentence(orient) ? ` ${directionSentence(orient)}` : believableFit(orient) ? 'A roof leaning another way would explain that, so either the direction entered in Settings is wrong or something shades it then.' : 'No believable roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${windows.some((w) => w.days < 8) ? ` Only ${Math.min(...windows.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`
       : '';
     out.push({
       key: 'fleet', tone: level <= 70 ? 'issue' : 'watch', rank: 0,
@@ -271,13 +275,11 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
   if (lowWins.length) {
     const hh = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
     const morning = lowWins[0].to <= 12;
-    // The entered tilt may simply be too flat: a much steeper tilt that clearly fits better is a rival to a fixed shadow.
-    const steeperFits = !!(orient.entered && orient.best && orient.best.tiltDeg - orient.entered.tiltDeg >= 15 && orient.entered.rms - orient.best.rms >= 0.04);
     const unverifiedSite = account?.siteSource === 'community' || account?.dcSource === 'community';
     out.push({
       key: 'roofdir', tone: 'watch', rank: 1,
-      title: directionSentence(orient) ? `${lowWins.map(hh).join(' and ')} is low, but other hours are far above the model: the roof angle may be wrong` : `${lowWins.map(hh).join(' and ')} runs below the sunlight model on most days`,
-      body: `Against the sunlight model for this roof as entered in Settings, ${lowWins.map((w) => `${hh(w)} makes about ${w.medianPct}% of this plant's usual level (low on ${w.lowDays} of ${w.days} days)`).join(' and ')}. A dip that comes at the same hours every day is not cloud. ${directionSentence(orient) ? directionSentence(orient) : steeperFits ? `A roof steeper than the ${Math.round(orient.entered.tiltDeg)}° entered would give the same slide (the output fits best at ${Math.round(orient.best.tiltDeg)}°, ${Math.round(100 * (1 - orient.best.rms / orient.entered.rms))}% closer than as entered), so shade is only one of two explanations${unverifiedSite ? ', and the roof details came from another user' : ''}. Check the real slope before blaming a shadow.` : orient.angleFits ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : 'No roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
+      title: directionSentence(orient) ? `${lowWins.map(hh).join(' and ')} is low, but other hours are far above the model: the roof angle may be wrong` : `${lowWins.map(hh).join(' and ')} runs well below the rest of the day on most days`,
+      body: `Against the sunlight model for this roof as entered in Settings, ${lowWins.map((w) => `${hh(w)} makes about ${w.medianPct}% of this plant's usual level (low on ${w.lowDays} of ${w.days} days)`).join(' and ')}. A dip that comes at the same hours every day is not cloud. ${directionSentence(orient) ? directionSentence(orient) : believableFit(orient) ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : `No believable roof angle explains it, so a fixed shadow at those hours is the likelier cause${unverifiedSite ? ', but the roof details came from another user, so check the real direction and slope too' : ''}.`}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
       learn: {
         what: 'Every hour of the day is compared with what the sunlight model says this roof should give at that hour, on all of its finished days, in any weather. Other plants are not used: roofs that face another way follow a different shape.',
         why: 'The rest of the day is close to normal, so the panels, strings and inverter can deliver. A shadow can only lower output, so the usual causes are a fixed shadow at those hours or a roof direction or tilt that differs from Settings.',

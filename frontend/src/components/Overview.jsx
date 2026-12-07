@@ -20,6 +20,7 @@ function readState(a) {
   const down = a.staleReading?.source === 'server' ? 'the app' : 'FoxESS';
   const noReading = !!readAt || a.status === 'error' || !!a.devices?.[0]?.realTimeError;
   const now = noReading ? null : num(t.generationPower); const today = earlierDay ? null : num(t.todayGeneration); const kwp = num(a.dcCapacityKwp);
+  const solar = noReading ? null : num(t.pvPower); // what FoxESS calls Solar: power off the panels, before the inverter
   const online = !noReading && (a.devices || []).some((d) => d.status === 1);
   const faults = num(t.faultCount) ?? 0;
   const stamp = String(a.devices?.[0]?.lastUpdateTime || '');
@@ -32,7 +33,7 @@ function readState(a) {
   // No grid voltage means a power cut: the inverter stops by design and restarts about a minute after the grid is back.
   const gridDown = online && num(t.rVolt) != null && num(t.rVolt) < 50;
   const sn = a.devices?.[0]?.deviceSN || a.devices?.[0]?.sn || null;
-  return { now, today, kwp, online, faults, stale, daylight, gridDown, noReading, readAt, down, idle: !(now != null && now > 0.02), sn, stamp };
+  return { now, solar, today, kwp, online, faults, stale, daylight, gridDown, noReading, readAt, down, idle: !(now != null && now > 0.02), sn, stamp };
 }
 
 // Every plant at a glance: tap one to open its full page below.
@@ -58,7 +59,7 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
     return () => { live = false; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wantedKey]);
-  const rows = states.map(({ a, now, today, kwp, online, faults, daylight, gridDown, idle, stale, noReading, readAt, down }) => {
+  const rows = states.map(({ a, now, solar, today, kwp, online, faults, daylight, gridDown, idle, stale, noReading, readAt, down, stamp }) => {
     const ev = recent[a.id];
     const at = ev ? new Date(ev.ts + 19_800_000).toISOString().slice(11, 16) : null;
     const cut = ev && Date.now() - ev.ts < 20 * 60_000;
@@ -72,31 +73,33 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
       : daylight ? { tone: 'warn', label: 'Stopped, sun is up' }
       : { tone: 'idle', label: today != null && today > 0.05 ? 'Done for now' : 'Idle' };
     const flag = !kwp ? 'Needs details' : null;
-    return { status, flag, readAt, a, now, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
+    // Silent in daylight: say when it was last heard from rather than calling it idle.
+    const heard = !noReading && daylight && stale && stamp ? `Last heard ${stamp.slice(8, 10)}/${stamp.slice(5, 7)} ${stamp.slice(11, 16)}` : null;
+    return { status, flag, readAt, heard, a, now, solar, today, kwp, online, share: kwp && now != null ? Math.min(100, (now / kwp) * 100) : null, yieldKwp: kwp && today != null ? today / kwp : null };
   });
   const total = (key) => (rows.some((r) => r[key] != null) ? rows.reduce((s, r) => s + (r[key] || 0), 0) : null);
-  const totalNow = total('now');
+  const totalNow = total('solar') ?? total('now');
   const totalToday = total('today');
   return (
     <section className="pd-fleet" aria-label="All plants">
       <header>
         <h2><Zap size={15} aria-hidden="true" /> All plants</h2>
         <button type="button" className="pd-help pd-collapse" aria-expanded={!shut} aria-label={shut ? 'Show all plants' : 'Hide all plants'} onClick={toggle}><ChevronDown size={16} strokeWidth={1.8} style={{ transform: shut ? 'none' : 'rotate(180deg)', transition: 'transform .2s' }} /></button>
-        <p>{rows.length} plants · <b>{fmt(totalNow, 2)} kW</b> now · <b>{fmt(totalToday, 1)} kWh</b> today</p>
+        <p>{rows.length} plants · <b>{fmt(totalNow, 2)} kW</b> solar now · <b>{fmt(totalToday, 2)} kWh</b> today</p>
       </header>
       {!shut && [['Your plants', rows.filter((r) => r.a.canEdit !== false)], ['Comparison plants', rows.filter((r) => r.a.canEdit === false)]].filter(([, list]) => list.length).map(([label, list]) => (
         <div key={label} className="pd-fleet-group">
           {rows.some((r) => r.a.canEdit === false) && <h3>{label}</h3>}
           <ul>
-            {list.map(({ a, now, today, kwp, online, share, yieldKwp, flag, status, readAt }) => (
+            {list.map(({ a, now, solar, today, kwp, online, share, yieldKwp, flag, status, readAt, heard }) => (
               <li key={a.id}>
-                <button type="button" aria-pressed={a.id === selectedId} onClick={() => onSelect(a.id)}>
+                <button type="button" aria-pressed={a.id === selectedId} data-updating={a.updating ? '' : undefined} aria-busy={a.updating || undefined} onClick={() => onSelect(a.id)}>
                   <span className="pd-fleet-name"><i data-on={online} aria-hidden="true" />{a.name}</span>
-                  {now != null && now > 0.02 ? <strong>{fmt(now, 2)}<em>kW</em></strong> : <strong>{fmt(today, 1)}<em>kWh today</em></strong>}
+                  {now != null && now > 0.02 ? <strong>{fmt(solar ?? now, 2)}<em>{solar != null ? `kW solar · ${fmt(now, 2)} out` : 'kW out'}</em></strong> : <strong>{fmt(today, 2)}<em>kWh today</em></strong>}
                   <span className="pd-fleet-status" data-tone={status.tone}>{status.label}</span>
                   {flag && <span className="pd-flag" data-soft>{flag}</span>}
                   {share != null && <span className="pd-fbar"><i style={{ width: `${Math.max(2, share)}%` }} /></span>}
-                  <span className="pd-fleet-foot">{now != null && now > 0.02 ? <><b>{fmt(today, 1)}</b> kWh today</> : readAt ? `As of ${readAt}` : now == null ? 'Output unknown' : 'Idle'}{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} kWh/kWp` : ''}</span>
+                  <span className="pd-fleet-foot">{now != null && now > 0.02 ? <><b>{fmt(today, 2)}</b> kWh today</> : readAt ? `As of ${readAt}` : heard ? heard : now == null ? 'Output unknown' : 'Idle'}{yieldKwp != null ? ` · ${fmt(yieldKwp, 2)} kWh/kWp` : ''}</span>
                 </button>
               </li>
             ))}

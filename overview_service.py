@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from accounts_store import invalidate_accounts_cache, load_accounts
@@ -23,6 +23,7 @@ from cache import get_cached, overview_lock, peek_cached, set_cached, swr, cache
 from config import DEVICE_METADATA_SECONDS, LIVE_CACHE_SECONDS, RUNNING_ON_RENDER
 from foxess_client import call_stats as foxess_call_stats
 from foxess_gateway import FoxessConnection, foxess
+from solar_model.timeutil import parse_foxess_time
 from storage import (
     OWNER_WORKSPACE,
     StoredAccount,
@@ -449,6 +450,72 @@ def _previous_overview() -> dict[str, Any] | None:
     return previous
 
 
+# ---- when the next reading is due --------------------------------------------------------------------------------
+
+REPORT_EVERY = timedelta(minutes=5)      # each inverter sends one reading per interval
+CLOUD_DELAY = timedelta(seconds=30)      # time for FoxCloud to publish it
+SILENT_AFTER = timedelta(minutes=15)     # an inverter quiet this long is not waited for
+MIN_REASK = timedelta(seconds=60)        # a late report is asked for again, but never more often than this
+MIN_WAKE = timedelta(seconds=15)         # plants report seconds apart: do not wake for each one separately
+
+
+def plant_due_at(snapshot: dict[str, Any], now: datetime) -> datetime | None:
+    """When this plant's next reading should be fetched, from the time of its last one. None when it is not reporting.
+
+    Every inverter reports on its own five-minute beat, so each plant is due at its own moment.
+    """
+    times = []
+    for device in snapshot.get("devices", []):
+        last = parse_foxess_time(str(device.get("lastUpdateTime") or ""))
+        if last is not None:
+            last = last.replace(tzinfo=SOLAR_TIMEZONE)
+            if now - last < SILENT_AFTER:
+                times.append(last + REPORT_EVERY + CLOUD_DELAY)
+    if not times:
+        return None
+    read = snapshot.get("readAt")
+    return max(min(times), datetime.fromisoformat(read) + MIN_REASK) if read else min(times)
+
+
+def needs_reading(snapshot: dict[str, Any], now: datetime) -> bool:
+    """Whether to ask FoxESS about this plant again, or keep what was read for it."""
+    read = snapshot.get("readAt")
+    if not read or snapshot.get("staleReading") or snapshot.get("status") == "error":
+        return True
+    due = plant_due_at(snapshot, now)
+    if due is None:  # silent or offline: look again at the ordinary live pace
+        return (now - datetime.fromisoformat(read)).total_seconds() >= live_ttl()
+    return now >= due
+
+
+def next_report_at(snapshots: list[dict[str, Any]], now: datetime) -> datetime | None:
+    """The soonest moment any plant is due. None when no inverter is reporting (night, outage)."""
+    due = [at for at in (plant_due_at(s, now) for s in snapshots) if at is not None]
+    return max(min(due), now + MIN_WAKE) if due else None
+
+
+def read_plants(accounts: list[StoredAccount], previous: dict[str, Any] | None, refresh: bool) -> list[dict[str, Any]]:
+    """Every plant's snapshot: asked afresh when its reading is due (or on a forced refresh), else the one already held."""
+    now = datetime.now(SOLAR_TIMEZONE)
+    held = {} if refresh or previous is None else {a.get("id"): a for a in previous.get("accounts", [])}
+    wanted = [a for a in accounts if a.id not in held or needs_reading(held[a.id], now)]
+    fresh: dict[str, dict[str, Any]] = {}
+    if wanted:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            jobs = [executor.submit(copy_context().run, fetch_account_snapshot, a, refresh) for a in wanted]
+            for account, job in zip(wanted, jobs):
+                fresh[account.id] = {**job.result(), "readAt": now.isoformat(timespec="seconds")}
+    return [fresh[a.id] if a.id in fresh else held[a.id] for a in accounts]
+
+
+def still_current(snapshot: dict[str, Any], age: float) -> bool:
+    """Whether a fetched overview can still be served: until the next reading is due, else for the usual live lifetime."""
+    due = snapshot.get("nextReportAt")
+    if due and is_daytime():
+        return datetime.now(SOLAR_TIMEZONE) < datetime.fromisoformat(due)
+    return age < live_ttl()
+
+
 # ---- the whole workspace -----------------------------------------------------------------------------------------
 
 def overview_any_age() -> dict[str, Any]:
@@ -466,9 +533,18 @@ def live_ttl() -> int:
     return LIVE_CACHE_SECONDS if is_daytime() else 1800
 
 
+def _age_of(snapshot: dict[str, Any]) -> float:
+    fetched = snapshot.get("fetchedAt")
+    return (datetime.now(SOLAR_TIMEZONE) - datetime.fromisoformat(fetched)).total_seconds() if fetched else 0.0
+
+
 def get_overview_data(refresh: bool = False) -> dict[str, Any]:
     if refresh:
         return overview_compute(True)
+    # Once the inverters have sent something newer, wait for it rather than serving the old copy.
+    cached = peek_cached("overview")
+    if cached is not None and cached.get("nextReportAt") and is_daytime() and not still_current(cached, 0):
+        return overview_compute(False)
     # A reading up to 10 minutes old is shown at once and refreshed behind the scenes; the page labels the reading time.
     # overview_compute stores its own result, so the wrapper does not.
     return swr("overview", live_ttl(), max(600, live_ttl() * 4), lambda: overview_compute(False), cacheable=lambda r: False, warm=LIVE_CACHE_SECONDS - 10)
@@ -476,8 +552,8 @@ def get_overview_data(refresh: bool = False) -> dict[str, Any]:
 
 def overview_compute(refresh: bool) -> dict[str, Any]:
     with overview_lock():
-        cached = get_cached("overview", ttl=30 if refresh else live_ttl())
-        if cached is not None:
+        cached = get_cached("overview", ttl=30 if refresh else 1800)
+        if cached is not None and (refresh or still_current(cached, _age_of(cached))):
             return {**cached, "cached": True}
 
         # A restart empties memory, but the last overview is kept in the database: after dark (or while it is still
@@ -487,18 +563,20 @@ def overview_compute(refresh: bool) -> dict[str, Any]:
             if stored is not None:
                 snap, saved_at = stored
                 age = time.time() - saved_at
-                if age < live_ttl() or (not is_daytime() and age < 18 * 3600):
+                if still_current(snap, age) or (not is_daytime() and age < 18 * 3600):
                     update_site_center(snap.get("accounts", []))
                     return set_cached("overview", {**snap, "cached": True, "fromStore": True})
 
         accounts = load_accounts()
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            jobs = [executor.submit(copy_context().run, fetch_account_snapshot, a, refresh) for a in accounts]
-            snapshots = [job.result() for job in jobs]
+        # Only plants held in memory are reused: editing a plant clears that copy, so changed settings are always read afresh.
+        snapshots = read_plants(accounts, peek_cached("overview"), refresh)
         snapshots = keep_last_readings(snapshots, _previous_overview(), datetime.now(SOLAR_TIMEZONE).date().isoformat())
         update_site_center(snapshots)
+        now = datetime.now(SOLAR_TIMEZONE)
+        due = next_report_at(snapshots, now)
         result = {
-            "fetchedAt": datetime.now(SOLAR_TIMEZONE).isoformat(timespec="seconds"),
+            "fetchedAt": now.isoformat(timespec="seconds"),
+            "nextReportAt": due.isoformat(timespec="seconds") if due else None,
             "dayWindow": {"startHour": round(day_window_hours()[0], 2), "endHour": round(day_window_hours()[1], 2)},
             "cacheTtlSeconds": LIVE_CACHE_SECONDS,
             "foxessCalls": {"lastHour": foxess_call_stats(3600), "last24h": foxess_call_stats(86400)["total"]},

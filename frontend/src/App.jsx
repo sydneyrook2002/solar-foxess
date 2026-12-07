@@ -23,6 +23,7 @@ const ComparisonView = lazyRetry(() => import('./components/ComparisonView'));
 const PlantsSettingsView = lazyRetry(() => import('./components/PlantsSettingsView'));
 
 import { isDaylightIST, setDayWindow } from './solarTime';
+import { MIN_DIM_MS, plantsBeingRead } from './updating';
 const REFRESH_INTERVAL = 5 * 60_000; // FoxESS reports every 5 minutes, so asking more often only spends the daily allowance
 const STALE_AFTER = 4 * 60_000; // coming back to the tab after this long refreshes at once
 
@@ -40,6 +41,9 @@ export default function App() {
   const [error, setError] = useState('');
   const [backgroundError, setBackgroundError] = useState('');
   const hasData = useRef(false); // something is already on screen: a failed refresh must keep it, not replace it with an error
+  const nextAsk = useRef(null);
+  const latest = useRef(null);
+  const [updating, setUpdating] = useState(null); // ids of the plants a refresh is reading right now
   const [serverDown, setServerDown] = useState(false); // this browser cannot reach our server (no network here, or the server is down)
   // Remembered across refreshes so reloading the page stays on the plant you were looking at.
   const [selectedAccountId, setSelectedAccountId] = useState(() => localStorage.getItem('solar-plant-v1') || '');
@@ -60,6 +64,8 @@ export default function App() {
       const generation = sessionGeneration.current;
       pending.current = requestId;
       lastRequest.current = Date.now();
+      const dimFrom = Date.now();
+      if (force || background) setUpdating(plantsBeingRead(latest.current?.accounts, force));
       if (force) setRefreshing(true);
       else if (!background && !savedShown.current) setLoading(true);
       if (!background && !savedShown.current) setError('');
@@ -100,11 +106,19 @@ export default function App() {
         setSavedAt(null);
         setDayWindow(data.dayWindow);
         setOverview(data);
+        latest.current = data;
         hasData.current = true;
         putSnap('overview', data);
         setError('');
         setBackgroundError('');
         setServerDown(false);
+        // Ask again just after the inverters' next report is due, so the page keeps step with FoxESS instead of its own clock.
+        window.clearTimeout(nextAsk.current);
+        if (data.nextReportAt && isDaylightIST()) {
+          nextAsk.current = window.setTimeout(() => {
+            if (generation === sessionGeneration.current && !document.hidden) loadData(false, true);
+          }, Math.max(15_000, Date.parse(data.nextReportAt) - Date.now() + 5_000));
+        }
         setSelectedAccountId((current) => {
           if (accounts.some((a) => a.id === current)) return current;
           const ownedPrimary = accounts.find((a) => a.isPrimary || a.canEdit);
@@ -127,6 +141,7 @@ export default function App() {
           pending.current = null;
           setLoading(false);
           setRefreshing(false);
+          window.setTimeout(() => setUpdating(null), Math.max(0, MIN_DIM_MS - (Date.now() - dimFrom)));
         }
       }
     },
@@ -188,12 +203,14 @@ export default function App() {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
       window.clearInterval(interval);
+      window.clearTimeout(nextAsk.current);
       document.removeEventListener('visibilitychange', refreshVisible);
     };
   }, [loadData, refreshSessionAndLoad]);
 
   // Without the server every reading on screen is old, so each plant is marked as such and no page judges it as live.
-  const accounts = (overview?.accounts || []).map((a) => (serverDown ? { ...a, staleReading: { readAt: a.staleReading?.readAt || overview.fetchedAt, source: 'server' } } : a));
+  const read = (overview?.accounts || []).map((a) => (serverDown ? { ...a, staleReading: { readAt: a.staleReading?.readAt || overview.fetchedAt, source: 'server' } } : a));
+  const accounts = updating?.size ? read.map((a) => (updating.has(a.id) ? { ...a, updating: true } : a)) : read;
   // The newest reading any inverter has sent (not when we last asked), so the label shows how current the data really is.
   const latestReading = accounts.flatMap((a) => (a.devices || []).map((d) => String(d.lastUpdateTime || '').slice(0, 16))).filter((t) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(t)).sort().at(-1)?.slice(11) || null;
   const settings = overview?.settings || {

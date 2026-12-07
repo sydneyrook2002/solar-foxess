@@ -120,10 +120,12 @@ export function diagnoseElectrical({ rows, begin, device, account, weather, faul
     const modelSum = paired.reduce((a, x) => a + x.h.expectedKw / conv, 0);
     const vsModel = paired.length >= 4 && modelSum > 0 ? realSum / modelSum : null;
     const lowHours = paired.filter((x) => x.real < 0.75 * x.h.expectedKw / conv).length;
+    const own = Number(weather?.expectedPrFactor); const ref = Number(weather?.referencePrFactor);
+    const yard = own > 0 && ref > 0 && Math.abs(own / ref - 1) > 0.03 ? "this plant's usual level" : 'what the sunlight model expects';
     const voltNote = vmin ? ` String PV1 voltage stayed between ${Math.round(vmin)} and ${Math.round(vmax)} V while producing.` : '';
     panels = vsModel != null ? {
       tone: vsModel < 0.75 ? 'watch' : 'good',
-      title: vsModel < 0.75 ? `Panels made ${Math.round(vsModel * 100)}% of what the sunlight model expects over the day` : `Panels match the sunlight model over the day (${Math.round(vsModel * 100)}%)`,
+      title: vsModel < 0.75 ? `Panels made ${Math.round(vsModel * 100)}% of ${yard} over the day` : `Panels are at ${Math.round(vsModel * 100)}% of ${yard} over the day`,
       detail: `Across the ${paired.length} sunniest hours of the day (${String(paired[0].h.hour - 1).padStart(2, '0')}:00 to ${String(paired.at(-1).h.hour).padStart(2, '0')}:00), the panels made ${r1(realSum, 1)} kWh of DC against ${r1(modelSum, 1)} kWh expected from the sunlight on this roof at this plant's own efficiency; ${lowHours} of those ${paired.length} hours were more than 25% under.${share != null ? ` The single highest reading was ${r1(peakDc, 2)} kW at ${hhmm(peakDcAt)} (${Math.round(share * 100)}% of the ${r1(kwp, 2)} kWp rating, low in winter because the sun on the panels is weak, not a fault).` : ''}${voltNote} ${vsModel < 0.75 ? 'A fault in the panels would show every hour of the day and again on other days: look at whether yesterday was low too before acting.' : 'A fault in the panels would show all day, so nothing here points at them.'}`,
     } : {
       tone: share != null && (weather?.peakWm2 ?? 0) >= 600 && share / (weather.peakWm2 / 1000) < 0.6 ? 'watch' : 'good',

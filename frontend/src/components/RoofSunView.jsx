@@ -1,16 +1,16 @@
 import { useState } from 'react';
-import { compassWords, sunPosition } from '../sunPosition';
-import { aboveModel, directionSentence } from '../roofAngleReading';
+import { sunPosition } from '../sunPosition';
+import { aboveModel, believableFit, directionSentence, facingWords } from '../roofAngleReading';
 
 // Roof and sun in one place, so a verdict can be checked against the numbers it rests on:
 //  - a sky view (compass direction across, height of the sun up) with today's sun, each hour coloured by how the plant did at that hour,
 //    the hours that run low as a red band with the height a blocking object would need, and where the panels point;
 //  - the roof from above (panels as entered, a ghost block where the output says they point);
 //  - the numbers (entered angle, best fit, today against the solar model, days behind it) and the reading in words.
-const COLOR = { low: '#ef4444', ok: '#34d399', high: '#38bdf8', none: '#64748b' };
+const COLOR = { low: '#ef4444', short: '#f59e0b', ok: '#34d399', high: '#38bdf8', none: '#64748b' };
 const pad = (n) => String(n).padStart(2, '0');
-const kind = (pct) => (pct == null ? 'none' : pct < 80 ? 'low' : pct > 130 ? 'high' : 'ok');
-const dirName = (az) => compassWords(az).replace(/-/g, ' ');
+// The same bands as the hour-by-hour bars, so a dot and a bar never disagree about an hour.
+const kind = (pct) => (pct == null ? 'none' : pct >= 115 ? 'high' : pct >= 85 ? 'ok' : pct >= 55 ? 'short' : 'low');
 const angDiff = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
 
 function TopView({ facing, best, wedges }) {
@@ -79,12 +79,12 @@ function SkyView({ lat, lon, date, hours, lows, aboves, rows }) {
       })}
       <polyline points={path.map((s) => `${x(s.azimuth)},${y(s.elevation)}`).join(' ')} fill="none" stroke="#fbbf24" strokeWidth="2" opacity="0.85" />
       {dots.map((d, di) => {
-        const k = kind(d.medianPct); const cx = x(d.sun.azimuth); const cy = H - B + 24;  // hour dots sit in a strip under the ground line so they never cover the curves
+        const k = kind(d.pctOfModel); const cx = x(d.sun.azimuth); const cy = H - B + 24;  // hour dots sit in a strip under the ground line so they never cover the curves
         return (
           <g key={d.hour}>
-            <circle cx={cx} cy={cy} r="10" fill={COLOR[k]} opacity="0.95"><title>{`${pad(d.hour - 1)}:00 to ${pad(d.hour)}:00: ${d.medianPct != null ? `${Math.round(d.medianPct)}% of the solar model` : 'no reading'}; sun ${Math.round(d.sun.azimuth)}° (${dirName(d.sun.azimuth)}), ${Math.round(d.sun.elevation)}° high`}</title></circle>
+            <circle cx={cx} cy={cy} r="10" fill={COLOR[k]} opacity="0.95"><title>{`${pad(d.hour - 1)}:00 to ${pad(d.hour)}:00: ${d.pctOfModel != null ? `${Math.round(d.pctOfModel)}% of the solar model` : 'no reading'}; sun ${Math.round(d.sun.azimuth)}° (${facingWords(d.sun.azimuth)}), ${Math.round(d.sun.elevation)}° high`}</title></circle>
             <text x={cx} y={cy + 3.5} textAnchor="middle" fontSize="9" fontWeight="700" fill="#0b0b0c">{d.hour}</text>
-            {d.medianPct != null && <text x={cx} y={cy + (di % 2 ? 33 : 22)} textAnchor="middle" fontSize="9" fill={COLOR[k]}>{Math.round(d.medianPct)}%</text>}
+            {d.pctOfModel != null && <text x={cx} y={cy + (di % 2 ? 33 : 22)} textAnchor="middle" fontSize="9" fill={COLOR[k]}>{Math.round(d.pctOfModel)}%</text>}
           </g>
         );
       })}
@@ -99,10 +99,10 @@ function SkyView({ lat, lon, date, hours, lows, aboves, rows }) {
   );
 }
 
-const ABBR = { north: 'N', 'north-north-east': 'NNE', 'north-east': 'NE', 'east-north-east': 'ENE', east: 'E', 'east-south-east': 'ESE', 'south-east': 'SE', 'south-south-east': 'SSE', south: 'S', 'south-south-west': 'SSW', 'south-west': 'SW', 'west-south-west': 'WSW', west: 'W', 'west-north-west': 'WNW', 'north-west': 'NW', 'north-north-west': 'NNW' };
+const ABBR = { north: 'N', 'north-east': 'NE', east: 'E', 'south-east': 'SE', south: 'S', 'south-west': 'SW', west: 'W', 'north-west': 'NW' };
 const SHARE = (pct) => (pct >= 115 ? '#38bdf8' : pct >= 85 ? '#34d399' : pct >= 55 ? '#f59e0b' : '#ef4444');
 const t12 = (n) => (n % 12 === 0 ? 12 : n % 12);
-const clock = (h) => `${t12(h - 1)}-${t12(h)}${h < 12 ? 'am' : 'pm'}`;
+const clock = (h) => (h === 12 ? '11am-12pm' : `${t12(h - 1)}-${t12(h)}${h < 12 ? 'am' : 'pm'}`);
 
 // What each hour of the day really gave, against what the sun should give: a filled bar (the plant, a typical day of the last ones, each day a dot)
 // inside a dashed box (the solar model). The gap between the bar and the box is the problem; its shape across the day says where to look.
@@ -126,7 +126,7 @@ function DayShape({ rows, lat, lon, date }) {
             {(r.dayKw || []).map((kw, k) => <circle key={k} cx={cx + (((k * 37) % 11) - 5) * (bw / 26)} cy={y(kw)} r="2.1" style={{ fill: 'var(--solar-ink)' }} opacity="0.5" />)}
             <text x={cx} y={y(top) - 7} textAnchor="middle" fontSize="12" fontWeight="700" fill={col}>{r.pctOfModel}%</text>
             <text x={cx} y={H - B + 15} textAnchor="middle" fontSize="11" fill="currentColor" opacity="0.85">{clock(r.hour)}</text>
-            <text x={cx} y={H - B + 29} textAnchor="middle" fontSize="10" fill="#fbbf24" opacity="0.9">sun {ABBR[compassWords(sun.azimuth)]}</text>
+            <text x={cx} y={H - B + 29} textAnchor="middle" fontSize="10" fill="#fbbf24" opacity="0.9">sun {ABBR[facingWords(sun.azimuth)]}</text>
             <text x={cx} y={H - B + 42} textAnchor="middle" fontSize="9" fill="currentColor" opacity="0.5">{Math.round(sun.elevation)}° high</text>
           </g>
         );
@@ -144,7 +144,8 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   const tilt = Number.isFinite(Number(orient?.entered?.tiltDeg)) ? Number(orient.entered.tiltDeg) : (p.tiltDeg == null ? null : Number(p.tiltDeg));
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(facing)) return null;
   const hours = orient?.hourProfile?.hours || [];
-  const best = orient?.best && angDiff(orient.best.facingDeg, facing) > 25 && orient.verdict !== 'ok' ? orient.best : null;
+  const fit = believableFit(orient);
+  const best = fit && (angDiff(fit.facingDeg, facing) > 25 || Math.abs(fit.tiltDeg - (tilt ?? 0)) >= 10) ? fit : null;
   const lows = orient?.hourProfile?.lowWindows || [];
   const aboves = aboveModel(orient);
   const wedges = lows.map((w) => ({ w, a: sunPosition(lat, lon, date, w.from + 0.2), b: sunPosition(lat, lon, date, w.to - 0.2) }));
@@ -155,6 +156,7 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   const todayPct = modelSoFar && weather?.actualAcKwh != null ? Math.round((100 * weather.actualAcKwh) / modelSoFar) : null;
   const learnedPct = ref > 0 && own > 0 && weather?.calibration?.status === 'fitted' ? Math.round((100 * own) / ref) : null;
   const dirWrong = !!aboves;
+  const point = (deg) => `${facingWords(deg)} (${Math.round(deg)}°)`;
   // A plant-wide shortfall this large cannot come from direction alone, least of all on a nearly flat roof: the setup (panel count, kWp, tilt), shade or an inverter limit come first.
   const rowsAll = hours.filter((h) => h.realKw != null && h.modelKw > 0);
   const overallPct = rowsAll.length ? (100 * rowsAll.reduce((t, h) => t + h.realKw, 0)) / rowsAll.reduce((t, h) => t + h.modelKw, 0) : null;
@@ -166,11 +168,16 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   const evidence = [];
   for (const { w, a, b } of wedges) {
     const top = Math.max(a.elevation, b.elevation);
-    evidence.push(<>{pad(w.from)}-{pad(w.to)}h makes <b>{w.medianPct}%</b> of the solar model, low on {w.lowDays} of {w.days} days. The sun is then {dirName(a.azimuth)} to {dirName(b.azimuth)}, up to {Math.round(top)}° high, so a blocker would have to rise above {Math.round(top)}° as seen from the panels ({(Math.tan((top * Math.PI) / 180) * 10).toFixed(1)} m of height per 10 m of distance).{top > 40 ? ' That is steep: only a tall object right beside the panels would do it.' : ''}</>);
+    evidence.push(<>{pad(w.from)}-{pad(w.to)}h makes <b>{w.medianPct}%</b> of what this plant manages in a typical hour, low on {w.lowDays} of {w.days} days. The sun is then {facingWords(a.azimuth) === facingWords(b.azimuth) ? facingWords(a.azimuth) : `${facingWords(a.azimuth)} to ${facingWords(b.azimuth)}`}, up to {Math.round(top)}° high, so a blocker would have to rise above {Math.round(top)}° as seen from the panels ({(Math.tan((top * Math.PI) / 180) * 10).toFixed(1)} m of height per 10 m of distance).{top > 40 ? ' That is steep: only a tall object right beside the panels would do it.' : ''}</>);
   }
-  if (aboves) evidence.push(<>{pad(aboves.from)}-{pad(aboves.to)}h makes <b>{Math.round(aboves.min)}% to {Math.round(aboves.max)}%</b> of what a roof facing {dirName(facing)} gets. Shade cannot raise output above the model, so the direction may be off too, though at a low tilt it explains little.</>);
-  if (orient?.entered?.rms != null && orient?.best?.rms != null) evidence.push(<>Fit to the day's shape: as entered it is off by about <b>{Math.round(orient.entered.rms * 100)}%</b> hour to hour; the best angle ({dirName(orient.best.facingDeg)}, {Math.round(orient.best.tiltDeg)}°) is off by <b>{Math.round(orient.best.rms * 100)}%</b>{orient.best.rms > 0.15 ? ', so even that does not explain it (a wrong panel count or kWp, shade, an inverter limit or two roof planes could be involved)' : ''}.</>);
-  if (!evidence.length && hours.length) evidence.push(<>Every hour is within about 80% to 130% of the solar model for this roof, so the output does not point to a wrong direction or a shadow.</>);
+  if (aboves) evidence.push(<>{pad(aboves.from)}-{pad(aboves.to)}h makes <b>{Math.round(aboves.min)}% to {Math.round(aboves.max)}%</b> of what a roof facing {facingWords(facing)} gets. Shade cannot raise output above the model, so the direction may be off too, though at a low tilt it explains little.</>);
+  if (orient?.entered?.rms != null) {
+    const off = Math.round(orient.entered.rms * 100);
+    evidence.push(orient.verdict === 'ok' ? <>Direction check on clear hours: as entered, the roof is off by about <b>{off}%</b> hour to hour. That is normal scatter, so there is nothing to change.</>
+      : best ? <>Direction check on clear hours: as entered it is off by about <b>{off}%</b> hour to hour. Facing {point(best.facingDeg)}, tilted {Math.round(best.tiltDeg)}°, would be off by only <b>{Math.round(best.rms * 100)}%</b>.</>
+        : <>Direction check on clear hours: as entered it is off by about <b>{off}%</b> hour to hour, and no believable roof angle fixes that. Something other than direction is involved: shade, panel count or kWp, an inverter limit or two roof planes.</>);
+  }
+  if (!lows.length && !aboves && hours.length) evidence.push(<>No hour stands out from the rest of the day, so the output does not point to a shadow.</>);
 
   const chip = (label, value, sub) => <div className="pd-rs-chip"><small>{label}</small><b>{value}</b>{sub && <span>{sub}</span>}</div>;
   // The plain reading: what the chart shows, in a sentence anyone can follow.
@@ -181,9 +188,9 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   const plain = [];
   if (overall != null) plain.push(`Over the last ${orient.hourProfile.days} days this plant made about ${overall}% of what the sun should give it.`);
   if (table.length >= 4 && first && last && Math.abs(last.pctOfModel - first.pctOfModel) >= 25) plain.push(`The gap is not even: ${clock(first.hour)} makes ${first.pctOfModel}% and ${clock(last.hour)} makes ${last.pctOfModel}%.`);
-  if (bigGap) plain.push(`A gap this size is mostly not about direction: at ${tilt != null ? `${Math.round(tilt)}° tilt` : 'a low tilt'} the compass direction moves the prediction very little (the purple line sits close to the green one). Check first the panel count and kWp${unverified ? ' (the details came from another user)' : ''}, then shade and any inverter limit.${dirWrong ? ' The uneven shape is a smaller hint that the direction may also be off.' : ''}`);
+  if (bigGap) plain.push(`A gap this size is mostly not about direction: at ${tilt != null ? `${Math.round(tilt)}° tilt` : 'a low tilt'} the compass direction moves the prediction very little. Check first the panel count and kWp${unverified ? ' (the details came from another user)' : ''}, then shade and any inverter limit.${dirWrong ? ' The uneven shape is a smaller hint that the direction may also be off.' : ''}`);
   else if (dirWrong) plain.push(unverified ? 'That shape is what a roof facing a different way looks like, and the details came from another user, so check the real direction first.' : 'That shape is what a roof facing a different way looks like: check the real direction with a phone compass.');
-  else if (lows.length) plain.push(`One time of day runs low on most days (${lows.map((w) => `${pad(w.from)}-${pad(w.to)}h`).join(', ')}), which points to something blocking the sun from the ${dirName(wedges[0].a.azimuth)}.`);
+  else if (lows.length) plain.push(`One time of day runs low on most days (${lows.map((w) => `${pad(w.from)}-${pad(w.to)}h`).join(', ')}), which points to something blocking the sun from the ${facingWords(wedges[0].a.azimuth)}.`);
   else if (overall != null && overall >= 85) plain.push('Every hour is close to what the sun should give. Nothing to fix.');
   const hasBars = table.length >= 3;
   const view = tab === 'hours' && hasBars ? 'hours' : 'sun';
@@ -215,15 +222,16 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
         ) : (
           <>
             <div className="pd-rs-grid">
-              <SkyView lat={lat} lon={lon} date={date} hours={hours} lows={lows} aboves={aboves} rows={table} />
+              <SkyView lat={lat} lon={lon} date={date} hours={hours} lows={lows} aboves={aboves} rows={best ? table : table.map((r) => ({ ...r, altKw: null }))} />
               <div className="pd-rs-side"><TopView facing={facing} best={best} wedges={wedges} /><p className="pd-foot">From above, north at the top. Grey: the panels as entered, the arrow is the way they face.{best ? ' Purple dashed: where the output says they point.' : ''}{wedges.length ? ' Red wedge: where a blocker would have to be.' : ''}</p></div>
             </div>
             <div className="pd-rs-key" aria-hidden="true">
               <span><i style={{ background: '#fbbf24', height: 3 }} />today's sun (left scale: how high)</span>
               <span><i style={{ background: 'repeating-linear-gradient(90deg,#4ade80 0 3px,transparent 3px 7px)', height: 3, width: 18 }} />what the sun should give, kW (right scale)</span>
               <span><i style={{ background: '#fb923c', height: 3, width: 18 }} />what the plant really made, kW</span>
-              {table.length > 1 && table.every((r) => r.altKw != null) && best && <span><i style={{ background: 'repeating-linear-gradient(90deg,#a78bfa 0 6px,transparent 6px 10px)', height: 3, width: 18 }} />what the sun would give if the roof faced {dirName(best.facingDeg)} {Math.round(best.facingDeg)}°, tilted {Math.round(best.tiltDeg)}°</span>}
+              {table.length > 1 && table.every((r) => r.altKw != null) && best && <span><i style={{ background: 'repeating-linear-gradient(90deg,#a78bfa 0 6px,transparent 6px 10px)', height: 3, width: 18 }} />what the sun would give if the roof faced {point(best.facingDeg)}, tilted {Math.round(best.tiltDeg)}°</span>}
               <span><i style={{ background: COLOR.low, borderRadius: '50%' }} />hour far short</span>
+              <span><i style={{ background: COLOR.short, borderRadius: '50%' }} />hour somewhat short</span>
               <span><i style={{ background: COLOR.ok, borderRadius: '50%' }} />hour about right</span>
               <span><i style={{ background: COLOR.high, borderRadius: '50%' }} />hour far above</span>
               <span>number in a dot = the hour it ends at</span>
@@ -232,9 +240,9 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
         )}
       </div>
       <div className="pd-rs-chips">
-        {chip('Entered in Settings', `${dirName(facing)} ${Math.round(facing)}°`, tilt != null ? `tilted ${Math.round(tilt)}°${unverified ? ' · unverified' : ''}` : unverified ? 'unverified' : null)}
-        {best ? chip('Output fits best', `${dirName(best.facingDeg)} ${Math.round(best.facingDeg)}°`, `tilted ${Math.round(best.tiltDeg)}°`) : null}
-        {todayPct != null ? chip('Today vs the sun', `${todayPct}%`, `${weather.actualAcKwh} of ${modelSoFar.toFixed(1)} kWh so far`) : null}
+        {chip('Entered in Settings', tilt === 0 ? 'flat roof' : `faces ${point(facing)}`, tilt != null ? `tilted ${Math.round(tilt)}°${unverified ? ' · unverified' : ''}` : unverified ? 'unverified' : null)}
+        {best ? chip('Output looks more like', `faces ${point(best.facingDeg)}`, `tilted ${Math.round(best.tiltDeg)}°, worth checking`) : null}
+        {todayPct != null ? chip('Today vs the sun', `${todayPct}%`, `${weather.actualAcKwh} of ${modelSoFar.toFixed(1)} kWh in the hours compared`) : null}
         {overall != null ? chip('Last days vs the sun', `${overall}%`, `${orient.hourProfile.days} finished days`) : null}
       </div>
       <details className="pd-rs-more">

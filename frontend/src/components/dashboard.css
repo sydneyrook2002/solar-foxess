@@ -705,6 +705,9 @@
 .pd-grid { transition: opacity .35s ease, filter .35s ease; }
 .pd-grid[data-refreshing] { opacity: .55; filter: saturate(.7); transition: opacity .2s; }
 .pd[data-saved] .pd-grid { opacity: .55; filter: saturate(.6); }
+/* A card being refreshed dims, then comes back with the new figures. */
+.pd-grid, .pd-fleet button { transition: opacity .25s, filter .25s; }
+.pd[data-updating] .pd-grid, .pd-fleet button[data-updating] { opacity: .5; filter: saturate(.6); }
 .pd-saved, .solar-saved { margin: 0 0 10px; font-size: .78rem; color: var(--solar-muted); }
 .solar-main { transition: opacity .35s ease, filter .35s ease; }
 .solar-main[data-saved] { opacity: .6; filter: saturate(.65); }

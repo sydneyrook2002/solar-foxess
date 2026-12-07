@@ -52,10 +52,11 @@ export function buildIssues({ diagnosis, insights, quality, baseline }) {
   // a healthy plant's, 'fine' would hide the loss, so those two say what they cannot see.
   const own = Number(baseline?.ownPr); const ref = Number(baseline?.refPr);
   if (baseline?.fitted && own > 0 && ref > 0 && own < 0.7 * ref) {
-    const note = { tone: 'watch', title: `Judged against this plant's own usual level, which is only ${Math.round((100 * own) / ref)}% of a healthy plant's`, body: 'A loss that has always been there is part of that usual level, so this check cannot see it. Look at the Output and Shade findings, and confirm the plant details with the owner.' };
+    // A limit of the check, not a fault found: shown as a note.
+    const note = { tone: 'info', title: `Judged against this plant's own usual level, which is only ${Math.round((100 * own) / ref)}% of a healthy plant's`, body: 'A loss that has always been there is part of that usual level, so this check cannot see it. Look at the Output and Shade findings, and confirm the plant details with the owner.' };
     for (const a of ['Panels', 'Dust']) {
       const g = groups[a];
-      if (g.tone == null || g.tone === 'good' || g.tone === 'info') { g.tone = 'watch'; g.items.push({ id: `base-${a}`, ...note }); }
+      if (g.tone == null || g.tone === 'good' || g.tone === 'info') { g.tone = 'info'; g.items.push({ id: `base-${a}`, ...note }); }
     }
   }
   const areas = AREAS.map((a) => {
