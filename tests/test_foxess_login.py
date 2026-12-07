@@ -60,29 +60,43 @@ class FoxessLoginIntegrationTest(unittest.TestCase):
         self.assertEqual(diagnostics["completeIrradianceDays"], 0)
         self.assertEqual(diagnostics["generationDays"], 7)
 
+    def test_output_is_paired_with_the_sunlight_twenty_minutes_earlier(self):
+        from analytics import summarize_single_plant_weather
+
+        readings = [{"variable": "generationPower", "data": [
+            {"time": f"2026-11-10 09:{minute:02d}:00", "value": 1.2} for minute in (0, 10, 20)
+        ]}]
+        # 09:00-09:20 output is the sunlight of 08:40-09:00, the hour labelled 09:00; the climbing hour after it must not count.
+        hours = [{"isoHour": f"2026-11-10 {hour:02d}:00", "date": "2026-11-10", "hour": hour, "ghiWm2": 100 * hour, "gtiWm2": 100 * hour}
+                 for hour in range(6, 19)]
+        result = summarize_single_plant_weather(readings, {"tiltedPlane": True, "hours": hours}, 3)
+        self.assertEqual(result["actualAcKwh"], 0.4)
+        self.assertEqual(result["performanceRatioPct"], round(100 * 0.4 / (3 * 0.9 / 3), 1))
+
     def test_weather_comparison_uses_same_measured_intervals(self):
         from analytics import SOLAR_TIMEZONE, summarize_single_plant_weather
 
         def ts(hour, minute=0):
             return int(datetime(2026, 11, 10, hour, minute, tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
 
+        # Output trails the sunlight by 20 minutes, so readings from 10:20 belong to the 10:00-11:00 sunlight.
         readings = [{"variable": "generationPower", "data": [
-            {"time": f"2026-11-10 10:{minute:02d}:00", "value": 1.2}
-            for minute in (0, 7, 10, 40, 45)
+            {"time": f"2026-11-10 {clock}:00", "value": 1.2}
+            for clock in ("10:20", "10:27", "10:30", "11:00", "11:05")
         ]}]
         hours = [{
             "isoHour": f"2026-11-10 {hour:02d}:00", "date": "2026-11-10", "hour": hour,
             "ghiWm2": 600, "gtiWm2": None if hour == 11 else 500,
         } for hour in range(6, 19)]
         result = summarize_single_plant_weather(
-            readings, {"tiltedPlane": True, "hours": hours}, 3, begin_ms=ts(10), end_ms=ts(11),
+            readings, {"tiltedPlane": True, "hours": hours}, 3, begin_ms=ts(10), end_ms=ts(11, 5),
         )
         self.assertEqual(result["actualAcKwh"], 0.3)
         self.assertIsNone(result["expectedAcKwh"])
         self.assertIsNone(result["actualVsExpectedPct"])
         hours[5]["gtiWm2"] = 500
         result = summarize_single_plant_weather(
-            readings, {"tiltedPlane": True, "hours": hours}, 3, begin_ms=ts(10), end_ms=ts(11),
+            readings, {"tiltedPlane": True, "hours": hours}, 3, begin_ms=ts(10), end_ms=ts(11, 5),
         )
         self.assertEqual(result["weatherMatchedIntervals"], 3)
         self.assertEqual(result["expectedAcKwh"], 0.29)

@@ -461,7 +461,11 @@ def summarize_single_plant_weather(
     paired_count = 0
     for t0, t1, energy in actual_intervals:
         # Radiation is a backward-looking mean. IST hour boundaries are
-        # offset by 30 minutes from UTC boundaries.
+        # offset by 30 minutes from UTC boundaries. Output trails the sunlight
+        # (MODEL_LAG_MS), so each interval is paired with the sunlight that much
+        # earlier: without it a part-finished morning, when the sun is climbing
+        # fast, reads far below the model although the plant is not.
+        t0, t1 = t0 - MODEL_LAG_MS, t1 - MODEL_LAG_MS
         offset = 1_800_000
         boundary = ((t0 + offset) // 3_600_000 + 1) * 3_600_000 - offset
         parts = [(boundary, min(t1, boundary) - t0)]
