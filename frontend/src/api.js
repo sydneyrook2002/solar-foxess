@@ -292,6 +292,6 @@ export function getExportUrl(kind, options) {
   return `${path}?${diagnosticParams(options)}`;
 }
 
-export function getDayForecast(accountId) {
-  return fetchJson(`/api/accounts/${accountId}/day-forecast`);
+export function getDayForecast(accountId, date) {
+  return fetchJson(`/api/accounts/${accountId}/day-forecast${date ? `?date=${date}` : ''}`);
 }

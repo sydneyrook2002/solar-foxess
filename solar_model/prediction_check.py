@@ -15,22 +15,24 @@ from typing import Any
 from solar_model.day_forecast import energy
 from solar_model.stops import find_stops
 
+DAY_SEEN = 17 * 60      # readings that end before this leave the rest of the day unknown, not zero
 SKY_MIN = 30            # the satellite figure is an hour's average over a few kilometres: a shorter dip does not show in it
 SKY_DAYS = 5
 SKY_LESS = 0.9
 
 
 def check_finish(logged: dict[str, Any], readings: list[tuple[int, float]]) -> dict[str, Any] | None:
-    """{actual, predicted, miss (+ means we said too much), within, stoppedMin}, from the finished day's readings."""
+    """{actual, predicted, miss (+ means we said too much), within, stoppedMin}, from the finished day's readings.
+    None when they are not all there (a plant gone silent): it cannot be judged."""
     day = sorted(readings)
-    if not day:
+    if not day or day[-1][0] < DAY_SEEN:
         return None
     at = logged["at"]
     came = energy(day, at, 24 * 60)
     miss = logged["rest"] - came
     stopped = sum(s["to"] - max(s["from"], at) for s in find_stops(day) if s["to"] > at)
     return {"predicted": round(logged["made"] + logged["rest"], 2), "actual": round(energy(day, 0, 24 * 60), 2),
-            "miss": round(miss, 2), "within": abs(miss) <= logged["give"] + 0.05, "stoppedMin": stopped}
+            "miss": round(miss, 2), "within": None if logged.get("give") is None else abs(miss) <= logged["give"] + 0.05, "stoppedMin": stopped}
 
 
 def check_sky(start: int, end: int, day: dict[int, float], earlier: list[dict[int, float]]) -> dict[str, Any] | None:

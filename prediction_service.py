@@ -43,7 +43,9 @@ def record_finish(account_id: str, sn: str, day: date, readings: list[tuple[int,
         return
     made = round(energy(sorted(readings), 0, forecast["at"]), 2)
     _save(account_id, day.isoformat(), "finish", forecast["at"] // 60,
-          {"sn": sn, "at": forecast["at"], "made": made, "rest": forecast["rest"], "give": forecast["give"], "days": forecast["days"]})
+          {"sn": sn, "at": forecast["at"], "made": made, "rest": forecast["rest"], "give": forecast["give"], "days": forecast["days"],
+           # what each view said on its own, so that later it can be seen which was nearer
+           "usual": forecast.get("usual"), "model": forecast.get("lineKwh")})
 
 
 def record_verdicts(account_id: str, sn: str, day: date, drops: list[dict[str, Any]]) -> None:
@@ -95,13 +97,13 @@ def summarize(entries: list[dict[str, Any]]) -> dict[str, Any]:
     by_hour = {}
     for hour in sorted({e["slot"] for e in finish}):
         got = [e["outcome"] for e in finish if e["slot"] == hour]
-        by_hour[f"{hour:02d}:00"] = {"checked": len(got), "typicalMissKwh": round(median(abs(o["miss"]) for o in got), 2), "withinRange": sum(o["within"] for o in got)}
+        by_hour[f"{hour:02d}:00"] = {"checked": len(got), "typicalMissKwh": round(median(abs(o["miss"]) for o in got), 2), "withinRange": sum(bool(o["within"]) for o in got)}
     sun: dict[str, dict[str, int]] = {}
     for e in entries:
         if e["kind"] == "dip" and e["outcome"]:
             counts = sun.setdefault(e["said"]["cause"], {})
             counts[e["outcome"]["sun"]] = counts.get(e["outcome"]["sun"], 0) + 1
-    return {"finish": {"checked": len(finish), "withinRange": sum(e["outcome"]["within"] for e in finish), "byHour": by_hour},
+    return {"finish": {"checked": len(finish), "withinRange": sum(bool(e["outcome"]["within"]) for e in finish), "byHour": by_hour},
             "dipsAgainstSatellite": sun, "waiting": sum(e["outcome"] is None for e in entries),
             "howToRead": "Finish: miss is predicted minus made (kWh). Dips: 'less' means the satellite also saw under 90% of a bright day's sunlight; "
                          "it misses small clouds, so 'normal' does not prove there was none."}

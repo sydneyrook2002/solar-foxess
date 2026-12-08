@@ -9,6 +9,7 @@ calls. No routes.
 from __future__ import annotations
 
 import math
+import time
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -19,14 +20,20 @@ from overview_service import overview_any_age
 from orientation_service import orientation_check_data
 from prediction_service import record_finish, record_verdicts
 from solar_model.cloud import NEXT_DOOR_KM, in_shade, judge, less_light, low_stretches, overlaps, usual_kw
-from solar_model.day_forecast import forecast_rest
+from solar_model.day_forecast import plant_day
+from solar_model.geometry import sky_cover_pct
+from solar_model.reference import clean_from
 from solar_model.shade import clear_sky_kw
 from solar_model.site import resolve_site_profile
 from solar_model.stops import explain, find_stops
 from solar_model.timeutil import SOLAR_TIMEZONE, parse_foxess_time
+from storage import list_cleaning_logs
+from weather_client import fetch_hourly_solar_weather
 
 MAX_DAYS = 7
 EARLIER_DAYS = 14
+CLEAR_SKY_PCT = 12      # the satellite's missing share of clear-sky light, 09:00 to 15:00, on a clear day
+LINE_DAYS = 45          # how far back cloud-free days are looked for, to draw a plant's expected line
 NEAR_KM = 2.0
 ELECTRICAL = ("RVolt", "pv1Volt", "pv1Current")
 
@@ -80,12 +87,16 @@ def _kw(acc: Any, sn: str, day: date) -> list[tuple[int, float]]:
 
 def _earlier(acc: Any, sn: str, day: date) -> list[list[tuple[int, float]]]:
     """Output readings of each of the fortnight before this day (finished days, so they come from the database)."""
-    begin = _midnight_ms(day - timedelta(days=EARLIER_DAYS))
+    return list(_earlier_by_day(acc, sn, day).values())
+
+
+def _earlier_by_day(acc: Any, sn: str, day: date, back: int = EARLIER_DAYS) -> dict[str, list[tuple[int, float]]]:
+    begin = _midnight_ms(day - timedelta(days=back))
     days: dict[str, list[tuple[int, float]]] = {}
     try:
         found = history_range(acc, sn, begin, _midnight_ms(day) - 1000, ["generationPower"])
     except Exception:
-        return []
+        return {}
     for series in found:
         for pt in series.get("data", []) or []:
             at = parse_foxess_time(str(pt.get("time", "")))
@@ -95,7 +106,7 @@ def _earlier(acc: Any, sn: str, day: date) -> list[list[tuple[int, float]]]:
                 continue
             if at is not None:
                 days.setdefault(at.date().isoformat(), []).append((at.hour * 60 + at.minute, value))
-    return list(days.values())
+    return days
 
 
 def _clear_kw(acc: Any, day: date, minute: int) -> float | None:
@@ -287,18 +298,67 @@ def _stops(account_ids: list[str], days: list[date], last: date) -> dict[str, An
     return {"plants": run_in_pool(one, account_ids, 3)}
 
 
-def day_forecast_data(account_id: str) -> dict[str, Any]:
-    """Energy likely still to come today, from the plant's own last fortnight (solar_model.day_forecast)."""
+def day_forecast_data(account_id: str, day: str | None = None) -> dict[str, Any]:
+    """The plant's expected line for a day and, for today, where it is likely to finish (solar_model.day_forecast)."""
     acc = get_account_or_404(account_id)
     snap = next((a for a in overview_any_age().get("accounts", []) if a["id"] == account_id), None)
     sn = next(iter((snap or {}).get("devices", [])), {}).get("deviceSN")
-    found = _forecast(acc, sn, datetime.now(SOLAR_TIMEZONE).date()) if sn else None
-    return found or {"rest": None}
+    today = datetime.now(SOLAR_TIMEZONE).date()
+    wanted = min(date.fromisoformat(day), today) if day else today
+    if not sn:
+        return {"line": [], "rest": None}
+    if wanted == today:
+        return _forecast(acc, sn, today)
+    return past_result(f"plant-line-v8:{sn}:{wanted.isoformat()}:{settings_mark([acc])}", wanted, lambda: _plant_day(acc, sn, wanted))
 
 
-def _forecast(acc: Any, sn: str, today: date) -> dict[str, Any] | None:
-    """The finish forecast, noted in the prediction log."""
+def _sunlight(acc: Any, begin: date, end: date) -> tuple[dict[str, dict[int, float]], dict[str, dict[int, int]]]:
+    """({day: {hour: W/m2 on the roof}}, {day: {hour: % of clear-sky light missing}}): satellite for the hours gone, the forecast
+    ahead. Empty when it cannot be had."""
+    here, profile = _place(acc), resolve_site_profile(acc.site_meta, acc.array_spec)
+    if not here:
+        return {}, {}
+    try:
+        found = fetch_hourly_solar_weather(None, begin, end, latitude=here[0], longitude=here[1], location_label=profile.get("locationLabel"),
+                                           tilt_deg=profile.get("tiltDeg"), compass_facing_deg=profile.get("facingDeg"))
+    except Exception:
+        return {}, {}
+    out: dict[str, dict[int, float]] = {}
+    cover: dict[str, dict[int, int]] = {}
+    for row in (found or {}).get("hours", []):
+        day, hour = str(row.get("date"))[:10], int(row.get("hour", -1))
+        if row.get("tilted") is not False and row.get("gtiWm2") is not None:
+            out.setdefault(day, {})[hour] = float(row["gtiWm2"])
+        hidden = sky_cover_pct(row.get("ghiWm2"), here[0], here[1], date.fromisoformat(day), hour)
+        if hidden is not None:
+            cover.setdefault(day, {})[hour] = hidden
+    return out, cover
+
+
+def _clear_days(cover: dict[str, dict[int, int]]) -> set[str]:
+    """The days the satellite saw a clear sky from 09:00 to 15:00."""
+    midday = {d: [v for h, v in hours.items() if 10 <= h <= 15] for d, hours in cover.items()}
+    return {d for d, v in midday.items() if len(v) == 6 and sum(v) / len(v) <= CLEAR_SKY_PCT}
+
+
+def _washed_by(account_id: str, day: date) -> str | None:
+    """First clean day of the latest wash on or before this day."""
+    firsts = [clean_from(str(log["cleanedDate"])[:10], log.get("washTime") or "evening")
+              for log in list_cleaning_logs() if log.get("accountId") == account_id and log.get("cleanedDate")]
+    return max((d for d in firsts if d <= day.isoformat()), default=None)
+
+
+def _plant_day(acc: Any, sn: str, day: date, readings: list[tuple[int, float]] | None = None) -> dict[str, Any]:
+    readings = _kw(acc, sn, day) if readings is None else readings
+    sun, cover = _sunlight(acc, day - timedelta(days=LINE_DAYS), day)
+    history = {d: (r, sun.get(d, {})) for d, r in _earlier_by_day(acc, sn, day, LINE_DAYS).items()}
+    out = plant_day(readings, history, sun.get(day.isoformat()), _washed_by(acc.id, day), _clear_days(cover))
+    return out
+
+
+def _forecast(acc: Any, sn: str, today: date) -> dict[str, Any]:
+    """Today's line and finish, the finish noted in the prediction log."""
     readings = _kw(acc, sn, today)
-    found = forecast_rest(readings, _earlier(acc, sn, today))
+    found = _plant_day(acc, sn, today, readings)
     record_finish(acc.id, sn, today, readings, found)
     return found

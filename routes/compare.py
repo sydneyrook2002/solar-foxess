@@ -61,9 +61,9 @@ def compare_stops(
 
 
 @router.get("/api/accounts/{account_id}/day-forecast")
-def day_forecast(account_id: str) -> dict[str, Any]:
-    """How much this plant is likely still to make today, going by its own recent days."""
-    return stops_service.day_forecast_data(account_id)
+def day_forecast(account_id: str, date: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")) -> dict[str, Any]:
+    """This plant's expected output through a day and, for today, how much it is likely still to make."""
+    return stops_service.day_forecast_data(account_id, date)
 
 
 @router.get("/api/predictions")

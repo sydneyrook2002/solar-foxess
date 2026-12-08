@@ -421,7 +421,37 @@ function pastDayTotal(data, date) {
   const behind = total != null && read != null && read > total * 1.15 + 0.3;
   return { kwh: behind || total == null ? read : total, behind, total };
 }
-function Hero({ account, data: loaded, date, settings, sunset, silent }) {
+// What the app's own checks found on this day, in a few words: only things that have already happened.
+function reasons(groups) {
+  const span = (g) => `${hhmm(g.from)} to ${g.open ? 'now' : hhmm(g.to)}`;
+  const lost = (g) => g.items.reduce((a, s) => a + (s.lost || 0), 0);
+  const minutes = (list) => Math.round(list.reduce((a, g) => a + (g.to - g.from) / 60_000, 0));
+  const out = [];
+  const dips = groups.filter((g) => g.kind === 'drop' && (g.cause === 'cloud' || g.cause === 'light')).sort((a, b) => lost(b) - lost(a));
+  if (dips.length) {
+    const big = dips[0];
+    const total = dips.reduce((a, g) => a + lost(g), 0);
+    const near = big.items[0].fell || [];
+    out.push(`likely cloud ${span(big)}${dips.length > 1 ? ` and ${dips.length - 1} more spell${dips.length > 2 ? 's' : ''}` : ''}${total >= 0.1 ? ` (about ${total.toFixed(1)} kWh less than usual)` : ''}.${near.length ? ` ${near.join(', ')} dipped then too.` : ''}`);
+  }
+  const low = groups.filter((g) => g.kind === 'drop' && (g.cause === 'long' || g.cause === 'other'));
+  if (low.length) out.push(`low output ${span(low[0])}, cause not clear.`);
+  const cuts = groups.filter((g) => g.kind === 'zero' && g.cause === 'cut');
+  if (cuts.length) out.push(`power cuts: ${minutes(cuts)} minutes.`);
+  const stopped = groups.filter((g) => g.kind === 'zero' && g.cause !== 'cut');
+  if (stopped.length) out.push(`inverter stopped: ${minutes(stopped)} minutes.`);
+  const silent = groups.filter((g) => g.kind === 'silent');
+  if (silent.length) out.push(`no readings for ${minutes(silent)} minutes.`);
+  return out.map((s) => s[0].toUpperCase() + s.slice(1)).join(' ');
+}
+// Behind by no more than the cloud the plant's own readings showed (current down, voltage normal): the sky, not the plant.
+function cloudCovers(groups, pct, shortKwh) {
+  if (pct == null || pct >= 90 || !(shortKwh > 0)) return false;
+  const cloud = groups.filter((g) => g.kind === 'drop' && (g.cause === 'cloud' || g.cause === 'light')).reduce((a, g) => a + g.items.reduce((b, s) => b + (s.lost || 0), 0), 0);
+  return cloud >= Math.max(shortKwh * (90 - pct) / (100 - pct), shortKwh / 2); // most of the shortfall, and enough to explain 'behind'
+}
+
+function Hero({ account, data: loaded, date, settings, sunset, silent, plantDay }) {
   // While another date loads, drop the previous day's rows so no stale figure is shown.
   const data = loaded.ready ? loaded : { ...loaded, rows: [], weather: null, series: [], model: null };
   const t = account.totals || {};
@@ -429,10 +459,6 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
   const clockNow = useNow();
   // The plant's own hour-by-hour pattern against the sunlight model, learned from its finished days (the server keeps it for an hour).
   const shape = useOrientation(account, isToday).data?.hourProfile || null;
-  // Where this plant is likely to finish, from its own recent days; asked again when a new reading arrives.
-  const newest = account.devices?.[0]?.lastUpdateTime;
-  const forecast = useSavedFirst(isToday ? `forecast:${account.id}:${todayStr()}` : null, () => getDayForecast(account.id), newest).data;
-  const likely = forecast ? { ...forecast, id: account.id } : null;
   const w = data.weather;
   const past1 = isToday ? null : pastDayTotal(data, date);
   const energy = isToday ? num(t.todayGeneration) : past1.kwh;
@@ -465,11 +491,14 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
   // Hours still to come at which this plant has been consistently below the model on its finished days (shade, roof angle).
   const lowAhead = (shape?.lowWindows || []).filter((win) => win.to > hourNow - 1);
   const projected = isToday && live && !finished && !pastSunset && (w?.expectedAcKwh ?? 0) >= 1 && leftKwh != null ? (energy ?? 0) + leftKwh : null;
-  // Two different figures, never mixed: what a healthy plant should make in the whole day, and where THIS plant is heading (what it has made
-  // plus the rest of the day at its own usual level, or at today's pace when it is running above the model).
+  // Two different figures, never mixed: what a healthy plant should make in the whole day, and what is expected of THIS plant (the
+  // dashed line on the power chart), which is also what the finish and the on-track word are worked out from.
   const healthyDay = w?.referenceFullDayAcKwh > 0 ? w.referenceFullDayAcKwh : projected;
-  const heading = projected != null && modelLeft != null ? (energy ?? 0) + (leftRatio > 1 ? leftKwh : modelLeft) : null;
-  const finish = projected != null && energy != null && likely?.id === account.id && likely.rest != null ? energy + likely.rest : null;
+  const finish = isToday && !finished && !pastSunset && !silent && !readAt && plantDay?.rest != null ? (energy ?? 0) + plantDay.rest : null;
+  const pct = plantDay?.soFarPct ?? null;
+  const stops = useDayStops(solarDateWindow(date).begin).groups;
+  const status = pct == null ? null : pct > 105 ? 'Ahead' : pct >= 90 ? 'On track' : cloudCovers(stops, pct, plantDay.shortKwh) ? 'Low from cloud' : 'Behind';
+  const found = reasons(stops);
   const lastTs = Date.parse(String(account.devices?.[0]?.lastUpdateTime || '').replace(' IST', '').replace(' ', 'T') + (/[zZ+]/.test(String(account.devices?.[0]?.lastUpdateTime || '')) ? '' : '+05:30'));
   // Idle is only a fair word when the sun is down; in daylight a silent logger means the data stopped.
   const stale = isToday && !live && !pastSunset && Number.isFinite(lastTs) && Date.now() - lastTs > 20 * 60_000 && new Date(Date.now() + 19_800_000).getUTCHours() >= 8;
@@ -481,13 +510,6 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
   const prMed = prPast.length >= 3 ? prPast[Math.floor(prPast.length / 2)] : null;
   const vsAvg = prMed && w?.performanceRatioPct != null && (!isToday || finished) ? (w.performanceRatioPct / prMed - 1) * 100 : null;
   const vsAvgRaw = vsAvg == null && avg7 && full != null && (!isToday || finished) ? (full / avg7 - 1) * 100 : null;
-  // 'On track' needs both: today near (or over) the sunlight model, and not well below this plant's own recent level. Doing better than usual
-  // is never a reason to doubt it.
-  const soFarPct = w?.actualVsExpectedPct != null ? w.actualVsExpectedPct * healthyScale : null;
-  const vsUsual = prMed && w?.performanceRatioPct != null ? (w.performanceRatioPct / prMed - 1) * 100 : null;
-  const agrees = soFarPct != null && vsUsual != null && soFarPct >= 90 && vsUsual >= -10;
-  const againstUsual = vsUsual == null ? null
-    : Math.round(Math.abs(vsUsual)) === 0 ? "level with this plant's usual" : `${f(Math.abs(vsUsual), 0)}% ${vsUsual > 0 ? 'above' : 'below'} this plant's usual level`;
   const stats = [
     ['Peak', peak ? f(peak.value, 2) : null, 'kW', Gauge],
     [isToday ? 'Yield today' : 'Yield', account.dcCapacityKwp && energy != null ? f(energy / account.dcCapacityKwp, 2) : null, 'kWh/kWp', Sun],
@@ -511,24 +533,17 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
       <div className="pd-hero-notes">
         {isToday && readAt && <p className="pd-proj" data-tone="watch">{account.staleReading.source === 'saved' ? 'Getting the latest readings. ' : `Can't reach ${account.staleReading.source === 'server' ? 'the app server' : 'FoxESS'} right now. `}These are the readings from <b>{readAt}</b>{account.staleReading.source === 'saved' ? '.' : '; they will update when it answers.'}</p>}
         {isToday && silent && <p className="pd-proj" data-tone="watch">{silent}</p>}
-        {projected && (leftKwh >= 1
+        {projected && !(plantDay?.lineKwh > 0) && (leftKwh >= 1
           ? <p className="pd-proj">A healthy plant of this size should make about <b>{f(healthyDay, 0)} kWh</b> today, going by the sunlight</p>
           : <p className="pd-proj">About <b>{f(leftKwh, 1)} kWh</b> more expected before sunset: the sun is low, so little is left to make</p>)}
-        {finish != null && leftKwh >= 1 && (
-          <p className="pd-proj">Likely to finish near <b>{f(finish, 0)} kWh</b>{likely.give >= 0.1 ? `, give or take ${f(likely.give, 1)}` : ''}{finish < healthyDay * 0.95 ? ` (${Math.round((100 * finish) / healthyDay)}% of that)` : ''}. That is what it has made, plus what it made after this time on its last {likely.days} days, adjusted for how today has gone. Clouds still to come can change it.</p>
-        )}
-        {finish == null && projected && leftKwh >= 1 && !agrees && heading != null && heading < healthyDay * 0.9 && (
-          <p className="pd-proj" data-tone="watch">At its usual level this plant is heading for about <b>{f(heading, 0)} kWh</b>, {Math.round((100 * heading) / healthyDay)}% of that.</p>
-        )}
-        {projected && soFarPct != null && (
-          <p className="pd-proj" data-tone={agrees ? undefined : 'watch'}>{agrees
-            ? <>On track: so far <b>{f(soFarPct, 0)}%</b> of the sunlight model and {againstUsual} over its last {prPast.length} days.</>
-            : <>{soFarPct < 90 ? 'Behind' : 'Check'}: so far <b>{f(soFarPct, 0)}%</b> of the sunlight model{againstUsual ? <>, and {againstUsual} over its last {prPast.length} days</> : ''}. {soFarPct < 90 ? 'It is running under what the sunlight should give.' : vsUsual != null ? 'The sunlight says fine but it is below its own usual, so keep an eye on it.' : ''}</>}</p>
-        )}
+        {plantDay?.lineKwh > 0 && <p className="pd-proj">{w?.referenceFullDayAcKwh > 0 && <>Solar model (healthy plant): about <b>{f(w.referenceFullDayAcKwh * (plantDay.liftDay || 1), 0)} kWh</b>. </>}Expected from this plant, with its own shade and roof: about <b>{f(plantDay.lineKwh, 0)} kWh</b>.{finish != null && <> Likely to finish near <b>{f(finish, 0)} kWh</b>{plantDay.give >= 0.1 ? `, give or take ${f(plantDay.give, 1)}` : ''}.</>}</p>}
+        {status && <p className="pd-proj" data-tone={status === 'Behind' ? 'watch' : undefined}>{status}: <b>{pct}%</b> of what {isToday && !finished && !pastSunset ? 'is expected from this plant by now' : 'was expected from this plant'}{plantDay.clearer ? '. The sky over this roof was clearer than the satellite saw, so the plant is believed' : ''}.</p>}
+        {(found || status === 'Behind') && <p className="pd-proj">{status === 'Behind' || status === 'Low from cloud' ? 'Why' : 'Seen'}: {found || 'no cause found yet.'}</p>}
+        {plantDay?.lineKwh > 0 && <More label="How is this worked out?" defaultOpen={false}><p className="pd-proj">The sunlight on this roof (measured by satellite for the hours gone, the average of four weather forecasts ahead, cloud included) times what this plant made of such sunlight at each time of day on its {plantDay.basis} ({plantDay.days}). A day counts as cloud-free if the satellite saw a clear sky or this plant's own curve is smooth; no other plant is needed. Where the plant made clearly more than the satellite allows, the plant is believed and the line is raised, never above a clear day. On track compares what it has made since 07:00 with that line; a shortfall matched by cloud seen in the plant’s own readings reads “Low from cloud”. The finish is what it has made plus the rest of the day, taken partly from the forecast and partly from how clear the plant has found the sky today, more so as the day goes on. A power cut cannot be foreseen.</p></More>}
         {projected && lowAhead.length > 0 && (
           <p className="pd-proj" data-tone="watch">Likely shade: {shortfalls(lowAhead)}. Expect the same today, even in full sun.</p>
         )}
-        {finished && <p className="pd-proj">Done for today{w?.actualVsExpectedPct != null ? <>, <b>{f(w.actualVsExpectedPct * healthyScale, 0)}%</b> of what the sunlight model gives a healthy plant of this size</> : ''}{!stale && Number.isFinite(lastTs) && Date.now() - lastTs < 20 * 60_000 ? ' · the inverter is still on and reporting, there is just no sunlight left' : ''}</p>}
+        {finished && <p className="pd-proj">Done for today{status == null && w?.actualVsExpectedPct != null ? <>, <b>{f(w.actualVsExpectedPct * healthyScale, 0)}%</b> of what the sunlight model gives a healthy plant of this size</> : ''}{!stale && Number.isFinite(lastTs) && Date.now() - lastTs < 20 * 60_000 ? ' · the inverter is still on and reporting, there is just no sunlight left' : ''}</p>}
       </div>
       <dl className="pd-stats">{waiting.map((l) => <div key={l}><dt>{l}</dt><dd><span className="pd-skel pd-bone" style={{ height: 22, width: 54 }} /></dd></div>)}{stats.map(([l, v, u, Icon]) => <div key={l} title={l === 'PR' ? 'Performance ratio: energy made vs what the sunlight should give' : undefined}><dt><Icon size={13} strokeWidth={1.7} aria-hidden="true" />{l}</dt><dd>{v}<small>{u}</small></dd></div>)}</dl>
     </Card>
@@ -823,8 +838,9 @@ function IssuesCard({ insights, diagnosis, onOpenSettings, rows, date, profile, 
   );
 }
 /* ----------------------------------------------------------- power chart */
-function PowerCard({ data, date, profile = {}, meta, silent }) {
-  const [show, setShow] = useState({ ac: true, dc: true, exp: true, yest: false });
+const MODEL_GREEN = '#4ade80';
+function PowerCard({ data, date, profile = {}, meta, silent, plantDay }) {
+  const [show, setShow] = useState({ ac: true, dc: true, model: true, exp: true, yest: false });
   const { begin } = useMemo(() => solarDateWindow(date), [date]);
   const rows = data.rows || [];
   const ser = useMemo(() => {
@@ -833,23 +849,30 @@ function PowerCard({ data, date, profile = {}, meta, silent }) {
     return {
       ac: pick('generationPower', begin, begin + DAY), dc: pick('pvPower', begin, begin + DAY),
       yest: pick('generationPower', begin - DAY, begin, DAY),
-      exp: (w?.expectedSeries?.length ? w.expectedSeries : w?.hourly || []).filter((r) => r.expectedKw != null && (r.isoTime || r.isoHour))
-        .map((r) => [modelMs(r), r.expectedKw]).filter((p) => p[0] >= begin && p[0] < begin + DAY),
+      // Two lines: the solar model (a healthy plant of this size, none of this plant's data in it) and what is expected of THIS plant,
+      // with its own shade and roof (the same line the figures at the top come from). A new plant has only the first.
+      model: (w?.expectedSeries?.length ? w.expectedSeries : w?.hourly || []).filter((r) => r.expectedKw != null && (r.isoTime || r.isoHour))
+        .map((r) => [modelMs(r), r.expectedKw * (w.referencePrFactor > 0 && w.expectedPrFactor > 0 ? w.referencePrFactor / w.expectedPrFactor : 1)])
+        // Where the plant proved the satellite's sunlight too low, the healthy line is raised by as much as the plant's line.
+        .map(([t, kw]) => [t, kw * ((plantDay?.lift || []).find(([m]) => t - begin >= m * 60_000 && t - begin < (m + 15) * 60_000)?.[1] || 1)])
+        .filter((p) => p[0] >= begin && p[0] < begin + DAY),
+      exp: (plantDay?.line || []).filter(([, kw]) => kw > 0.005).map(([m, kw]) => [begin + m * 60_000, kw]),
     };
-  }, [rows, data.weather, begin]);
+  }, [rows, data.weather, begin, plantDay]);
   const staleSun = !!data.weather?.stale;
   const { groups: today, plants: stopPlants, all } = useDayStops(begin);
   const before = show.yest ? all.filter((g) => g.date === new Date(begin - DAY + 19_800_000).toISOString().slice(0, 10)) : [];
   const lastOf = (k) => (ser[k].length ? ser[k].at(-1)[1] : null);
-  const toggles = [['ac', 'AC output', 'var(--solar-accent)'], ['dc', 'Solar input', TEAL], ['exp', data.weather?.stale ? 'Expected from sunlight (old data)' : 'Expected from sunlight', 'var(--solar-muted)'], ['yest', 'Day before', VIOLET]].filter(([k]) => ser[k].length);
+  const toggles = [['ac', 'AC output', 'var(--solar-accent)'], ['dc', 'Solar input', TEAL], ['model', data.weather?.stale ? 'Solar model (old data)' : 'Solar model', MODEL_GREEN], ['exp', 'Expected from this plant', 'var(--solar-muted)'], ['yest', 'Day before', VIOLET]].filter(([k]) => ser[k].length);
   const model = data.model;
   const drop = model?.largestDrop;
   const dropCut = drop && Number(drop.row.generationPower) < 0.05 ? cutNear(data.faults, drop.row.timestamp, { before: 6, after: 1 }) : null;
   const caption = useMemo(() => {
-    if (!ser.ac.length || !ser.exp.length) return null;
+    const due = ser.exp.length ? ser.exp : ser.model;
+    if (!ser.ac.length || !due.length) return null;
     let above = 0; let compared = 0; let firstGap = null;
     for (const [ts, v] of ser.ac) {
-      const e = ser.exp.reduce((b, p) => (Math.abs(p[0] - ts) < Math.abs(b[0] - ts) ? p : b), ser.exp[0]);
+      const e = due.reduce((b, p) => (Math.abs(p[0] - ts) < Math.abs(b[0] - ts) ? p : b), due[0]);
       if (Math.abs(e[0] - ts) > 1_200_000 || e[1] < 0.2) continue;
       // Near sunrise and sunset the inverter is only just starting or stopping, so those readings are not judged.
       const clockAt = new Date(ts + 19_800_000);
@@ -862,12 +885,12 @@ function PowerCard({ data, date, profile = {}, meta, silent }) {
     }
     if (!compared) return null;
     const share = Math.round((above / compared) * 100);
-    return `With the sun well up, output matched or beat the sunlight model ${share}% of the time${firstGap ? `; the first clear shortfall is at ${hhmm(firstGap)}` : ''}. Drag the bar below the chart or scroll to zoom into any hour.${data.weather?.stale ? ' The sunlight data is old, so treat this comparison with care.' : ''}`;
+    return `With the sun well up, output matched or beat ${ser.exp.length ? 'what is expected from this plant' : 'the solar model'} ${share}% of the time${firstGap ? `; the first clear shortfall is at ${hhmm(firstGap)}` : ''}. Drag the bar below the chart or scroll to zoom into any hour.${data.weather?.stale ? ' The sunlight data is old, so treat this comparison with care.' : ''}`;
   }, [ser, data.weather?.stale, data.faults, meta, date]);
   return (
     <Card title="Power through the day" icon={Zap} span="2" subtitle={caption || 'Drag the bar below the chart, or scroll and pinch, to zoom.'}
-      help="AC output is what the inverter delivers. Solar input is what the panels send to the inverter; the gap between them is conversion loss. Expected is what the sunlight at your location should produce: the dashed line uses sunlight already measured by satellite this day, and the faint dotted line is Open-Meteo's forecast for the hours still to come, so the whole day can be drawn. Day before overlays yesterday so you can spot a changed shape, such as a new dip at the same hour."
-      aside={<div className="pd-legend">{toggles.map(([k, t, c]) => <button key={k} aria-pressed={show[k]} onClick={() => setShow((s) => ({ ...s, [k]: !s[k] }))}><i style={{ background: c }} />{t}{date === todayStr() && !silent && lastOf(k) != null && k !== 'yest' && k !== 'exp' ? <em>{f(lastOf(k), 2)} kW</em> : null}</button>)}</div>}>
+      help="AC output is what the inverter delivers. Solar input is what the panels send to the inverter; the gap between them is conversion loss. Solar model (green) is what a healthy plant of this size and roof angle should make from the sunlight, with nothing of this plant in it. Expected from this plant (grey) is what it makes of that sunlight on cloud-free days, so its own shade and roof are in it; its forecast part is drawn faint. Day before overlays yesterday so you can spot a changed shape."
+      aside={<div className="pd-legend">{toggles.map(([k, t, c]) => <button key={k} aria-pressed={show[k]} onClick={() => setShow((s) => ({ ...s, [k]: !s[k] }))}><i style={{ background: c }} />{t}{date === todayStr() && !silent && lastOf(k) != null && k !== 'yest' && k !== 'exp' && k !== 'model' ? <em>{f(lastOf(k), 2)} kW</em> : null}</button>)}</div>}>
       {!data.ready ? <Skeleton h={330} /> : !ser.ac.length ? (data.failed?.includes('history') ? <Retry what="power readings" onRetry={data.reload} /> : <Empty>No generation recorded for this day.</Empty>) : (
         <Chart height={340} label="Power curve" deps={[ser, show, begin, model, date, staleSun, stopPlants]} build={(t) => {
           const ax = axisTheme(t);
@@ -877,9 +900,10 @@ function PowerCard({ data, date, profile = {}, meta, silent }) {
             const cut = date === todayStr() ? Date.now() : Infinity;
             const past = ser.exp.filter((p) => p[0] <= cut);
             const future = cut === Infinity ? [] : ser.exp.filter((p) => p[0] >= (past.at(-1)?.[0] ?? cut));
-            lines.push({ name: staleSun ? 'Expected (old data)' : 'Expected', type: 'line', data: past, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.6, color: t.muted, type: 'dashed', opacity: staleSun ? 0.3 : 1 }, z: 1 });
+            lines.push({ name: staleSun ? 'This plant (old data)' : 'This plant', type: 'line', data: past, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.6, color: t.muted, type: 'dashed', opacity: staleSun ? 0.3 : 1 }, z: 1 });
             if (future.length > 1) lines.push({ name: 'Forecast', type: 'line', data: future, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.2, color: t.muted, type: 'dotted', opacity: staleSun ? 0.2 : 0.45 }, z: 1 });
           }
+          if (show.model && ser.model.length) lines.push({ name: 'Solar model', type: 'line', data: ser.model, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.6, color: MODEL_GREEN, type: 'dashed', opacity: staleSun ? 0.3 : 0.9 }, itemStyle: { color: MODEL_GREEN }, z: 1 });
           if (show.yest && ser.yest.length) lines.push({ name: 'Day before', type: 'line', data: ser.yest, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.4, color: VIOLET, type: 'dashed' }, z: 1 });
           if (show.dc && ser.dc.length) lines.push({ name: 'Solar input', type: 'line', data: ser.dc, showSymbol: false, smooth: 0.25, lineStyle: { width: 1.5, color: TEAL }, z: 2 });
           if (show.ac) {
@@ -1601,6 +1625,8 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   const lean = null; // the old neighbour comparison is gone; the roof-angle check below covers the direction question
   const dayBefore = (n) => new Date(Date.parse(`${date}T00:00:00Z`) - n * DAY).toISOString().slice(0, 10);
   const stops = useStops([account.id], dayBefore(3), date, isToday ? data.rows?.at(-1)?.timestamp || 0 : 0);
+  // This plant's expected line for the day and, today, its likely finish; asked again when a new reading arrives.
+  const plantDay = useSavedFirst(device ? `line:${account.id}:${date}` : null, () => getDayForecast(account.id, date), isToday ? device?.lastUpdateTime : 0).data || null;
   // The plant against ITS OWN roof's sunlight model, hour by hour (the server keeps it for an hour).
   const orient = useOrientation(account).data || null;
   const insights = useMemo(() => (data.ready && data.extraReady ? buildInsights({ account, flow, device, profile, diagnosis, isToday: inProgress, date, lean, orient, ...data }) : null), [inProgress, data, account, flow, profile, diagnosis, isToday, lean, orient]);
@@ -1644,8 +1670,8 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
       )}
       <PlantStops.Provider value={stops}>
       <div className="pd-grid">
-        <Hero account={account} data={full} date={date} settings={settings} sunset={profile.sun?.(date)?.sunset} silent={silent} />
-        <PowerCard data={full} date={date} profile={profile} meta={account.siteMeta} silent={silent} />
+        <Hero account={account} data={full} date={date} settings={settings} sunset={profile.sun?.(date)?.sunset} silent={silent} plantDay={plantDay} />
+        <PowerCard data={full} date={date} profile={profile} meta={account.siteMeta} silent={silent} plantDay={plantDay} />
         <PanelsCard data={full} account={account} date={date} />
         <BenchmarkCard data={full} account={account} device={device} date={date} />
         <IssuesCard insights={insights} diagnosis={diagnosis} onOpenSettings={onOpenSettings} rows={data.rows} date={date} profile={profile} weather={data.weather} orient={orient} provisional={!!confidence?.provisional} silent={silent} />
