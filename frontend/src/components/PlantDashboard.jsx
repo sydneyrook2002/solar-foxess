@@ -105,7 +105,7 @@ function useDashboard(account, device, date, peerIds) {
     let fresh = false; let cachedShown = false;
     const build = (raw, failed, cachedAt) => {
       const rows = raw.hist ? historyRows(raw.hist.data) : [];
-      const ref = isToday ? Date.now() : solarDateWindow(date).end;
+      const ref = isToday ? Date.now() : solarDateWindow(date).end - 1; // the last moment of that day, not midnight of the next
       const match = analyzePlantPeriods(rows, ref);
       setCore({ date, failed, cachedAt, rows, weather: raw.wx, previousWeather: raw.wxPrev, match, pacing: compareWeatherPacing(match, raw.wx, raw.wxPrev) });
     };
@@ -1131,25 +1131,98 @@ function HeatCard({ data, date }) {
   );
 }
 
-/* --------------------------------------------------------- vs day before */
-function PacingCard({ data, dayKwh = null, isToday = false }) {
-  const m = data.match;
-  const p = data.pacing;
-  if (!data.ready) return <Card title="Same hours, vs the day before" icon={ArrowLeftRight}><Skeleton h={170} /></Card>;
+/* ------------------------------------------------ the day against the sun */
+const skyChip = (pct) => (pct == null ? null : pct < 20 ? 'Clear sky' : pct < 50 ? 'Some cloud' : pct < 80 ? 'Mostly cloudy' : 'Overcast');
+
+// The same clock hours on this day and the one before, in words: how much more or less was made, and whether the sun explains it.
+function SameHours({ match: m, pacing: p, isToday }) {
   if (!m) return null;
+  const [now, before] = isToday ? ['Today', 'Yesterday'] : ['This day', 'Day before'];
   const max = Math.max(m.todayKwh, m.yesterdayKwh, 0.001);
+  const diff = m.yesterdayKwh >= 0.05 ? Math.round((m.todayKwh / m.yesterdayKwh - 1) * 100) : null;
+  const sun = p?.yesterdayExpected > 0.05 && p.todayExpected != null ? Math.round((p.todayExpected / p.yesterdayExpected - 1) * 100) : null;
+  const made = diff == null ? null : Math.abs(diff) < 5 ? 'About the same' : `${Math.abs(diff)}% ${diff < 0 ? 'less' : 'more'}`;
+  const why = sun == null ? '' : Math.abs(sun) < 10 ? ', under much the same sun' : `, with ${Math.abs(sun)}% ${sun < 0 ? 'less' : 'more'} sunlight`;
   return (
-    <Card title="Same hours, vs the day before" icon={ArrowLeftRight} className="pd-wx" subtitle="Fair comparison: identical clock hours, weather removed" help="Bars show the energy made in the same hours on both days. The tick on each bar is what the sunlight alone should give for those hours. If this day is shorter than the day before but its tick is also shorter, it was just a duller day.">
+    <div className="pd-day-prev">
+      <p className="pd-day-label">Same hours {isToday ? 'yesterday' : 'the day before'} <small>{hhmm(m.first)} to {hhmm(m.last)}</small></p>
+      {made && <p className="pd-day-say">{made}{isToday ? ' today' : ' on this day'}{why}</p>}
       <div className="pd-pace">
-        {[['This day', m.todayKwh, p?.todayExpected], ['Day before', m.yesterdayKwh, p?.yesterdayExpected]].map(([l, v, e], i) => (
-          <div key={l}>
-            <span>{l}</span>
-            <div className="pd-track"><i style={{ width: `${v / max * 100}%` }} data-alt={i === 1} />{e != null && <b style={{ left: `${Math.min(100, e / max * 100)}%` }} title={`Sky alone: ${f(e, 1)} kWh`} />}</div>
-            <strong>{f(v, 2)} kWh</strong>
-          </div>
+        {[[now, m.todayKwh], [before, m.yesterdayKwh]].map(([l, v], i) => (
+          <div key={l}><span>{l}</span><div className="pd-track thin"><i style={{ width: `${v / max * 100}%` }} data-alt={i === 1 ? 'before' : undefined} /></div><strong>{f(v, 2)} kWh</strong></div>
         ))}
       </div>
-      <p className="pd-foot">Only {hhmm(m.first)} to {hhmm(m.last)} ({m.intervals} matched intervals), so these two figures are for that window, not the whole day{dayKwh != null ? <>: {isToday ? 'the day so far' : 'the day'} is <b>{f(dayKwh, 1)} kWh</b> on the inverter's counter</> : ''}.{p ? ' Tick marks show what the sky alone should give.' : ''}</p>
+    </div>
+  );
+}
+
+function SunDayCard({ data, isToday = true, dayKwh = null }) {
+  const weather = data.ready ? data.weather : undefined;
+  const title = isToday ? 'Today against the sun' : 'The day against the sun';
+  if (!data.ready) return <Card title={title} icon={CloudSun}><Skeleton h={260} /></Card>;
+  const w = weather?.available ? weather : null;
+  const hours = (w?.hourly || []).filter((h) => h.irradianceWm2 != null);
+  // The model's 'expected' is what THIS plant usually makes in this sunlight; a healthy plant of its size is scaled up from it (as in the top card).
+  const scale = w?.referencePrFactor > 0 && w?.expectedPrFactor > 0 ? Math.max(0.3, w.expectedPrFactor / w.referencePrFactor) : 1;
+  const usual = w?.expectedAcKwh ?? null;
+  const healthy = usual != null ? usual / scale : null;
+  const pct = w?.actualVsExpectedPct != null ? w.actualVsExpectedPct * scale : null;
+  const made = dayKwh ?? w?.actualAcKwh ?? null;
+  const own = w?.calibrationDays >= 3 && scale < 0.95;
+  const chips = w ? [skyChip(w.meanSkyCoverPct ?? w.meanCloudPct), w.meanTempC != null ? `${f(w.meanTempC, 0)} °C` : null, w.tiltedPlane ? w.siteProfile?.facingLabel && `Faces ${w.siteProfile.facingLabel.replace(/^Faces /, '')}` : 'Flat-ground sunlight'].filter(Boolean) : [];
+  const figures = w ? [['Peak sunlight', w.peakWm2, 'W/m²', 0], ['Sun energy', w.daytimeIrradiationKwhM2, 'kWh/m²', 1], ['Cloud cover', w.meanSkyCoverPct ?? w.meanCloudPct, '%', 0]].filter((x) => x[1] != null) : [];
+  return (
+    <Card title={title} icon={CloudSun} className="pd-wx pd-day" subtitle={isToday ? 'So far, from satellite-measured sunlight' : 'From satellite-measured sunlight'} help="A healthy plant is what the sunlight at this plant's own place should give panels of this size. The bar shows how much of that was made. The second part compares exactly the same clock hours on the day before, and says whether the sunlight was different.">
+      {!w && (data.failed?.includes('weather') ? <Retry what="sunlight data" onRetry={data.reload} /> : <Empty>Sunlight data is not available. Set the plant location in Settings.</Empty>)}
+      {w && pct != null && healthy > 0 && (
+        <div>
+          <p className="pd-day-big"><b>{f(pct, 0)}%</b> of what a healthy plant would make</p>
+          <div className="pd-track pd-day-bar"><i style={{ width: `${Math.min(100, pct)}%` }} /></div>
+          <div className="pd-day-ends"><span>Made {made != null ? `${f(made, 1)} kWh` : 'not known'}</span><span>Healthy plant {f(healthy, 1)} kWh</span></div>
+          {own && <p className="pd-day-note">This plant usually makes about {f(usual, 1)} kWh in this much sunlight.</p>}
+        </div>
+      )}
+      {w && pct == null && <p className="pd-day-note">{made != null ? `Made ${f(made, 1)} kWh. ` : ''}Too little sunlight yet to judge it.</p>}
+      {weather?.bifacial?.meanGainPct > 0 && weather.calibrationDays >= 7 && weather.referencePrFactor > 0 && weather.expectedPrFactor / weather.referencePrFactor < 0.8 && (
+        <p className="pd-formula" data-tone="watch"><b>No extra gain is showing.</b> Even with the white-roof gain counted, this plant makes only {f((weather.expectedPrFactor / weather.referencePrFactor) * 100, 0)}% of what the sunlight model gives a healthy plant. Either the panels are not bifacial (then take the white roof off in Settings), or something else is costing output, such as shade or dirt.</p>
+      )}
+      <SameHours match={data.match} pacing={data.pacing} isToday={isToday} />
+      {chips.length > 0 && <ul className="pd-day-chips">{chips.map((c) => <li key={c}>{c}</li>)}</ul>}
+      {w && (
+        <More label="How the sunlight figure is worked out" defaultOpen={false}>
+          <dl className="pd-stats compact" style={{ '--c': 3 }}>{figures.map(([l, v, u, d]) => <div key={l}><dt>{l}</dt><dd>{f(v, d)}<small>{u}</small></dd></div>)}</dl>
+          {weather.dcCapacityKwp > 0 && weather.expectedPrFactor != null && weather.daytimeIrradiationKwhM2 > 0 && (
+        <p className="pd-formula"><b>How expected is worked out:</b> {f(weather.dcCapacityKwp, 2)} kWp × {f(weather.daytimeIrradiationKwhM2, 2)} kWh/m² of sunlight × {f(weather.expectedPrFactor * 100, 0)}% ({weather.calibrationDays >= 3 ? `your own clean-panel days, ${weather.calibrationDays} used` : (weather.referencePrFactor && Math.abs(weather.referencePrFactor - weather.expectedPrFactor) < 0.0005 ? 'what the sunlight model gives a healthy plant, until your plant has enough clean days of its own' : 'a typical clean-panel value, until your plant has enough clean days')}).</p>
+      )}
+          {weather.bifacial && (
+        <p className="pd-foot">{weather.bifacial.meanGainPct != null
+          ? <>Bifacial panels: a white roof under a frame adds about <b>{f(weather.bifacial.meanGainPct, 1)}%</b> to the sunlight counted here. That figure was measured, not assumed: one white roof against two frame roofs about 1 km away with the same sunlight on the panels (so far a single white roof, so treat it as a first estimate).</>
+          : <>Bifacial panels: no rear-side gain is counted for this plant. The only gain measured so far is for a white roof under a raised frame (about 8% more than an ordinary roof); nothing was measured for other roofs, so none is assumed. A plant's own steady rear gain is already inside its efficiency.</>}</p>
+      )}
+          {weather.solarCorrelationR != null && (
+        <p className="pd-formula" data-tone={weather.solarCorrelationR >= 0.9 ? 'good' : 'watch'}><b>Is the sunlight data right?</b> {weather.solarCorrelationR >= 0.9 ? `Yes, it rises and falls with your inverter closely (match ${f(weather.solarCorrelationR, 2)} out of 1).` : `Only a loose match with your inverter (${f(weather.solarCorrelationR, 2)} out of 1): the sky model may be off here, or shade is shaping your output.`}</p>
+      )}
+          {hours.length > 2 && (
+        <Chart height={170} label="Sunlight by hour" deps={[hours]} build={(t) => {
+          const ax = axisTheme(t);
+          return {
+            grid: { left: 34, right: 34, top: 8, bottom: 22 },
+            tooltip: { trigger: 'axis' },
+            xAxis: { type: 'category', data: hours.map((h) => String(h.hour).padStart(2, '0')), ...ax.x },
+            yAxis: [{ type: 'value', ...ax.y }, { type: 'value', max: 100, ...ax.y, splitLine: { show: false } }],
+            series: [
+              { name: 'Sunlight (W/m²)', type: 'bar', data: hours.map((h) => h.irradianceWm2), itemStyle: { color: `${t.accent}aa`, borderRadius: [4, 4, 0, 0] }, barMaxWidth: 18 },
+              { name: 'Cloud %', type: 'line', yAxisIndex: 1, data: hours.map((h) => ('skyCoverPct' in h ? h.skyCoverPct : h.cloudPct)), showSymbol: false, smooth: true, connectNulls: false, lineStyle: { width: 1.5, color: VIOLET, type: 'dashed' } },
+            ],
+          };
+        }} />
+      )}
+      {skyWords(hours) && <p className="pd-formula"><b>The sky today:</b> {skyWords(hours)}.</p>}
+      <div className="pd-legend static"><span><i style={{ background: 'var(--solar-accent)' }} />Sunlight on panels (W/m²)</span><span><i style={{ background: VIOLET }} />Share of sunlight blocked by cloud (%): 0 is clear, 100 is dark</span></div>
+      <p className="pd-foot">Gold bars are the sunlight that reached the panels each hour. The dashed line is how much of the possible sunlight was blocked: 0% is a clear sky, 100% is dark. It is left blank when the sun is too low to tell. A tall bar with the line near 0 is a clear, sunny hour.</p>
+      <p className="pd-foot">{weather.prBasisNote || 'Expected output comes from measured sunlight at your plant.'}</p>
+        </More>
+      )}
     </Card>
   );
 }
@@ -1314,56 +1387,6 @@ function ElectricalCard({ data, date, device, account, diagnosis, profile = {} }
 }
 
 /* -------------------------------------------------------------- weather */
-function WeatherCard({ weather, failed, onRetry, isToday = true, dayKwh = null }) {
-  if (weather === undefined) return <Card title="Sunlight and sky" icon={CloudSun}><Skeleton h={200} /></Card>;
-  if (!weather?.available) return <Card title="Sunlight and sky" icon={CloudSun}>{failed ? <Retry what="sunlight data" onRetry={onRetry} /> : <Empty>Weather model unavailable. Set the plant location in Settings.</Empty>}</Card>;
-  const hours = (weather.hourly || []).filter((h) => h.irradianceWm2 != null);
-  const items = [
-    ['Peak sunlight', weather.peakWm2, 'W/m²', 0], ['Daytime sun energy', weather.daytimeIrradiationKwhM2, 'kWh/m²', 1],
-    ['Cloud cover', weather.meanSkyCoverPct ?? weather.meanCloudPct, '%', 0], ['Air temperature', weather.meanTempC, '°C', 1],
-    [isToday ? 'Expected so far' : 'Expected', weather.expectedAcKwh, 'kWh', 1], [isToday ? 'Actual so far' : 'Actual', dayKwh ?? weather.actualAcKwh, 'kWh', 1],
-  ].filter((x) => x[1] != null);
-  return (
-    <Card title="Sunlight and sky" icon={CloudSun} className="pd-wx" subtitle={isToday ? 'Satellite sunlight so far today, forecast for the rest' : 'Satellite-measured sunlight at your location'} help="Sunlight is measured in watts per square metre (W/m²); full midday sun is about 1000. The amber bars are sunlight on your panels hour by hour, the dashed line is cloud cover. Expected energy is derived from this, so a cloudy day lowers expected and actual together." aside={<span className="pd-note">{weather.tiltedPlane ? weather.siteProfile?.facingLabel || 'Tilted plane' : 'Horizontal sunlight'}</span>}>
-      <dl className="pd-stats compact" style={{ '--c': 3 }}>{items.map(([l, v, u, d]) => <div key={l}><dt>{l}</dt><dd>{f(v, d)}<small>{u}</small></dd></div>)}</dl>
-      {weather.dcCapacityKwp > 0 && weather.expectedPrFactor != null && weather.daytimeIrradiationKwhM2 > 0 && (
-        <p className="pd-formula"><b>How expected is worked out:</b> {f(weather.dcCapacityKwp, 2)} kWp × {f(weather.daytimeIrradiationKwhM2, 2)} kWh/m² of sunlight × {f(weather.expectedPrFactor * 100, 0)}% ({weather.calibrationDays >= 3 ? `your own clean-panel days, ${weather.calibrationDays} used` : (weather.referencePrFactor && Math.abs(weather.referencePrFactor - weather.expectedPrFactor) < 0.0005 ? 'what the sunlight model gives a healthy plant, until your plant has enough clean days of its own' : 'a typical clean-panel value, until your plant has enough clean days')}).</p>
-      )}
-      {weather.bifacial && (
-        <p className="pd-foot">{weather.bifacial.meanGainPct != null
-          ? <>Bifacial panels: a white roof under a frame adds about <b>{f(weather.bifacial.meanGainPct, 1)}%</b> to the sunlight counted here. That figure was measured, not assumed: one white roof against two frame roofs about 1 km away with the same sunlight on the panels (so far a single white roof, so treat it as a first estimate).</>
-          : <>Bifacial panels: no rear-side gain is counted for this plant. The only gain measured so far is for a white roof under a raised frame (about 8% more than an ordinary roof); nothing was measured for other roofs, so none is assumed. A plant's own steady rear gain is already inside its efficiency.</>}</p>
-      )}
-      {weather.bifacial?.meanGainPct > 0 && weather.calibrationDays >= 7 && weather.referencePrFactor > 0 && weather.expectedPrFactor / weather.referencePrFactor < 0.8 && (
-        <p className="pd-formula" data-tone="watch"><b>No extra gain is showing.</b> Even with the white-roof gain counted, this plant makes only {f((weather.expectedPrFactor / weather.referencePrFactor) * 100, 0)}% of what the sunlight model gives a healthy plant. Either the panels are not bifacial (then take the white roof off in Settings), or something else is costing output, such as shade or dirt.</p>
-      )}
-      {weather.solarCorrelationR != null && (
-        <p className="pd-formula" data-tone={weather.solarCorrelationR >= 0.9 ? 'good' : 'watch'}><b>Is the sunlight data right?</b> {weather.solarCorrelationR >= 0.9 ? `Yes, it rises and falls with your inverter closely (match ${f(weather.solarCorrelationR, 2)} out of 1).` : `Only a loose match with your inverter (${f(weather.solarCorrelationR, 2)} out of 1): the sky model may be off here, or shade is shaping your output.`}</p>
-      )}
-      <More label="Show hourly sunlight">
-      {hours.length > 2 && (
-        <Chart height={170} label="Sunlight by hour" deps={[hours]} build={(t) => {
-          const ax = axisTheme(t);
-          return {
-            grid: { left: 34, right: 34, top: 8, bottom: 22 },
-            tooltip: { trigger: 'axis' },
-            xAxis: { type: 'category', data: hours.map((h) => String(h.hour).padStart(2, '0')), ...ax.x },
-            yAxis: [{ type: 'value', ...ax.y }, { type: 'value', max: 100, ...ax.y, splitLine: { show: false } }],
-            series: [
-              { name: 'Sunlight (W/m²)', type: 'bar', data: hours.map((h) => h.irradianceWm2), itemStyle: { color: `${t.accent}aa`, borderRadius: [4, 4, 0, 0] }, barMaxWidth: 18 },
-              { name: 'Cloud %', type: 'line', yAxisIndex: 1, data: hours.map((h) => ('skyCoverPct' in h ? h.skyCoverPct : h.cloudPct)), showSymbol: false, smooth: true, connectNulls: false, lineStyle: { width: 1.5, color: VIOLET, type: 'dashed' } },
-            ],
-          };
-        }} />
-      )}
-      {skyWords(hours) && <p className="pd-formula"><b>The sky today:</b> {skyWords(hours)}.</p>}
-      <div className="pd-legend static"><span><i style={{ background: 'var(--solar-accent)' }} />Sunlight on panels (W/m²)</span><span><i style={{ background: VIOLET }} />Share of sunlight blocked by cloud (%): 0 is clear, 100 is dark</span></div>
-      <p className="pd-foot">Gold bars are the sunlight that reached the panels each hour. The dashed line is how much of the possible sunlight was blocked: 0% is a clear sky, 100% is dark. It is left blank when the sun is too low to tell. A tall bar with the line near 0 is a clear, sunny hour.</p>
-      <p className="pd-foot">{weather.prBasisNote || 'Expected output comes from measured sunlight at your plant.'}</p></More>
-    </Card>
-  );
-}
-
 /* -------------------------------------------------------------- soiling */
 function SoilingCard({ account, data }) {
   const [note, setNote] = useState('');
@@ -1590,7 +1613,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
     return near && Math.abs(near[0] - at) <= 1_800_000 ? near[1] : null;
   }, [data.weather, isToday, peakRow]);
   const partsVisible = !data.ready || (data.weather?.timeOfDay || []).filter((p) => p.vsExpectedPct != null && p.samples >= 12).length >= 2;
-  const rowCount = 2 + (partsVisible ? 1 : 0) + (!data.ready || data.match ? 1 : 0);
+  const rowCount = 2 + (partsVisible ? 1 : 0);
   if (!device) return <Empty>{account.error || 'No inverter data for this plant yet.'}</Empty>;
   return (
     <div className="pd" data-stale-sun={data.weather?.stale ? '' : undefined} data-saved={data.savedAt ? '' : undefined} data-updating={account.updating || data.busy ? '' : undefined}>
@@ -1611,10 +1634,9 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
         {!silent && <FlowCard flow={flow} device={device} account={account} profile={profile} date={date} expectedKw={expectedNow != null && data.weather?.referencePrFactor > 0 && data.weather?.expectedPrFactor > 0 ? expectedNow * data.weather.referencePrFactor / data.weather.expectedPrFactor : expectedNow} active={active} />}
         <Section title="How the day compares" note="Against the sunlight model and the day before" />
         <div className="pd-row" data-count={rowCount}>
-        <PacingCard data={data} dayKwh={dayKwhTotal} isToday={isToday} />
-        <PartsCard weather={data.weather} loading={!data.ready} isToday={isToday} />
-        <WeatherCard isToday={inProgress} weather={data.ready ? data.weather : undefined} failed={data.failed?.includes('weather')} onRetry={data.reload} dayKwh={dayKwhTotal} />
+        <SunDayCard data={data} isToday={inProgress} dayKwh={dayKwhTotal} />
         <EnergyCard account={account} device={device} date={date} dayKwh={dayKwhTotal} />
+        <PartsCard weather={data.weather} loading={!data.ready} isToday={isToday} />
         </div>
         <Section title="Health checks" note="Panels, inverter, grid, shade and dust" />
         <ShadeCard rows={data.rows} date={date} profile={profile} weather={data.weather} events={diagnosis?.events} orient={orient} unverified={account.siteSource === 'community' || account.dcSource === 'community'} />

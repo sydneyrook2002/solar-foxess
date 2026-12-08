@@ -405,7 +405,6 @@
   .pd-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pd-row[data-count="3"] > .pd-card:last-child, .pd-row[data-count="2"] > .pd-card:last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
 }
-@media (min-width: 1280px) { .pd-row[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); } .pd-row[data-count="3"] > .pd-card:last-child { grid-column: auto !important; } }
 .pd-retry { display: grid; justify-items: start; gap: 10px; padding: 18px; border-radius: 16px; background: var(--solar-tint); }
 .pd-retry p { margin: 0; font-size: .86rem; color: var(--solar-muted); }
 .pd-retry button { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border: 0; border-radius: 12px; background: var(--solar-accent); color: #1a1100; font: inherit; font-size: .82rem; font-weight: 600; cursor: pointer; }
@@ -850,3 +849,21 @@
 :root[data-theme="dark"] .r3d-thumb[data-night] { background: radial-gradient(120% 100% at 50% 0%, #151c38, #07080e); }
 .r3d-thumb img { display: block; }
 @media (max-width: 640px) { .r3d-canvas { height: 280px; } }
+
+/* the day against the sun */
+.pd-day { display: flex; flex-direction: column; gap: 16px; }
+.pd-day p { margin: 0; }
+.pd-day-big { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; color: var(--solar-muted); font-size: .9rem; }
+.pd-day-big b { color: var(--solar-ink); font-size: 2.1rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.pd-day-bar { margin-top: 10px; }
+.pd-day-ends { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; font-size: .8rem; color: var(--solar-muted); font-variant-numeric: tabular-nums; }
+.pd-day p.pd-day-note { margin-top: 8px; font-size: .8rem; color: var(--solar-muted); }
+.pd-day-prev { border-top: 1px solid var(--solar-tint); padding-top: 14px; }
+.pd-day-label { font-size: .8rem; color: var(--solar-muted); } .pd-day-label small { margin-left: 6px; opacity: .8; }
+.pd-day p.pd-day-say { margin: 2px 0 12px; font-size: .95rem; }
+.pd-day-prev .pd-pace { gap: 8px; }
+.pd-day-prev .pd-track i[data-alt="before"] { background: var(--solar-muted); opacity: .6; }
+.pd-day-chips { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; margin: auto 0 0; padding: 0; }
+.pd-day-chips li { padding: 4px 10px; border-radius: 99px; background: var(--solar-tint); font-size: .75rem; color: var(--solar-muted); }
+/* opening the details must not stretch the card beside it */
+.pd-row:has(.pd-day .pd-more[data-open="true"]) { align-items: start; }
