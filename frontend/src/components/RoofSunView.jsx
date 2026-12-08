@@ -93,9 +93,12 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   const chip = (label, value, sub) => <div className="pd-rs-chip"><small>{label}</small><b>{value}</b>{sub && <span>{sub}</span>}</div>;
   // What the output alone says about the way the panels face. Usually nothing, on low roofs, and then it says so.
   const WHY = { flat: 'turning a roof this low hardly changes the output', noFit: 'no direction explains the day, so something else is cutting output', wide: 'too many directions fit equally well', few: 'not enough clear hours yet' };
+  // The entered angle explains the output about as well as the best angle there is.
+  const settingFits = orient?.entered?.rms <= orient?.noiseFloor && orient.entered.rms - orient.best?.rms < 0.05;
   const directionChip = (d) => (!d ? null : d.canTell
     ? chip('Direction from output', `${facingWords(d.fromDeg) === facingWords(d.toDeg) ? facingWords(d.facingDeg) : `${facingWords(d.fromDeg)} to ${facingWords(d.toDeg)}`}`, `${Math.round(d.fromDeg)}° to ${Math.round(d.toDeg)}°, an estimate. ${lows.length ? 'Shade at the low hours would look the same' : 'Shade can look the same'}, so check with a compass`)
-    : chip('Direction from output', 'cannot tell', `${WHY[d.why] || WHY.few}. Check with a phone compass`));
+    : d.why === 'flat' && settingFits ? chip('Direction from output', 'your setting fits', 'too flat to confirm by output: turning this roof barely changes what it makes')
+      : chip('Direction from output', 'cannot tell', `${WHY[d.why] || WHY.few}. Check with a phone compass`));
   // The plain reading: what the chart shows, in a sentence anyone can follow.
   const table = hours.filter((h) => h.realKw != null && h.modelKw > 0);
   const sumReal = table.reduce((t, h) => t + h.realKw, 0); const sumModel = table.reduce((t, h) => t + h.modelKw, 0);

@@ -191,11 +191,8 @@ def _low(acc: Any, sn: str, readings: list[tuple[int, float]], day: date, others
     return out + shade
 
 
-def _one_day(acc: Any, sn: str, day: date, others: list[tuple[Any, str]] | None) -> list[dict[str, Any]]:
-    """`others` (plants with their inverter) is given when sharp falls should be looked at too."""
-    now = datetime.now(SOLAR_TIMEZONE)
-    readings = _kw(acc, sn, day)
-    stops = find_stops(readings, now.hour * 60 + now.minute if day == now.date() else None)
+def _when_needed(acc: Any, sn: str, day: date) -> tuple[Any, Any]:
+    """The day's electrical readings and fault log, each read only if something asks for it, and only once."""
     held: dict[str, Any] = {}
 
     def electrical() -> dict[str, list[tuple[int, float]]]:
@@ -213,6 +210,27 @@ def _one_day(acc: Any, sn: str, day: date, others: list[tuple[Any, str]] | None)
             held_faults.append(_faults(acc, sn, day))
         return held_faults[0]
 
+    return electrical, faults_for
+
+
+def cloud_hours(acc: Any, sn: str, day: date) -> list[tuple[float, float]]:
+    """(from, to) in clock hours of the day's stretches judged likely cloud."""
+    now = datetime.now(SOLAR_TIMEZONE)
+    readings = _kw(acc, sn, day)
+    if not readings:
+        return []
+    electrical, faults_for = _when_needed(acc, sn, day)
+    stops = find_stops(readings, now.hour * 60 + now.minute if day == now.date() else None)
+    drops = _low(acc, sn, readings, day, [], electrical, faults_for, stops)  # plants close by only add support, so none are read here
+    return [(d["from"] / 60, d["to"] / 60) for d in drops if d["cause"] == "cloud"]
+
+
+def _one_day(acc: Any, sn: str, day: date, others: list[tuple[Any, str]] | None) -> list[dict[str, Any]]:
+    """`others` (plants with their inverter) is given when sharp falls should be looked at too."""
+    now = datetime.now(SOLAR_TIMEZONE)
+    readings = _kw(acc, sn, day)
+    stops = find_stops(readings, now.hour * 60 + now.minute if day == now.date() else None)
+    electrical, faults_for = _when_needed(acc, sn, day)
     told = [explain(s, faults_for()) for s in stops]
     if any(s["cause"] in ("none", "unread") and s["kind"] == "zero" for s in told):
         got = electrical()

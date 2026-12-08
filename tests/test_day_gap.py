@@ -13,7 +13,7 @@ def _readings(share, until=17.0):
 class DayGapTest(unittest.TestCase):
     def test_a_full_day_leaves_nothing_to_explain(self):
         res = split_day(_readings(lambda h: 1.0), HOURLY, [], 16.0, 16.0)
-        self.assertEqual(res, {"stopped": 0.0, "shade": 0.0, "other": 0.0})
+        self.assertEqual(res, {"stopped": 0.0, "shade": 0.0, "cloud": 0.0, "other": 0.0})
 
     def test_shade_hours_and_a_stop_are_told_apart_and_add_up(self):
         res = split_day(_readings(lambda h: 0.0 if 10 <= h < 11 else 0.5 if 13 <= h < 16 else 0.9), HOURLY, SHADE, 16.0, 10.0)
@@ -31,6 +31,15 @@ class DayGapTest(unittest.TestCase):
     def test_a_day_in_progress_does_not_count_the_hours_to_come(self):
         res = split_day(_readings(lambda h: 1.0, until=12.0), HOURLY, SHADE, 7.3, 7.3, until=12.0)
         self.assertEqual((res["stopped"], res["shade"]), (0.0, 0.0))
+
+    def test_a_cloudy_stretch_is_taken_out_of_what_is_unexplained(self):
+        res = split_day(_readings(lambda h: 0.5 if 11 <= h < 13 else 1.0), HOURLY, [], 16.0, 14.0, clouds=[(11.0, 13.0)])
+        self.assertEqual((res["cloud"], res["other"]), (2.0, 0.0))
+
+    def test_the_loss_a_plant_has_anyway_is_not_called_cloud(self):
+        res = split_day(_readings(lambda h: 0.5 if 11 <= h < 13 else 0.9), HOURLY, [], 16.0, 12.8, clouds=[(11.0, 13.0)])
+        self.assertEqual(res["cloud"], 1.6)  # 2.0 short in the cloudy hours, 0.4 of it the usual tenth
+        self.assertEqual(res["other"], 1.6)
 
     def test_half_hours_pair_what_was_made_with_what_was_expected(self):
         rows = {at: (made, expected) for at, made, expected in half_hours(_readings(lambda h: 0.5), HOURLY)}

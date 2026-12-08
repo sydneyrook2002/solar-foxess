@@ -1,8 +1,10 @@
 """One day of one plant against its own solar model: where the difference between expected and generated came from.
 
-Three parts, which always add up to expected minus generated:
+Four parts, which always add up to expected minus generated:
   - stopped: daylight when the model expected output and the inverter made none or sent nothing (power cut, switched off, offline);
   - shade: how far short it was during its own repeating shade hours (solar_model.shade);
+  - cloud: how much further short it was during stretches judged likely cloud (solar_model.cloud) than in its other hours that day,
+    so the loss it has anyway is not put down to the sky;
   - other: everything else. It can be negative, when the plant beat the model at other times.
 
 Pure functions: readings and the day's expected output in, figures out.
@@ -38,10 +40,11 @@ def _by_step(readings: list[tuple[float, float]]) -> dict[int, float]:
 
 
 def split_day(readings: list[tuple[float, float]], hourly: dict[int, float], windows: list[dict[str, Any]],
-              expected_kwh: float, made_kwh: float, until: float | None = None) -> dict[str, float]:
+              expected_kwh: float, made_kwh: float, until: float | None = None,
+              clouds: list[tuple[float, float]] | None = None) -> dict[str, float]:
     """Where expected minus made went. `until` (IST hours) ends a day still in progress; later steps are not counted."""
     steps = _by_step(readings)
-    stopped = shade = 0.0
+    stopped = shade = clouded = clouded_expected = rest = rest_expected = 0.0
     for step in range(FIRST_STEP, LAST_STEP):
         clock = step * STEP_H
         if until is not None and clock >= until:
@@ -54,8 +57,16 @@ def split_day(readings: list[tuple[float, float]], hourly: dict[int, float], win
             stopped += (kw - (real or 0.0)) * STEP_H
         elif real is not None and any(w["from"] <= clock < w["to"] for w in windows):
             shade += (kw - real) * STEP_H
-    shade = max(0.0, shade)
-    return {"stopped": round(stopped, 2), "shade": round(shade, 2), "other": round(expected_kwh - made_kwh - stopped - shade, 2)}
+        elif real is not None and any(a <= clock < b for a, b in clouds or []):
+            clouded += (kw - real) * STEP_H
+            clouded_expected += kw * STEP_H
+        elif real is not None:
+            rest += (kw - real) * STEP_H
+            rest_expected += kw * STEP_H
+    usual = max(0.0, rest / rest_expected) if rest_expected else 0.0  # the share it was short by when no cloud was seen
+    shade, cloud = max(0.0, shade), max(0.0, clouded - usual * clouded_expected)
+    return {"stopped": round(stopped, 2), "shade": round(shade, 2), "cloud": round(cloud, 2),
+            "other": round(expected_kwh - made_kwh - stopped - shade - cloud, 2)}
 
 
 def half_hours(readings: list[tuple[float, float]], hourly: dict[int, float]) -> list[tuple[float, float | None, float]]:

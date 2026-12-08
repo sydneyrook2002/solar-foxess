@@ -17,7 +17,7 @@ export function totals(plant, only) {
   const days = plant.days.filter((d) => d.expected != null && d.made != null && (!only || only.has(d.date)));
   const sum = (k) => days.reduce((t, d) => t + (d[k] || 0), 0);
   const expected = sum('expected'); const made = sum('made');
-  return { days: days.length, expected, made, stopped: sum('stopped'), shade: sum('shade'), other: sum('other'), share: share(made, expected) };
+  return { days: days.length, expected, made, stopped: sum('stopped'), shade: sum('shade'), cloud: sum('cloud'), other: sum('other'), share: share(made, expected) };
 }
 
 export function useModelCompare(ids, start, end, version) {
@@ -105,14 +105,14 @@ function MissingCard({ plants, when, colorOf }) {
   const kwh = (v) => (Math.abs(v) < 0.05 ? '0' : f(v));
   return (
     <Card title="Where the missing energy went" icon={Sun} span="2" subtitle={`${when}, in kWh. Expected minus generated.`}
-      help="Shade hours: how far short the plant was during its own repeating shade hours. Stopped or silent: daylight when it made nothing or sent no readings (a power cut, switched off or offline). Not explained: the rest, which can be dirt, the roof details, the panels or error in the sunlight estimate. A minus there means the plant beat the model at other times.">
+      help="Shade hours: how far short the plant was during its own repeating shade hours. Stopped or silent: daylight when it made nothing or sent no readings (a power cut, switched off or offline). Likely cloud (an estimate): how much further short it was while its readings looked like less light than in its other hours that day. Not explained: the rest, which can be dirt, the roof details, the panels or error in the sunlight estimate. A minus there means the plant beat the model at other times.">
       <div className="pd-tablewrap"><table className="pd-proof">
-        <thead><tr><th>Plant</th><th>Short in total</th><th>Shade hours</th><th>Stopped or silent</th><th>Not explained</th></tr></thead>
+        <thead><tr><th>Plant</th><th>Short in total</th><th>Shade hours</th><th>Stopped or silent</th><th>Likely cloud</th><th>Not explained</th></tr></thead>
         <tbody>{rows.map(({ p, t }) => {
           const gap = t.expected - t.made;
           return (
             <tr key={p.id}><td><i className="pd-dot" style={{ background: colorOf(p.name) }} />{p.name}</td>
-              <td data-low>{gap <= 0.05 ? 'none' : f(gap)}</td><td>{p.windows.length ? kwh(t.shade) : '–'}</td><td>{kwh(t.stopped)}</td><td>{kwh(t.other)}</td></tr>
+              <td data-low>{gap <= 0.05 ? 'none' : f(gap)}</td><td>{p.windows.length ? kwh(t.shade) : '–'}</td><td>{kwh(t.stopped)}</td><td>{kwh(t.cloud)}</td><td>{kwh(t.other)}</td></tr>
           );
         })}</tbody>
       </table></div>

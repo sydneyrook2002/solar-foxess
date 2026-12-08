@@ -5,7 +5,7 @@ import {
   Activity, ArrowRight, BatteryCharging, CalendarClock, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock, CloudSun, Compass, Cpu, Droplets, Gauge, Info,
   ArrowLeftRight, ArrowUpDown, RefreshCw, BadgeCheck, CalendarDays, History, Leaf, MapPin, Percent, PlugZap, Ruler, SlidersHorizontal, SunMedium, TowerControl, Users, Sparkles, Sun, Sunrise, Sunset, Thermometer, TrendingUp, TriangleAlert, Wallet, Wifi, Zap, SlidersHorizontal as SetupIcon, CircleCheck,
 } from 'lucide-react';
-import {
+import { getCompareModel,
   addCleaningLog, deleteCleaningLog, getAccountWeather, getDayForecast, getOrientationCheck, getCleaningTracker, getSunlightCheck, getClearBenchmark, getDeviceFaults, getDeviceHistory, getDeviceReport, postWeatherContribution,
 } from '../api';
 import { resolveWeatherWithFallback } from '../openMeteoFallback';
@@ -968,55 +968,64 @@ function ShadeCard({ date, weather, orient, unverified }) {
   );
 }
 
-/* ----------------------------------------------- sunlight -> panels -> inverter */
-// Judges each step on its own. Shade and cloud lower the SUNLIGHT reaching the panels, which is not a panel fault. So the
-// panels are scored against the sunlight they actually got, and the inverter is scored on what it makes of the panels' power.
-function ChainCard({ data, account, date, lean }) {
-  const w = data.weather;
-  const kwp = Number(account.dcCapacityKwp) || Number(w?.dcCapacityKwp) || 0;
-  const r = useMemo(() => {
-    if (!data.ready || !w?.available || !kwp) return null;
-    const pr = Number(w.expectedPrFactor) || 0.78;
-    const sky = (w.expectedSeries || []).filter((p) => p.irradianceWm2 >= 150 && p.isoTime);
-    const pvs = []; const convs = [];
-    for (const p of sky) {
-      const mid = modelMs(p);
-      const near = (data.rows || []).filter((x) => Math.abs(x.timestamp - mid) <= 450_000 && num(x.pvPower) > 0.1 && num(x.generationPower) != null);
-      if (!near.length) continue;
-      const pv = near.reduce((a, x) => a + x.pvPower, 0) / near.length;
-      const ac = near.reduce((a, x) => a + x.generationPower, 0) / near.length;
-      pvs.push(pv / (kwp * p.irradianceWm2 / 1000)); convs.push(Math.min(1, ac / pv));
-    }
-    if (pvs.length < 6) return null;
-    const med = (a) => { const b = [...a].sort((x, y) => x - y); return b[Math.floor(b.length / 2)]; };
-    const dcBaseline = pr / 0.965; // the AC baseline is measured after the inverter, so add its usual loss back
-    return { panel: med(pvs) / dcBaseline, conv: med(convs), n: pvs.length, cloud: Number(w.meanCloudPct) || 0 };
-  }, [data.ready, data.rows, w, kwp]);
-  if (!r) return null;
-  // A fault in the panels (dirt, a fixed shadow, a weak panel) is there all day and again on other days. A low figure for one day is as
-  // likely passing cloud, a short outage or a satellite error, so the panels are only called into question when the plant's earlier
-  // days were low against its own baseline too.
-  const past = (data.series || []).filter((x) => !x.partial && x.weatherPrPct != null && x.date < date).slice(-7).map((x) => x.weatherPrPct);
-  const basePct = (Number(w?.expectedPrFactor) || 0) * 100;
-  const lowDays = basePct > 0 ? past.filter((v) => v < 0.9 * basePct).length : 0;
-  const persistent = past.length >= 3 && lowDays >= Math.ceil(0.6 * past.length);
-  const lowToday = r.panel < 0.92;
-  const panelTone = !lowToday ? 'good' : !persistent ? 'info' : r.panel >= 0.8 ? 'watch' : 'issue';
-  const invTone = r.conv >= 0.94 ? 'good' : r.conv >= 0.9 ? 'watch' : 'issue';
-  const history = past.length >= 3 ? `only ${lowDays} of the last ${past.length} days were low` : 'there are too few earlier days to tell';
-  const overall = panelTone === 'good' && invTone === 'good' ? 'Yes: they are making what is normal for this plant from the sunlight they got. Normal for this plant is not the same as healthy: a shadow or loss it always has is part of its normal.'
-    : panelTone === 'info' && invTone === 'good' ? `The panels read lower than usual today, but ${history}. A fault in the panels shows all day and on other days, so passing cloud, a short outage or the sunlight estimate is likelier than the panels.`
-    : panelTone !== 'good' && panelTone !== 'info' && invTone === 'good' ? `The inverter is fine. The panels have been low on ${lowDays} of the last ${past.length} days, so the cause is on the panel side: dirt, a fixed shadow, or a weak panel.`
-    : panelTone === 'good' ? 'The panels are fine. The shortfall is in the inverter turning their power into AC.' : 'Both steps are below par: check the panels first, then the inverter.';
+/* ------------------------------------------------ the panels: what the sunlight should have given against what was made */
+const UNEXPLAINED_MUCH = 0.15; // this share of the day's expected output, unaccounted for, is worth questioning
+const gapShare = (d) => (d?.expected > 0 && d.made != null ? (d.other || 0) / d.expected : null);
+const shortDay = (iso) => new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+
+// Expected is the solar model for this roof; the difference is split into what can be accounted for (stops, daily shade, cloud) and what
+// cannot. Only a large unaccounted part on several days points at the panels. Days before the last wash say nothing about them.
+function PanelsCard({ data, account, date }) {
+  const [res, setRes] = useState({});
+  const key = `${account.id}|${date}`;
+  useEffect(() => {
+    let live = true;
+    const start = new Date(Date.parse(`${date}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
+    getCompareModel({ accountIds: [account.id], startDate: start, endDate: date })
+      .then((got) => { if (live) setRes({ key, days: got.plants?.[0]?.days || [] }); })
+      .catch(() => { if (live) setRes({ key, failed: true }); });
+    return () => { live = false; };
+  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  const mine = res.key === key ? res : {};
+  const day = mine.days?.find((d) => d.date === date);
+  // Whether the inverter passes the panels' power on as AC, from the day's own readings.
+  const conv = useMemo(() => {
+    const shares = (data.rows || []).filter((x) => num(x.pvPower) > 0.5 && num(x.generationPower) != null).map((x) => Math.min(1, x.generationPower / x.pvPower)).sort((a, b) => a - b);
+    return shares.length >= 6 ? shares[Math.floor(shares.length / 2)] : null;
+  }, [data.rows]);
+
+  const title = 'Are the panels doing their job?';
+  const help = 'Expected is what a healthy plant of this size and roof angle should make from the sunlight at its place. What is missing is split into time the plant was stopped, its usual shade hours, likely cloud (only the drop beyond what it lost in its other hours that day, so an estimate), and the part nothing accounts for. Only that last part, large on several days, points at the panels (dirt, a new shadow, a weak panel).';
+  if (!mine.days && !mine.failed) return <Card title={title} icon={Zap} span="2" subtitle="Working it out…" help={help}><Skeleton h={120} /></Card>;
+  if (!day || day.expected == null || day.made == null || day.expected < 0.5) return null;
+
+  const washed = data.weather?.calibration?.washedOn;
+  const earlier = mine.days.filter((d) => d.date < date && gapShare(d) != null && (!washed || d.date >= washed));
+  const high = earlier.filter((d) => gapShare(d) > UNEXPLAINED_MUCH).length;
+  const persistent = earlier.length >= 3 && high >= Math.ceil(0.6 * earlier.length);
+  const bigToday = gapShare(day) > UNEXPLAINED_MUCH;
+  const since = washed && washed > mine.days[0].date ? ` since the wash on ${shortDay(washed)}` : '';
+  const shaded = day.shade > 0.1 * day.expected;
+  const panels = persistent ? `Worth a check: ${high} of the ${earlier.length} days before this${since} had a large shortfall nothing explains. Look for dirt, a shadow or a weak panel.`
+    : !bigToday ? (shaded ? 'Apart from that, nothing points at the panels.' : 'Nothing points at the panels.')
+      : earlier.length < 3 ? `A large part is unexplained, but there are too few days${since} to say it is the panels.`
+        : `A large part is unexplained, but only ${high} of the ${earlier.length} days before this${since} were like that, so it is not clearly the panels.`;
+  const verdict = shaded ? `Shade at its usual hours is the main loss: ${f(day.shade, 1)} kWh. ${panels}` : panels;
+
+  const missing = day.expected - day.made;
+  const parts = [['Power cut, off or silent', day.stopped], ['Usual shade hours', day.shade], ['Likely cloud', day.cloud], ['Unexplained', day.other]].filter(([, v]) => v >= 0.05);
   return (
-    <Card title={invTone === 'good' ? 'Are the panels doing their job?' : 'Sunlight, panels, inverter'} icon={Zap} span="2" className="pd-wx" subtitle={overall}
-      help="Cloud reduces the sunlight that reaches the panels. That is not a panel fault, so the panels are judged against the sunlight they actually received, compared with what is normal for this plant. The inverter is judged separately and shown here only when it is turning less of the panels' power into AC than a healthy one.">
-      <div className="pd-chain">
-        <div data-tone={panelTone}><small>Panels</small><strong>{Math.round(r.panel * 100)}%</strong><p>of what this plant's panels normally make from the sunlight they got</p></div>
-        {invTone !== 'good' && <><i aria-hidden="true">→</i>
-        <div data-tone={invTone}><small>Inverter</small><strong>{(r.conv * 100).toFixed(1)}%</strong><p>of the panels' power comes out as AC (healthy is about 94–98%)</p></div></>}
-      </div>
-      <p className="pd-foot">{r.n} readings in bright hours.{w?.stale ? ' The sunlight data is old (its provider is not answering the server), so this figure may move once fresh sunlight arrives.' : ''}{String(w?.source || '').includes('(browser)') && !String(w?.source).includes('via') ? ' The sunlight here is a rough estimate made in your browser, with a standard efficiency instead of the efficiency learned for this plant, so the figure is a pointer only.' : ''}{r.cloud >= 85 ? ' The sunlight service reported heavy cloud, when its estimate is least certain (it has been wrong here), so the panel figure is a pointer.' : ''} The panels' own normal level is learned from this plant's recent clean days.</p>
+    <Card title={title} icon={Zap} span="2" className="pd-wx" subtitle={verdict} help={help}>
+      <p className="pd-gap-head">Should have made <b>{f(day.expected, 1)} kWh</b>{date === todayStr() ? ' by now' : ''}, made <b>{f(day.made, 1)} kWh</b>.</p>
+      {missing >= 0.05 ? (
+        <dl className="pd-gap" data-tone={persistent ? 'watch' : ''}>
+          <div><dt>Missing</dt><dd>{f(missing, 1)} kWh</dd></div>
+          {parts.map(([name, v]) => <div key={name} data-part={name === 'Unexplained' ? 'open' : ''}><dt>{name}</dt><dd>{name === 'Likely cloud' ? 'about ' : ''}{f(v, 1)} kWh</dd></div>)}
+          {day.other <= -0.05 && <div><dt>Made up at other times</dt><dd>{f(-day.other, 1)} kWh</dd></div>}
+        </dl>
+      ) : <p className="pd-gap-head">Nothing is missing.</p>}
+      {conv != null && conv < 0.94 && <p className="pd-alert" data-tone="error"><TriangleAlert size={16} aria-hidden="true" /><span>The inverter turns only {f(conv * 100, 1)}% of the panels' power into AC (healthy is about 94–98%).</span></p>}
+      <p className="pd-foot">The sunlight comes from a satellite, which can miss small clouds, so a small unexplained part means little.</p>
     </Card>
   );
 }
@@ -1642,7 +1651,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
       <div className="pd-grid">
         <Hero account={account} data={full} date={date} settings={settings} sunset={profile.sun?.(date)?.sunset} silent={silent} />
         <PowerCard data={full} date={date} profile={profile} meta={account.siteMeta} silent={silent} />
-        <ChainCard data={full} account={account} date={date} lean={lean} />
+        <PanelsCard data={full} account={account} date={date} />
         <BenchmarkCard data={full} account={account} device={device} date={date} />
         <IssuesCard insights={insights} diagnosis={diagnosis} onOpenSettings={onOpenSettings} rows={data.rows} date={date} profile={profile} weather={data.weather} orient={orient} provisional={!!confidence?.provisional} silent={silent} />
         {!silent && <FlowCard flow={flow} device={device} account={account} profile={profile} date={date} expectedKw={expectedNow != null && data.weather?.referencePrFactor > 0 && data.weather?.expectedPrFactor > 0 ? expectedNow * data.weather.referencePrFactor / data.weather.expectedPrFactor : expectedNow} active={active} />}

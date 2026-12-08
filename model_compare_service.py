@@ -17,6 +17,7 @@ from overview_service import overview_any_age
 from solar_model.day_gap import half_hours, split_day
 from solar_model.site import resolve_site_profile
 from solar_model.timeutil import SOLAR_TIMEZONE, parse_foxess_time
+from stops_service import cloud_hours
 from weather_service import get_account_weather_data
 
 MAX_DAYS = 7
@@ -69,7 +70,11 @@ def _one_plant(account_id: str, days: list[date]) -> dict[str, Any]:
         row["expected"] = round(float(w["expectedAcKwh"]) * scale, 2)
         until = now.hour + now.minute / 60 - 0.25 if day == now.date() else None
         if row["made"] is not None:
-            row.update(split_day(readings, hourly, windows, row["expected"], float(row["made"]), until))
+            try:
+                clouds = cloud_hours(acc, sn, day) if sn else []
+            except Exception:
+                clouds = []  # then that part stays unexplained
+            row.update(split_day(readings, hourly, windows, row["expected"], float(row["made"]), until, clouds))
         midnight = int(datetime.combine(day, datetime.min.time()).replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
         series += [[midnight + int(at * 3_600_000), made, expected if until is None or at < until else None]
                    for at, made, expected in half_hours(readings, hourly)]

@@ -63,8 +63,9 @@ def plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profi
     else:
         start = cutoff - timedelta(days=14)
         last = cutoff - timedelta(days=1)
+    washed = {"washedOn": wash.isoformat()} if wash else {}
     if last < start:
-        return None, {"status": "insufficient-paired-data", "pairedDays": 0}
+        return None, {"status": "insufficient-paired-data", "pairedDays": 0, **washed}
     key = repr(("plant-pr-v3", acc.id, sn, cutoff, capacity, profile, wash))
     cached = get_cached(key, ttl=3600)
     if cached is not None:
@@ -90,6 +91,7 @@ def plant_weather_calibration(acc, sn: str, cutoff: date, capacity: float, profi
             report_unavailable = True
     generation = {day: energy for day, energy in generation.items() if start.isoformat() <= day <= last.isoformat()}
     calibration, diagnostics = assess_plant_pr(weather, generation, capacity)
+    diagnostics.update(washed)
     if not calibration and report_unavailable:
         diagnostics["status"] = "generation-unavailable"
     if not report_unavailable or calibration:
