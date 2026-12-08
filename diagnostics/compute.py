@@ -423,7 +423,6 @@ def compute_diagnostics(
         reference_plant=reference_plant,
         weather_data=weather_data,
         plant_weather_map=plant_weather_map,
-        matched_by_hour=comparison.get("matchedByHour"),
     )
 
     return {

@@ -108,9 +108,22 @@ def empty_account_data(acc: StoredAccount) -> dict[str, Any]:
     }
 
 
+def device_list_ttl(acc_id: str, now: datetime) -> int:
+    """The inverter list carries the online/offline flag. It is kept 15 minutes, but only 2 while the sun is up and a reading is overdue,
+    so an inverter that has gone offline is not shown as online."""
+    if sun_phase(now) != "up":
+        return 900
+    for account in (peek_cached("overview") or {}).get("accounts", []):
+        for device in account.get("devices", []) if account.get("id") == acc_id else []:
+            last = parse_foxess_time(str(device.get("lastUpdateTime") or ""))
+            if device.get("status") == 1 and last is not None and now - last.replace(tzinfo=SOLAR_TIMEZONE) > OVERDUE_AFTER:
+                return 120
+    return 900
+
+
 def load_devices(acc: StoredAccount, client: FoxessConnection) -> list[dict[str, Any]]:
     """The plant's inverters (kept in the database copy for a while). A comparison plant only shows its own device."""
-    devices_resp = cached_foxess_read(f"devices:{acc.id}", 900, client.list_devices, acc.name)
+    devices_resp = cached_foxess_read(f"devices:{acc.id}", device_list_ttl(acc.id, datetime.now(SOLAR_TIMEZONE)), client.list_devices, acc.name)
     raw_devices = devices_resp.get("data", []) if isinstance(devices_resp, dict) else []
     if not acc.can_edit:
         raw_devices = [device for device in raw_devices if acc.primary_sn and device.get("deviceSN") == acc.primary_sn]
@@ -167,7 +180,7 @@ def load_quota(acc: StoredAccount, client: FoxessConnection, account_data: dict[
     """Every linked plant's key has its own daily allowance, so the owner and the people comparing can all see it."""
     try:
         quota_key = f"quota:{acc.id}"
-        quota_resp = client.get_access_count() if force_refresh else cached_foxess_read(quota_key, 3600, client.get_access_count, acc.name)
+        quota_resp = client.get_access_count() if force_refresh else cached_foxess_read(quota_key, 300, client.get_access_count, acc.name)  # free: it does not count against the allowance
         if force_refresh and quota_resp is not None:
             set_cached(quota_key, quota_resp)
         if isinstance(quota_resp, dict):
@@ -487,6 +500,7 @@ def _previous_overview() -> dict[str, Any] | None:
 REPORT_EVERY = timedelta(minutes=5)      # each inverter sends one reading per interval
 CLOUD_DELAY = timedelta(seconds=30)      # time for FoxCloud to publish it
 SILENT_AFTER = timedelta(minutes=15)     # an inverter quiet this long is not waited for
+OVERDUE_AFTER = timedelta(minutes=7)     # a reading this old has missed its turn: look at the online/offline flag again
 MIN_REASK = timedelta(seconds=60)        # a late report is asked for again, but never more often than this
 MIN_WAKE = timedelta(seconds=15)         # plants report seconds apart: do not wake for each one separately
 SILENT_RECHECK = timedelta(minutes=15)   # a silent inverter in daylight: how often to see whether it is back

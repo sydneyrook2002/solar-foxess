@@ -105,6 +105,23 @@ def get_history_days(device_sn: str, days: list[str], variables: list[str]) -> d
         return {}
 
 
+def drop_history_day(device_sn: str, day: str, variables: list[str] | None = None) -> None:
+    """Forget saved copies for a day (all of them, or just these), so the next read asks FoxESS again."""
+    try:
+        init_storage()
+        mode = _engine_mode()
+        ph = _placeholder(mode)
+        sql = f"DELETE FROM device_history WHERE device_sn = {ph} AND day = {ph}"
+        if variables:
+            sql += f" AND variable IN ({','.join([ph] * len(variables))})"
+        with closing(_connect()) as conn:
+            conn.cursor().execute(sql, (device_sn, day, *(variables or [])))
+            if mode == "sqlite":
+                conn.commit()
+    except Exception:
+        pass
+
+
 def put_history_day(device_sn: str, day: str, series_by_variable: dict[str, dict[str, Any]]) -> None:
     """Keep every variable FoxESS returned for this day (an empty series too, so a quiet variable is not asked for again)."""
     if not series_by_variable:

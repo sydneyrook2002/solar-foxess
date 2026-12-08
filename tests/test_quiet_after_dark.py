@@ -41,6 +41,18 @@ class QuietAfterDark(unittest.TestCase):
             self.assertEqual(overview_service.read_plants([account], {"accounts": [done]}, True), [done])
         saved.assert_called_once()
 
+    def test_a_late_reading_makes_the_online_flag_be_checked_sooner(self):
+        noon = datetime(2026, 12, 8, 12, 0, tzinfo=SOLAR_TIMEZONE)
+
+        def ttl(minutes_ago):
+            last = (noon - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%d %H:%M:%S")
+            held = {"accounts": [{"id": "a", "devices": [{"status": 1, "lastUpdateTime": last}]}]}
+            with patch.object(overview_service, "peek_cached", lambda key: held):
+                return overview_service.device_list_ttl("a", noon)
+
+        self.assertEqual(ttl(3), 900)
+        self.assertEqual(ttl(9), 120)
+
     def test_no_history_is_asked_for_before_sunrise(self):
         today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
         with patch.object(history_service, "solar_day_final", lambda d: float("inf")), patch.object(history_service, "sun_phase", lambda: "before"), \

@@ -1,7 +1,20 @@
 // Where the sun is in the sky: azimuth (compass degrees, 0 = north, clockwise) and elevation (degrees above the horizon).
 // NOAA's simple formulas; good to about a degree, which is plenty for a picture of a roof. Time is Indian Standard Time (UTC+5:30, meridian 82.5 E).
+import { sunTimes } from './siteProfile.js';
+
 const rad = (d) => (d * Math.PI) / 180;
 const deg = (r) => (r * 180) / Math.PI;
+
+// The day's sun path as Indian-time hours, starting and ending exactly at the sunrise and sunset the rest of the app shows.
+export function sunHours(latitude, longitude, isoDate, step = 0.2) {
+  const sun = sunTimes(isoDate, latitude, longitude);
+  if (!sun) return [];
+  const hour = (ts) => Math.floor((ts - Date.parse(`${isoDate}T00:00:00+05:30`)) / 60_000) / 60;
+  const rise = hour(sun.sunrise); const set = hour(sun.sunset);
+  const out = [rise];
+  for (let t = Math.ceil(rise / step) * step; t < set; t += step) if (t > rise) out.push(t);
+  return [...out, set];
+}
 
 export function sunPosition(latitude, longitude, isoDate, hourIST) {
   const t = Date.parse(`${isoDate}T00:00:00Z`);

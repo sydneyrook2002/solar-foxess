@@ -2,18 +2,20 @@ import { Component, lazy } from 'react';
 
 // After a deploy the page that is already open asks for code files that no longer exist, which used to leave a blank screen.
 // Reload once to pick up the new version; if it still fails, ErrorBoundary shows a message instead of nothing.
-export function lazyRetry(load) {
-  return lazy(() => load().catch((err) => {
+// At most one reload a minute, so a file that is really broken cannot loop, and a later update in the same tab still recovers.
+export function retryImport(load) {
+  return load().catch((err) => {
     const key = 'solar-chunk-reload';
-    if (!sessionStorage.getItem(key)) {
+    if (navigator.onLine !== false && !(Date.now() - Number(sessionStorage.getItem(key)) < 60_000)) {
       sessionStorage.setItem(key, String(Date.now()));
       window.location.reload();
       return new Promise(() => {});
     }
-    sessionStorage.removeItem(key);
     throw err;
-  }));
+  });
 }
+
+export const lazyRetry = (load) => lazy(() => retryImport(load));
 
 export class ErrorBoundary extends Component {
   constructor(props) { super(props); this.state = { failed: false }; }

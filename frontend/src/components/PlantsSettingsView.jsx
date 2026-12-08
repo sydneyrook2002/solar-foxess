@@ -68,7 +68,7 @@ function UsageCard({ accounts, resetsIn, onRefresh }) {
   return (
     <Card title="FoxESS usage" icon={Activity} span="2" phoneShut
       subtitle={known.length ? `${count(usedAll)} calls used today · resets in ${resetsIn}` : 'FoxESS has not reported the allowance yet'}
-      help="The app asks FoxESS for your readings; each request is one call. Each plant has its own key with its own daily allowance, which resets at 05:30 IST. The used figures are FoxESS's own count, refreshed about hourly. When a plant runs out, its live readings pause until the reset.">
+      help="The app asks FoxESS for your readings; each request is one call. Each plant has its own key with its own daily allowance, which resets at 05:30 IST. The used figures are FoxESS's own count, refreshed every few minutes. When a plant runs out, its live readings pause until the reset.">
       {worst && (
         <p className="pd-alert" data-tone={tight ? 'error' : 'ok'}>
           {tight ? <TriangleAlert size={18} aria-hidden="true" /> : <CheckCircle2 size={18} aria-hidden="true" />}
@@ -431,7 +431,7 @@ export default function PlantsSettingsView({ accounts, onDataChanged, session, o
             <span className="pd-tag" data-tone={owner ? 'accent' : undefined}>{owner ? 'Yours' : 'Read-only'}</span>
           </div>
           <p>
-            {[acc.siteMeta?.locationLabel || acc.plant?.city, acc.dcCapacityKwp && `${acc.dcCapacityKwp} kWp`, `${devices.length} inverter${devices.length === 1 ? '' : 's'}`, acc.error ? 'connection unavailable' : devices.length ? `${online} online` : 'none found'].filter(Boolean).join(' · ')}
+            {[acc.siteMeta?.locationLabel || acc.plant?.city, acc.siteMeta?.facingCardinal ? `faces ${acc.siteMeta.facingCardinal}` : 'direction not set', acc.dcCapacityKwp && `${acc.dcCapacityKwp} kWp`, `${devices.length} inverter${devices.length === 1 ? '' : 's'}`, acc.error ? 'connection unavailable' : devices.length ? `${online} online` : 'none found'].filter(Boolean).join(' · ')}
           </p>
           {(() => {
             const m = acc.siteMeta;

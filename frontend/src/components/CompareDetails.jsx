@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, CalendarRange, CheckCircle2, FlaskConical, MousePointerClick, Scale, SearchCheck, Sparkles, Sun, Table2, Trophy, Wrench,
+  AlertTriangle, CalendarRange, CheckCircle2, MousePointerClick, Scale, SearchCheck, Sparkles, Sun, Table2, Trophy, Wrench,
 } from 'lucide-react';
 import { getCompareMonthly, getDeviceFaults } from '../api';
+import { periodWords } from '../compareFacts';
 import { matchedHourlyGaps } from '../insights';
 import { Card, Chart, Empty, More, Segmented, Skeleton, axisTheme, zoom } from './PlantDashboard';
 import PanelCleaningTracker from './PanelCleaningTracker';
@@ -185,7 +186,7 @@ export function DayChannels({ diag, colorOf }) {
   const hasSun = profile.some((h) => h.ghiWm2 != null);
   if (profile.length < 2) return null;
   return (
-    <Card phoneShut title="Shape of the solar day" icon={Sun} span="2" subtitle="Hourly average of what the panels delivered, with the sunlight above them"
+    <Card phoneShut title="Shape of the solar day" icon={Sun} span="2" subtitle={`Hourly average of what the panels delivered, with the sunlight above them · ${periodWords(diag.window)}. Where the period ends mid-day, later hours cover fewer days.`}
       aside={<Segmented label="Channel" value={ch} onChange={setCh} options={CHANNELS.map((c) => [c[0], c[1]])} />}>
       <Chart height={250} label={`${label} by hour`} deps={[diag, ch]} build={(t) => {
         const ax = axisTheme(t);
@@ -205,7 +206,7 @@ export function DayChannels({ diag, colorOf }) {
   );
 }
 
-/* --------------------------------------- long-term: monthly yield, hypotheses, cleaning */
+/* --------------------------------------- long-term: monthly yield, cleaning */
 export function LongTerm({ diag, accounts, colorOf, onInspectDay }) {
   const ids = useMemo(() => accounts.map((a) => a.id), [accounts]);
   const key = JSON.stringify(ids);
@@ -216,7 +217,6 @@ export function LongTerm({ diag, accounts, colorOf, onInspectDay }) {
     return () => { alive = false; };
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   const m = res?.key === key ? res.data : null;
-  const hyps = diag.hypotheses || [];
   // Different sizes make raw kWh meaningless for 'did they drift apart', so use kWh per kWp whenever every plant has a size.
   const capOf = (name) => Number(accounts.find((a) => a.name === name)?.dcCapacityKwp) || 0;
   const perKwp = !!m?.plants?.length && m.plants.every((p) => capOf(p.name) > 0);
@@ -239,13 +239,6 @@ export function LongTerm({ diag, accounts, colorOf, onInspectDay }) {
         )}
         {m?.plants?.length > 0 && <div className="pd-legend static">{m.plants.map((p) => <span key={p.name}><i style={{ background: colorOf(p.name) }} />{p.name}</span>)}</div>}
       </Card>
-      {hyps.length > 0 && (
-        <Card title="Theories we tested" icon={FlaskConical} span="2" subtitle={`${hyps.length} checks across the plants`} defaultShut>
-          <ul className="pd-hyps">{hyps.map((h) => (
-            <li key={h.id}><div><b>{h.hypothesis}</b><span className="pd-tag" data-tone={h.status === 'Supported' ? 'accent' : undefined}>{h.status}</span></div><p>{h.evidence}</p>{h.caveat && <small>{h.caveat}</small>}</li>
-          ))}</ul>
-        </Card>
-      )}
       <Card title="Panel cleaning, all plants" icon={Sparkles} span="2" subtitle="Soiling trend and wash log for every plant" defaultShut>
         <PanelCleaningTracker accounts={accounts} referenceName={diag.referencePlant} onInspectDay={onInspectDay} title="Cleaning and soiling" />
       </Card>

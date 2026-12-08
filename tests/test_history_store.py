@@ -92,6 +92,67 @@ class HistoryStoreTest(unittest.TestCase):
                 for p in reversed(ps):
                     p.stop()
 
+    def test_a_day_with_a_hole_is_asked_again_once_the_inverter_is_back(self):
+        with tempfile.TemporaryDirectory() as root:
+            ps = self._env(root)
+            for p in ps:
+                p.start()
+            try:
+                acc = MagicMock(api_key="k", base_url="https://x.test")
+                old = (datetime.now(SOLAR_TIMEZONE) - timedelta(days=2)).date().isoformat()
+                last = ["12:25"]
+                calls = []
+
+                def readings(until):
+                    return [{"time": f"{old} {h:02d}:{m:02d}:00 IST+0530", "value": 1} for h in range(6, 19) for m in range(0, 60, 5) if f"{h:02d}:{m:02d}" <= until]
+
+                class Fake:
+                    def __init__(self, **kw): pass
+                    def get_history_data(self, sn, variables, begin_ms, end_ms):
+                        calls.append(1)
+                        return [{"datas": [{"variable": v, "data": readings(last[0])} for v in variables]}]
+
+                def ask():
+                    return len(server._history_day_series(acc, "SN5", old, ["pvPower"])["pvPower"]["data"])
+
+                with patch.object(foxess_gateway, "FoxESSClient", Fake), patch.object(history_service, "last_report", lambda sn: datetime.now(SOLAR_TIMEZONE).replace(tzinfo=None) + timedelta(hours=3)):
+                    short = ask()
+                    last[0] = "18:30"
+                    self.assertEqual(ask(), short)  # saved less than an hour ago
+                    later = time.time() + 2 * 3600
+                    with patch.object(history_service.time, "time", lambda: later):
+                        self.assertGreater(ask(), short)  # the late readings are picked up
+                    with patch.object(history_service.time, "time", lambda: later + 3 * 3600):
+                        ask()
+                    self.assertEqual(len(calls), 2)  # a whole day is never asked for again
+            finally:
+                for p in reversed(ps):
+                    p.stop()
+
+    def test_todays_fault_list_is_shared_for_a_few_minutes(self):
+        with tempfile.TemporaryDirectory() as root:
+            ps = self._env(root)
+            for p in ps:
+                p.start()
+            try:
+                acc = MagicMock(api_key="k", base_url="https://x.test")
+                calls = []
+
+                class Fake:
+                    def __init__(self, **kw): pass
+                    def get_fault_history(self, sn, day):
+                        calls.append(1)
+                        return []
+
+                today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
+                with patch.object(foxess_gateway, "FoxESSClient", Fake), patch.object(history_service, "solar_day_final", lambda d: time.time() + 3600):
+                    history_service.fault_history_raw(acc, "SN-faults", today)
+                    history_service.fault_history_raw(acc, "SN-faults", today)
+                self.assertEqual(len(calls), 1)
+            finally:
+                for p in reversed(ps):
+                    p.stop()
+
     def test_finished_month_report_is_fetched_once(self):
         with tempfile.TemporaryDirectory() as root:
             ps = self._env(root)

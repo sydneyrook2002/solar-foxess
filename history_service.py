@@ -1,7 +1,7 @@
 """Readings and reports from FoxESS, read from the database first.
 
-A finished day (see sun.solar_day_final) is fetched from FoxESS once, saved, and never fetched again; today is fetched live and shared for
-a few minutes. Every function here follows the same order: memory, then database, then FoxESS (through foxess_gateway, labelled with why). `copy_is_good` and
+A finished day (see sun.solar_day_final) is fetched from FoxESS once, saved, and not fetched again, unless it has a hole the inverter may
+have filled since (see late_upload_possible); today is fetched live and shared for a few minutes. Every function here follows the same order: memory, then database, then FoxESS (through foxess_gateway, labelled with why). `copy_is_good` and
 `stored_copy` are the one rule for whether a saved copy is still good.
 No routes. The route handlers in server.py call these.
 """
@@ -19,8 +19,8 @@ from cache import get_cached, run_in_pool, set_cached, peek_cached
 from config import CACHE_TTL_SECONDS
 from solar_model.timeutil import parse_foxess_time
 from foxess_gateway import foxess, foxess_purpose
-from storage import StoredAccount, get_history_day, get_history_days, put_history_day
-from sun import is_daytime, solar_day_final, sun_phase
+from storage import StoredAccount, drop_history_day, get_history_day, get_history_days, put_history_day
+from sun import day_window_hours, is_daytime, solar_day_final, sun_phase
 from usage import note_saved
 from windows import local_ms, period_end
 
@@ -78,6 +78,31 @@ def behind_last_report(series: dict[str, dict[str, Any]], sn: str) -> bool:
     return newest is None or newest < report
 
 
+def has_daylight_gap(series: list[dict[str, Any]], day_iso: str) -> bool:
+    """Whether more than 90 minutes between sunrise and sunset have no reading at all."""
+    start, end = day_window_hours(datetime.strptime(day_iso, "%Y-%m-%d").date())
+    rise, sset = start + 0.5, end - 1.5
+    times = (parse_foxess_time(str(p.get("time") or "")) for s in series for p in s.get("data", []))
+    hours = sorted(t.hour + t.minute / 60 for t in times if t is not None)
+    marks = [rise, *[h for h in hours if rise < h < sset], sset]
+    return max(b - a for a, b in zip(marks, marks[1:])) > 1.5
+
+
+def late_upload_possible(hits: list[tuple[Any, int]], sn: str, day_iso: str) -> bool:
+    """An inverter that was out of contact sends what it missed to FoxESS after it reconnects. So a saved day from the past week with a
+    hole in it is asked for again, if the inverter has been heard from since the copy was taken (at most once an hour)."""
+    now = time.time()
+    if not hits or now - solar_day_final(day_iso) > 7 * 86_400:
+        return False
+    saved_at = min(at for _, at in hits)
+    if now - saved_at < 3600:
+        return False
+    report = last_report(sn)
+    if report is None or report.replace(tzinfo=SOLAR_TIMEZONE).timestamp() <= saved_at:
+        return False
+    return has_daylight_gap([series for series, _ in hits], day_iso)
+
+
 def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """variable -> series for one solar day. A finished day is read from the database; only what it lacks is fetched
     from FoxESS (and kept). Today is always fetched live, since it is still changing."""
@@ -106,10 +131,12 @@ def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: lis
         # ... unless the inverter has since reported something this copy does not have (asked at most once a minute).
         if shared is not None and (not behind_last_report(shared, sn) or get_cached(live_key, ttl=60) is not None):
             return shared
+    # Kept only if fetched after the day's data stopped changing; otherwise fetch it once more and keep that.
+    good = {v: stored[v] for v in variables if copy_is_good(stored.get(v), final_ts)}
+    held = {v: hit[0] for v, hit in good.items()} if late_upload_possible(list(good.values()), sn, day_iso) else {}
     for v in variables:
-        hit = stored.get(v)
-        # Kept only if fetched after the day's data stopped changing; otherwise fetch it once more and keep that.
-        if copy_is_good(hit, final_ts):
+        hit = good.get(v)
+        if hit and v not in held:
             out[v] = hit[0]
         else:
             missing.append(v)
@@ -121,6 +148,18 @@ def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: lis
             res = client.get_history_data(sn=sn, variables=missing, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
         got = {s.get("variable"): s for item in (res if isinstance(res, list) else []) for s in item.get("datas", [])}
         fresh = {v: got.get(v) or {"variable": v, "unit": "", "name": v, "data": []} for v in missing}
+        grew = False
+        for v, old in held.items():
+            if len(fresh[v]["data"]) > len(old.get("data", [])):
+                grew = True
+            else:
+                fresh[v] = old  # never trade readings we have for fewer
+        if grew:
+            # Readings arrived late, so the fault list and energy totals saved earlier may be short too.
+            on = datetime.strptime(day_iso, "%Y-%m-%d")
+            drop_history_day(sn, day_iso, ["faults"])
+            drop_history_day(sn, f"rep:day:{on.year}-{on.month}-{on.day}")
+            drop_history_day(sn, f"report:{on.year:04d}-{on.month:02d}")  # the month's daily totals
         out.update(fresh)
         # A blank answer for the whole day is not kept (it may be a hiccup, and asking again is cheap); a day with
         # any data is, including variables that are quiet that day.
@@ -178,7 +217,7 @@ def report_raw(acc: StoredAccount, sn: str, dimension: str, year: int, month: in
 
 
 def fault_history_raw(acc: StoredAccount, sn: str, day_iso: str) -> Any:
-    """Fault records for one day. A finished day is read from the database for good; today is always live."""
+    """Fault records for one day. A finished day is read from the database; today's are shared for four minutes, like its readings."""
     final_ts = solar_day_final(day_iso)
     finished = time.time() >= final_ts
     saved = stored_copy(sn, day_iso, "faults", final_ts)
@@ -190,6 +229,9 @@ def fault_history_raw(acc: StoredAccount, sn: str, day_iso: str) -> Any:
     if over is not None:
         note_saved("asleep", getattr(acc, "name", "unknown"), "get_fault_history")
         return over
+    shared = None if finished else get_cached(live_key, ttl=240)
+    if shared is not None:
+        return shared
     with fetch_purpose(finished):
         raw = foxess(acc).get_fault_history(sn, day_iso)
     if finished:

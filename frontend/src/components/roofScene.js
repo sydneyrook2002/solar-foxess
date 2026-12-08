@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import { sunPosition } from '../sunPosition';
+import { sunHours, sunPosition } from '../sunPosition';
 
 const rad = (d) => (d * Math.PI) / 180;
 const dir = (az, el) => new THREE.Vector3(Math.sin(rad(az)) * Math.cos(rad(el)), Math.sin(rad(el)), -Math.cos(rad(az)) * Math.cos(rad(el)));
@@ -162,11 +162,7 @@ function buildScene(renderer, config, { small }) {
     scene.add(s);
   });
 
-  const path = [];
-  for (let t = 5; t <= 19.01; t += 0.1) {
-    const s = sunPosition(lat, lon, date, t);
-    if (s.elevation > 0) path.push({ t, p: dir(s.azimuth, s.elevation).multiplyScalar(SKY) });
-  }
+  const path = sunHours(lat, lon, date, 0.1).map((t) => { const s = sunPosition(lat, lon, date, t); return { t, p: dir(s.azimuth, Math.max(0, s.elevation)).multiplyScalar(SKY) }; });
   const rowAt = (t) => rows.find((r) => t >= r.hour - 1 && t < r.hour);
   for (let i = 1; i < path.length; i += 1) {
     const a = path[i - 1]; const b = path[i]; const r = rowAt((a.t + b.t) / 2);

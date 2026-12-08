@@ -86,7 +86,7 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
     const off = Math.round(orient.entered.rms * 100);
     evidence.push(orient.verdict === 'ok' ? <>Direction check on clear hours: as entered, the roof is off by about <b>{off}%</b> hour to hour. That is normal scatter, so there is nothing to change.</>
       : best ? <>Direction check on clear hours: as entered it is off by about <b>{off}%</b> hour to hour. Facing {point(best.facingDeg)}, tilted {Math.round(best.tiltDeg)}°, would be off by only <b>{Math.round(best.rms * 100)}%</b>.</>
-        : <>Direction check on clear hours: as entered it is off by about <b>{off}%</b> hour to hour, and no believable roof angle fixes that. Something other than direction is involved: shade, panel count or kWp, an inverter limit or two roof planes.</>);
+        : <>Direction check on clear hours: as entered it is off by about <b>{off}%</b> hour to hour, and no believable roof angle fixes that. Something other than direction is involved: shade, an inverter limit or two roof planes.</>);
   }
   if (!lows.length && !aboves && hours.length) evidence.push(<>No hour stands out from the rest of the day, so the output does not point to a shadow.</>);
 
@@ -106,7 +106,7 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   if (table.length >= 4 && first && last && Math.abs(last.pctOfModel - first.pctOfModel) >= 25) plain.push(`The gap is not even: ${clock(first.hour)} makes ${first.pctOfModel}% and ${clock(last.hour)} makes ${last.pctOfModel}%.`);
   const shade = oneSidedShortfall(orient);
   if (shade) plain.push(`${twoCauses(shade)} Look at the panels at about ${shade.side === 'morning' ? '10 am' : '3 pm'} on a sunny day, and check the roof's direction and slope.`);
-  else if (bigGap) plain.push(`A gap this size is mostly not about direction: at ${tilt != null ? `${Math.round(tilt)}° tilt` : 'a low tilt'} the compass direction moves the prediction very little. Check first the panel count and kWp${unverified ? ' (the details came from another user)' : ''}, then shade and any inverter limit.${dirWrong ? ' The uneven shape is a smaller hint that the direction may also be off.' : ''}`);
+  else if (bigGap) plain.push(`A gap this size is mostly not about direction: at ${tilt != null ? `${Math.round(tilt)}° tilt` : 'a low tilt'} the compass direction moves the prediction very little. Check shade and any inverter limit first.${dirWrong ? ' The uneven shape is a smaller hint that the direction may also be off.' : ''}`);
   else if (dirWrong) plain.push(unverified ? 'That shape is what a roof facing a different way looks like, and the details came from another user, so check the real direction first.' : 'That shape is what a roof facing a different way looks like: check the real direction with a phone compass.');
   else if (lows.length) plain.push(`One time of day runs low on most days (${lows.map((w) => `${pad(w.from)}-${pad(w.to)}h`).join(', ')}), which points to something blocking the sun from the ${facingWords(wedges[0].a.azimuth)}.`);
   else if (overall != null && overall >= 85) plain.push('Every hour is close to what the sun should give. Nothing to fix.');
@@ -151,7 +151,7 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
         <summary>How this was worked out</summary>
         {learnedPct != null && <p className="pd-foot">This plant's own usual level, learned from its own days, is {learnedPct}% of what the sun should give. A loss it always has is part of that level, so the bars compare with the sun, not with the plant's habit.</p>}
         {evidence.length > 0 && <ul className="pd-rs-evidence">{evidence.map((e, i) => <li key={i}>{e}</li>)}</ul>}
-        <p className="pd-foot">{shade ? `Check both: shadows on the panels in the ${shade.side}, and the roof's direction and slope. Correct the details in Settings if they differ. ` : bigGap ? 'Confirm the panel count, kWp and tilt with the owner, then look for shade and inverter limits; a phone compass check of the direction is quick too. ' : directionSentence(orient) ? 'Check the roof direction with a phone compass and correct it in Settings. ' : ''}A picture from the numbers, not a survey: confirm it by looking at the roof.</p>
+        <p className="pd-foot">{shade ? `Check both: shadows on the panels in the ${shade.side}, and the roof's direction and slope. Correct the details in Settings if they differ. ` : bigGap ? 'Look for shade and inverter limits, and confirm the tilt with the owner; a phone compass check of the direction is quick too. ' : directionSentence(orient) ? 'Check the roof direction with a phone compass and correct it in Settings. ' : ''}A picture from the numbers, not a survey: confirm it by looking at the roof.</p>
       </details>
     </section>
   );

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from solar_model.geometry import MIN_CLEAR_SKY_WM2, clear_sky_ghi, sky_cover_pct, sun_position
@@ -196,7 +196,6 @@ def _correlate_weather(
     reference_plant: str,
     weather_data: dict[str, Any] | None,
     plant_weather_map: dict[str, dict[str, Any]] | None = None,
-    matched_by_hour: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
     """Correlate plant hourly output against local outdoor GHI/GTI, cloud cover, and expected AC."""
     base_wx = weather_data or next(iter((plant_weather_map or {}).values()), None)
@@ -229,7 +228,8 @@ def _correlate_weather(
     hourly_actual: dict[str, dict[str, list[float]]] = {p: {} for p in plant_names}
     observed_iso_hours: set[str] = set()
     for row in daytime_rows:
-        iso_hr = f"{row['isoTime'][:13]}:00"
+        # A weather value is the mean of the hour BEFORE its label, so a 07:35 reading belongs to the 08:00 value.
+        iso_hr = (datetime.fromisoformat(f"{row['isoTime'][:13]}:00") + timedelta(hours=1)).strftime("%Y-%m-%d %H:00")
         observed_iso_hours.add(iso_hr)
         for p in plant_names:
             pd = row["plants"].get(p, {})
@@ -264,21 +264,28 @@ def _correlate_weather(
             p_hours = active_hours
         p_by_hr = {h["isoHour"]: h for h in p_hours}
         use_tilted = bool(p_wx.get("tiltedPlane"))
-        # The plant's matched energy covers only intervals when every plant reported, so the sunlight it is judged
-        # against must cover the same intervals (12 five-minute intervals make an hour).
+        # Each plant is judged on its own readings: the sunlight of each hour counts only as far as this plant reported in it
+        # (12 five-minute readings make an hour), so another plant going quiet changes nothing here.
+        own_rows: dict[str, list[float]] = {}
+        for row in daytime_rows:
+            kw = row["plants"].get(p, {}).get("generationPower")
+            if kw is not None:
+                hr_end = (datetime.fromisoformat(f"{row['isoTime'][:13]}:00") + timedelta(hours=1)).strftime("%Y-%m-%d %H:00")
+                if hr_end in p_by_hr:
+                    own_rows.setdefault(hr_end, []).append(float(kw))
+
         def _hour_irrad(h: dict[str, Any]) -> float:
             v = max(0.0, (h.get("gtiWm2") if use_tilted else h.get("ghiWm2")) or 0.0) / 1000.0
-            if matched_by_hour is None:
-                return v
-            return v * min(1.0, matched_by_hour.get(h["isoHour"], 0) / 12.0)
+            return v * min(1.0, len(own_rows.get(h["isoHour"], ())) / 12.0)
 
         p_irrad = round(sum(_hour_irrad(h) for h in p_hours), 2)
+        own_kwh = round(sum(sum(v) for v in own_rows.values()) / 12.0, 3) if own_rows else None
         ps = plant_stats.get(p, {})
         site_prof = resolve_site_profile(ps.get("siteMeta"), ps.get("arraySpec"))
         fit = _evaluate_irradiance_fit(
             wx_by_iso_hr=p_by_hr,
             hourly_actual_for_plant=hourly_actual.get(p, {}),
-            ac_kwh=ps.get("matchedAcKwh"),
+            ac_kwh=own_kwh,
             dc_capacity_kwp=ps.get("dcCapacityKwp"),
             daytime_irrad_kwh_m2=p_irrad,
             use_tilted=use_tilted,

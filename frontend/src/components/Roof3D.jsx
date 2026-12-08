@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Pause, Play } from 'lucide-react';
-import { sunPosition } from '../sunPosition';
+import { sunHours, sunPosition } from '../sunPosition';
+import { retryImport } from '../lazyRetry';
 import { facingWords } from '../roofAngleReading';
 
 // A roof in 3D, drawn in SVG: the house, the panels at their entered direction and tilt, the sun where it really is, and the shadow the
@@ -37,12 +38,7 @@ function Scene({ lat, lon, date, hour, facing, tilt, panels, white, mounting, ya
   const day = sun.elevation > 0;
   const toSun = dir(sun.azimuth, sun.elevation);
   const path = useMemo(() => {
-    const out = [];
-    for (let t = 5; t <= 19.01; t += 0.2) {
-      const s = sunPosition(lat, lon, date, t);
-      if (s.elevation > 0) out.push({ t, p: mul(dir(s.azimuth, s.elevation), SKY) });
-    }
-    return out;
+    return sunHours(lat, lon, date).map((t) => { const s = sunPosition(lat, lon, date, t); return { t, p: mul(dir(s.azimuth, Math.max(0, s.elevation)), SKY) }; });
   }, [lat, lon, date]);
 
   // The panels: `down` runs down the slope towards the way they face, `across` along the row.
@@ -156,7 +152,7 @@ function Scene({ lat, lon, date, hour, facing, tilt, panels, white, mounting, ya
 }
 
 // Three.js is large, so it is fetched only when a 3D view is on screen.
-const loadScene = () => import('./roofScene.js');
+const loadScene = () => retryImport(() => import('./roofScene.js'));
 
 const isDark = () => document.documentElement.dataset.theme === 'dark';
 function useDark() {
@@ -205,8 +201,7 @@ export default function Roof3D({ lat, lon, date, facing, tilt, panels, white, mo
   const host = useRef(null);
   const dark = useDark();
   const view = useRef(null);
-  const rise = useMemo(() => { for (let t = 4; t < 12; t += 0.05) if (sunPosition(lat, lon, date, t).elevation > 0) return t; return 6; }, [lat, lon, date]);
-  const set = useMemo(() => { for (let t = 20; t > 12; t -= 0.05) if (sunPosition(lat, lon, date, t).elevation > 0) return t; return 18; }, [lat, lon, date]);
+  const [rise, set] = useMemo(() => { const h = sunHours(lat, lon, date); return h.length ? [h[0], h[h.length - 1]] : [6, 18]; }, [lat, lon, date]);
   const start = () => { const n = nowIST(); return n.date === date && n.hour > rise && n.hour < set ? n.hour : 10; };
   const [hour, setHour] = useState(start);
   const [playing, setPlaying] = useState(false);

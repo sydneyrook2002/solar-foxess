@@ -104,6 +104,7 @@ from storage.cache_store import (
     get_weather_cache,
     get_weather_cache_many,
     put_history_day,
+    drop_history_day,
     put_weather_cache,
     put_weather_cache_many,
 )
