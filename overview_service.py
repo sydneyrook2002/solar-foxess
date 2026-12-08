@@ -193,6 +193,8 @@ def load_wifi(acc: StoredAccount, client: FoxessConnection, dev: dict[str, Any])
         return None
     key = f"wifi:{acc.id}:{module_sn}"
     try:
+        if dev.get("status") != 1:
+            raise LookupError("offline")  # FoxESS refuses an offline logger, so do not spend a call or the wait on it
         info = cached_foxess_read(key, DEVICE_METADATA_SECONDS, lambda: client.get_wifi_info(module_sn), acc.name)
     except Exception:
         stored = get_weather_cache(f"fx:{key}")
@@ -217,7 +219,7 @@ def load_quota(acc: StoredAccount, client: FoxessConnection, account_data: dict[
     """Every linked plant's key has its own daily allowance, so the owner and the people comparing can all see it."""
     try:
         quota_key = f"quota:{acc.id}"
-        quota_resp = client.get_access_count() if force_refresh else cached_foxess_read(quota_key, 300, client.get_access_count, acc.name)  # free: it does not count against the allowance
+        quota_resp = client.get_access_count() if force_refresh else cached_foxess_read(quota_key, 900, client.get_access_count, acc.name)  # free: it does not count against the allowance
         if force_refresh and quota_resp is not None:
             set_cached(quota_key, quota_resp)
         if isinstance(quota_resp, dict):
@@ -596,7 +598,7 @@ def read_plants(accounts: list[StoredAccount], previous: dict[str, Any] | None, 
             note_saved("asleep", account.name, "get_real_time_data")
     fresh: dict[str, dict[str, Any]] = {}
     if wanted:
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        with ThreadPoolExecutor(max_workers=8) as executor:
             jobs = [executor.submit(copy_context().run, fetch_account_snapshot, a, refresh) for a in wanted]
             for account, job in zip(wanted, jobs):
                 fresh[account.id] = {**job.result(), "readAt": now.isoformat(timespec="seconds")}
@@ -636,13 +638,29 @@ def _age_of(snapshot: dict[str, Any]) -> float:
 def get_overview_data(refresh: bool = False) -> dict[str, Any]:
     if refresh:
         return overview_compute(True)
-    # Once the inverters have sent something newer, wait for it rather than serving the old copy.
+    # A reading up to 10 minutes old is shown at once and refreshed behind the scenes (the page labels the reading time and asks again
+    # in a few seconds), so nobody waits on FoxESS to see the screen. When the inverters have something newer, refresh straight away.
     cached = peek_cached("overview")
-    if cached is not None and cached.get("nextReportAt") and is_daytime() and not still_current(cached, 0):
-        return overview_compute(False)
-    # A reading up to 10 minutes old is shown at once and refreshed behind the scenes; the page labels the reading time.
+    if cached is None:  # a restarted server: show today's saved copy at once, however old, and fetch the new one behind it
+        stored = get_weather_cache(f"overview-snapshot:{workspace_id.get()}")
+        if stored is not None and str(stored[0].get("fetchedAt", ""))[:10] == datetime.now(SOLAR_TIMEZONE).date().isoformat():
+            update_site_center(stored[0].get("accounts", []))
+            age = min(time.time() - stored[1], live_ttl() + 1)   # past its freshness at most, so it is served and then renewed
+            cached = set_cached("overview", {**stored[0], "cached": True, "fromStore": True}, age=max(0, age))
+    due = cached is not None and cached.get("nextReportAt") and is_daytime() and not still_current(cached, 0)
     # overview_compute stores its own result, so the wrapper does not.
-    return swr("overview", live_ttl(), max(600, live_ttl() * 4), lambda: overview_compute(False), cacheable=lambda r: False, warm=LIVE_CACHE_SECONDS - 10)
+    result = swr("overview", 0 if due else live_ttl(), max(600, live_ttl() * 4), lambda: overview_compute(False), cacheable=lambda r: False,
+                 warm=LIVE_CACHE_SECONDS - 10)
+    return _marked_if_old(result)
+
+
+def _marked_if_old(result: dict[str, Any]) -> dict[str, Any]:
+    """A stored copy whose next reading is well overdue says so on every plant, so no page judges it as live."""
+    if not (result.get("fromStore") and is_daytime() and _age_of(result) > 600 and not still_current(result, _age_of(result))):
+        return result
+    return {**result, "accounts": [
+        {**a, "staleReading": a.get("staleReading") or {"readAt": result["fetchedAt"], "source": "saved"}} for a in result.get("accounts", [])
+    ]}
 
 
 def overview_compute(refresh: bool) -> dict[str, Any]:

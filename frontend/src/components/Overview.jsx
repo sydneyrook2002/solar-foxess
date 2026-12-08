@@ -18,7 +18,7 @@ function readState(a) {
   const readDay = a.staleReading ? String(a.staleReading.readAt).slice(0, 10) : null;
   const earlierDay = !!readDay && readDay !== new Date(Date.now() + 19_800_000).toISOString().slice(0, 10);
   const readAt = a.staleReading ? `${earlierDay ? `${readDay.slice(8)}/${readDay.slice(5, 7)} ` : ''}${String(a.staleReading.readAt).slice(11, 16)}` : null;
-  const down = a.staleReading?.source === 'server' ? 'the app' : 'FoxESS';
+  const down = a.staleReading?.source === 'saved' ? null : a.staleReading?.source === 'server' ? 'the app' : 'FoxESS';
   const noReading = !!readAt || a.status === 'error' || !!a.devices?.[0]?.realTimeError;
   const now = noReading ? null : num(t.generationPower); const today = earlierDay ? null : num(t.todayGeneration); const kwp = num(a.dcCapacityKwp);
   const solar = noReading ? null : num(t.pvPower); // what FoxESS calls Solar: power off the panels, before the inverter
@@ -65,7 +65,7 @@ function FleetStrip({ accounts, selectedId, onSelect }) {
     const ev = recent[a.id];
     const at = ev ? new Date(ev.ts + 19_800_000).toISOString().slice(11, 16) : null;
     const cut = ev && Date.now() - ev.ts < 20 * 60_000;
-    const status = noReading ? { tone: 'warn', label: readAt ? `Can't reach ${down} · last reading ${readAt}` : 'No reading from FoxESS' }
+    const status = noReading ? { tone: 'warn', label: readAt ? (down ? `Can't reach ${down} · last reading ${readAt}` : `Saved reading ${readAt} · updating`) : 'No reading from FoxESS' }
       : gridDown ? { tone: 'bad', label: faults > 0 ? `Grid down · ${faults} fault${faults === 1 ? '' : 's'}` : 'Grid down' }
       : faults > 0 ? { tone: 'bad', label: `${faults} fault${faults === 1 ? '' : 's'}` }
       : daylight && (!online || stale) ? { tone: 'warn', label: online ? 'No data in daylight' : 'Inverter offline' }

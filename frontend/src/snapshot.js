@@ -1,8 +1,8 @@
 // The last thing the user saw, kept on their own device (IndexedDB) so the next visit opens on it, dimmed, while fresh
-// data loads. Keyed by the signed-in user and wiped on sign-out. Nothing here is ever sent anywhere.
+// data loads. Keyed by the signed-in user, so one user never sees another's. Nothing here is ever sent anywhere.
 const DB = 'solar-snapshots-v1';
 const STORE = 's';
-const KEEP = 60;
+const KEEP = 200;
 let user = null;
 let dbPromise = null;
 
@@ -49,10 +49,12 @@ export async function putSnap(key, data) {
   } catch { /* storage is a convenience, never a requirement */ }
 }
 
-export async function clearSnaps() {
-  user = null;
+// The username whose saved copy may be shown before the server has answered (only after "remember me").
+const KNOWN = 'solar.snapshot.user';
+export const knownSnapshotUser = () => { try { return localStorage.getItem(KNOWN) || null; } catch { return null; } };
+export function rememberSnapshotUser(name) {
   try {
-    const db = await open();
-    db.transaction(STORE, 'readwrite').objectStore(STORE).clear();
-  } catch { /* nothing to clear */ }
+    if (name) localStorage.setItem(KNOWN, name);
+    else localStorage.removeItem(KNOWN);
+  } catch { /* storage may be blocked */ }
 }

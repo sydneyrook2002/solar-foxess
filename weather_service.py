@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from accounts_store import get_account_or_404
 from analytics import SOLAR_TIMEZONE, assess_plant_pr, clean_from, resolve_site_profile, summarize_single_plant_weather
-from cache import get_cached, set_cached, swr
+from cache import NEVER_WARM, get_cached, set_cached, swr
 from history_service import fetch_monthly_daily_kwh, history_range
 from overview_service import get_overview_data, overview_any_age
 from storage import list_cleaning_logs
@@ -253,9 +253,11 @@ def get_account_weather_data(account_id: str, hours: int, start_date: str | None
     at once and refreshed behind the scenes."""
     get_account_or_404(account_id)
     key = repr(("account-weather-swr", account_id, hours, start_date, end_date))
+    over = bool(end_date) and end_date < datetime.now(SOLAR_TIMEZONE).date().isoformat()  # finished days: nothing new will arrive
     return swr(
-        key, 120, 600,
+        key, 3600 if over else 120, 21600 if over else 600,
         lambda: account_weather_compute(account_id, hours, start_date, end_date, refresh),
         force=refresh,
         cacheable=lambda r: bool(r.get("available")) and not r.get("stale"),
+        warm=NEVER_WARM if over else None,
     )

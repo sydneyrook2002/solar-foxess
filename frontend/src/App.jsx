@@ -11,7 +11,9 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
-import { clearSnaps, getSnap, putSnap, setSnapshotUser } from './snapshot';
+import { getSnap, knownSnapshotUser, putSnap, rememberSnapshotUser, setSnapshotUser } from './snapshot';
+import { savedTime } from './useSavedFirst';
+import { rememberedLogin } from './components/LoginView';
 import { getAuthSession, getEncryptedVault, getOverview, logoutDashboard, restoreEncryptedVault } from './api';
 import { toSolarDatetimeInput } from './solarTime';
 import { ThemeContext } from './theme';
@@ -148,29 +150,45 @@ export default function App() {
     []
   );
 
+  // Open on the overview this device saw last, so there is no empty-card wait while the server answers.
+  const showSaved = useCallback(async (user) => {
+    setSnapshotUser(user);
+    const snap = await getSnap('overview');
+    if (!snap?.data?.accounts?.length || latest.current) return;
+    savedShown.current = true;
+    setSavedAt(snap.at);
+    setDayWindow(snap.data.dayWindow);
+    setOverview(snap.data);
+    setSelectedAccountId((cur) => cur || (snap.data.accounts.find((a) => a.isPrimary || a.canEdit) || snap.data.accounts[0])?.id || '');
+    setLoading(false);
+  }, []);
+
+  const forgetSaved = useCallback(() => {
+    savedShown.current = false;
+    setSavedAt(null);
+    setOverview(null);
+  }, []);
+
   const refreshSessionAndLoad = useCallback(async () => {
     try {
+      const known = knownSnapshotUser();
+      if (known) await showSaved(known);
       const s = await getAuthSession();
       setSession(s);
       if (!s.authRequired || s.authenticated) {
-        // Open on the overview seen last time (dimmed) while the fresh one loads, so there is no empty-card wait.
-        setSnapshotUser(s.username);
-        const snap = await getSnap('overview');
-        if (snap?.data?.accounts?.length && !pending.current) {
-          savedShown.current = true;
-          setSavedAt(snap.at);
-          setOverview(snap.data);
-          setSelectedAccountId((cur) => cur || (snap.data.accounts.find((a) => a.isPrimary || a.canEdit) || snap.data.accounts[0])?.id || '');
-          setLoading(false);
-        }
+        if (known && known !== s.username) { forgetSaved(); setLoading(true); }
+        if (known !== s.username) await showSaved(s.username);
+        rememberSnapshotUser(rememberedLogin() || !s.authRequired ? s.username : null);
         await loadData(false);
       } else {
+        rememberSnapshotUser(null);
+        forgetSaved();
         setLoading(false);
       }
     } catch {
       await loadData(false);
     }
-  }, [loadData]);
+  }, [loadData, showSaved, forgetSaved]);
 
   useEffect(() => {
     refreshSessionAndLoad();
@@ -209,7 +227,16 @@ export default function App() {
   }, [loadData, refreshSessionAndLoad]);
 
   // Without the server every reading on screen is old, so each plant is marked as such and no page judges it as live.
-  const read = (overview?.accounts || []).map((a) => (serverDown ? { ...a, staleReading: { readAt: a.staleReading?.readAt || overview.fetchedAt, source: 'server' } } : a));
+  // The same holds for a saved copy more than a quarter hour old, and one from an earlier day has no figures for today.
+  const oldCopy = !!savedAt && Date.now() - savedAt > 15 * 60_000;
+  const earlierDay = !!savedAt && !!overview?.fetchedAt && overview.fetchedAt.slice(0, 10) !== toSolarDatetimeInput(new Date()).slice(0, 10);
+  const read = (overview?.accounts || []).map((a) => (serverDown || oldCopy
+    ? {
+        ...a,
+        totals: earlierDay ? { ...a.totals, todayGeneration: null, generationPower: null, pvPower: null } : a.totals,
+        staleReading: { readAt: a.staleReading?.readAt || overview.fetchedAt, source: serverDown ? 'server' : 'saved' },
+      }
+    : a));
   const accounts = updating?.size ? read.map((a) => (updating.has(a.id) ? { ...a, updating: true } : a)) : read;
   // The newest reading any inverter has sent (not when we last asked), so the label shows how current the data really is.
   const latestReading = accounts.flatMap((a) => (a.devices || []).map((d) => String(d.lastUpdateTime || '').slice(0, 16))).filter((t) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(t)).sort().at(-1)?.slice(11) || null;
@@ -263,7 +290,10 @@ export default function App() {
 
   const handleLogout = async () => {
     await logoutDashboard().catch(() => {});
-    clearSnaps();
+    // The saved copies stay on this device for this user's next sign-in; nothing shows them until then.
+    rememberSnapshotUser(null);
+    setSnapshotUser(null);
+    latest.current = null;
     savedShown.current = false;
     hasData.current = false;
     setServerDown(false);
@@ -356,7 +386,7 @@ export default function App() {
           </div>
         </header>
         <main className="solar-main" data-saved={savedAt ? '' : undefined}>
-          {savedAt && <p className="solar-saved" role="status">Showing what you saw at {new Date(savedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}. Updating now.</p>}
+          {savedAt && <p className="solar-saved" role="status">Showing what you saw at {savedTime(savedAt)}. {backgroundError ? '' : 'Updating now.'}</p>}
           {backgroundError && <p className="analysis-note mb-3" role="status">{backgroundError}</p>}
           {loading ? (
             <PageSkeleton />

@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CalendarRange, CheckCircle2, MousePointerClick, Sparkles } from 'lucide-react';
 import { getCompareMonthly, getDeviceFaults } from '../api';
+import { useSavedFirst } from '../useSavedFirst';
 import { Card, Chart, Empty, Skeleton, axisTheme } from './PlantDashboard';
 import PanelCleaningTracker from './PanelCleaningTracker';
 
@@ -61,13 +62,9 @@ export const MomentHint = () => <p className="pd-foot"><MousePointerClick size={
 export function LongTerm({ diag, accounts, colorOf, onInspectDay }) {
   const ids = useMemo(() => accounts.map((a) => a.id), [accounts]);
   const key = JSON.stringify(ids);
-  const [res, setRes] = useState(null);
-  useEffect(() => {
-    let alive = true;
-    getCompareMonthly({ accountIds: ids }).then((data) => alive && setRes({ key, data })).catch(() => alive && setRes({ key, error: true }));
-    return () => { alive = false; };
-  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  const m = res?.key === key ? res.data : null;
+  const monthlyRes = useSavedFirst(`monthly:${key}`, () => getCompareMonthly({ accountIds: ids }));
+  const res = monthlyRes.data || monthlyRes.error ? { key, data: monthlyRes.data, error: monthlyRes.error } : null;
+  const m = res?.data || null;
   // Different sizes make raw kWh meaningless for 'did they drift apart', so use kWh per kWp whenever every plant has a size.
   const capOf = (name) => Number(accounts.find((a) => a.name === name)?.dcCapacityKwp) || 0;
   const perKwp = !!m?.plants?.length && m.plants.every((p) => capOf(p.name) > 0);

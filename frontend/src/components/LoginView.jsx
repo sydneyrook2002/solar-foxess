@@ -6,6 +6,7 @@ import { useTheme } from '../theme';
 const NO_KEY_HINT = 'No active FoxESS API key';
 const USER_KEY = 'solar.login.username';
 const readSavedUser = () => { try { return localStorage.getItem(USER_KEY) || ''; } catch { return ''; } };
+export const rememberedLogin = () => !!readSavedUser();
 
 export default function LoginView({ onSuccess }) {
   const { isLight, toggle } = useTheme();

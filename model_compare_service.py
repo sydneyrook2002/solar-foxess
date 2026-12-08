@@ -6,11 +6,14 @@ the two pages cannot disagree. The shade hours come from the same check as the p
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 from datetime import date, datetime, timedelta
 from typing import Any
 
 from accounts_store import get_account_or_404
-from cache import run_in_pool
+from cache import held_answer, past_result, run_in_pool, settings_mark
 from history_service import history_range
 from orientation_service import orientation_check_data
 from overview_service import overview_any_age
@@ -58,21 +61,31 @@ def _sunlight_days(account_id: str, first: date, last: date) -> dict[str, tuple[
     return {d: (sum(sky) / len(sky), kw) for d, (sky, kw) in out.items() if sky}
 
 
-def _clear_days(account_id: str, acc: Any, sn: str, day: date, held: dict[str, Any]) -> list[tuple[str, list[Any]]]:
+def _clear_days(account_id: str, acc: Any, sn: str, day: date, sunlight: dict[str, Any]) -> list[tuple[str, list[Any]]]:
     """The plant's own clear days before `day`, each as half_hours gives it: the satellite saw a clear sky and the plant's readings
     showed no passing cloud either. The last fortnight, or the last month if that has none."""
+    roof = f"{acc.dc_capacity_kwp}:{json.dumps(acc.site_meta, sort_keys=True)}"  # new settings, new model figures
+    mark = hashlib.md5(roof.encode()).hexdigest()[:8]
+
+    def one(d: date) -> list[Any]:
+        iso = d.isoformat()
+        if iso not in sunlight:  # a week at a time, and only when some day in it has not been worked out
+            sunlight.update(_sunlight_days(account_id, d, min(d + timedelta(days=6), day - timedelta(days=1))))
+        got = sunlight.get(iso)
+        if not got:
+            raise LookupError(iso)  # no sunlight figure: try again next time rather than keep a blank
+        clear = got[0] <= CLEAR_SKY_PCT and not cloud_hours(acc, sn, d)
+        return half_hours(_readings(acc, sn, d), got[1]) if clear else []
+
     for back in CLEAR_LOOK_BACK:
-        first = day - timedelta(days=back)
-        wanted = [first + timedelta(days=i) for i in range(back)]
-        missing = [d for d in wanted if d.isoformat() not in held]
-        if missing:
-            sunlight = _sunlight_days(account_id, missing[0], missing[-1])
-            for d in missing:
-                iso = d.isoformat()
-                got = sunlight.get(iso)
-                clear = got and got[0] <= CLEAR_SKY_PCT and not cloud_hours(acc, sn, d)
-                held[iso] = half_hours(_readings(acc, sn, d), got[1]) if clear else []
-        found = [(d.isoformat(), held[d.isoformat()]) for d in wanted if held[d.isoformat()]]
+        found = []
+        for d in (day - timedelta(days=back - i) for i in range(back)):
+            try:
+                halves = past_result(f"clear-day:{account_id}:{mark}:{d.isoformat()}", d, lambda: one(d))
+            except LookupError:
+                continue
+            if halves:
+                found.append((d.isoformat(), halves))
         if found:
             return found
     return []
@@ -91,7 +104,7 @@ def _one_plant(account_id: str, days: list[date]) -> dict[str, Any]:
     windows = shape.get("lowWindows") or []
     now = datetime.now(SOLAR_TIMEZONE)
     rows: list[dict[str, Any]] = []
-    clear_held: dict[str, Any] = {}
+    sunlight: dict[str, Any] = {}
     series: list[list[Any]] = []
     for day in days:
         iso = day.isoformat()
@@ -114,7 +127,7 @@ def _one_plant(account_id: str, days: list[date]) -> dict[str, Any]:
             clouds, clear = [], []
             try:
                 clouds = cloud_hours(acc, sn, day) if sn else []
-                clear = _clear_days(account_id, acc, sn, day, clear_held) if clouds else []
+                clear = _clear_days(account_id, acc, sn, day, sunlight) if clouds else []
             except Exception:
                 pass  # then that part stays unexplained
             row.update(split_day(readings, hourly, windows, row["expected"], float(row["made"]), until, clouds,
@@ -136,4 +149,9 @@ def model_compare_data(account_ids: list[str], start_date: str, end_date: str) -
     last = min(last, datetime.now(SOLAR_TIMEZONE).date())
     first = max(min(first, last), last - timedelta(days=MAX_DAYS - 1))
     days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
-    return {"startDate": first.isoformat(), "endDate": last.isoformat(), "plants": run_in_pool(lambda i: _one_plant(i, days), account_ids, 3)}
+
+    def work() -> dict[str, Any]:
+        return {"startDate": first.isoformat(), "endDate": last.isoformat(), "plants": run_in_pool(lambda i: _one_plant(i, days), account_ids, 3)}
+
+    mark = settings_mark([get_account_or_404(i) for i in account_ids])
+    return held_answer(("compare-model", tuple(account_ids), first.isoformat(), last.isoformat()), last, work, mark)

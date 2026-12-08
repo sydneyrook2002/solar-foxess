@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Droplets, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { addCleaningLog, deleteCleaningLog, getCleaningTracker } from '../api';
+import { getSnap, putSnap } from '../snapshot';
 import { buildPlantColorMap } from '../plantColors';
 import { toSolarDatetimeInput } from '../solarTime';
 import { useTheme } from '../theme';
@@ -60,14 +61,20 @@ export default function PanelCleaningTracker({
 
   useEffect(() => {
     if (!accountIds.length) return undefined;
-    let cancelled = false;
+    let cancelled = false; let done = false;
+    // The saved copy opens the page; after a wash is logged (reloadTick) only the new figures will do.
+    const saved = reloadTick > 0 ? Promise.resolve() : getSnap(`washes:${queryKey}`).then((s) => {
+      if (!cancelled && !done && s) setState({ key: queryKey, data: s.data });
+    });
     getCleaningTracker({ accountIds, referenceId, days: 45, refresh: reloadTick > 0 })
       .then((data) => {
+        done = true;
         if (!cancelled) setState({ key: queryKey, data });
+        putSnap(`washes:${queryKey}`, data);
       })
-      .catch(() => {
-        if (!cancelled) setState({ key: queryKey, error: true });
-      });
+      .catch(() => saved.then(() => {
+        if (!cancelled) setState((cur) => (cur?.key === queryKey && cur.data ? cur : { key: queryKey, error: true }));
+      }));
     return () => {
       cancelled = true;
     };

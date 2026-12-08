@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from accounts_store import get_account_or_404
-from cache import run_in_pool
+from cache import held_answer, past_result, run_in_pool, settings_mark
 from history_service import fault_history_raw, history_range, parse_faults
 from overview_service import overview_any_age
 from orientation_service import orientation_check_data
@@ -215,6 +215,12 @@ def _when_needed(acc: Any, sn: str, day: date) -> tuple[Any, Any]:
 
 def cloud_hours(acc: Any, sn: str, day: date) -> list[tuple[float, float]]:
     """(from, to) in clock hours of the day's stretches judged likely cloud."""
+    if day >= datetime.now(SOLAR_TIMEZONE).date():
+        return _cloud_hours(acc, sn, day)
+    return [(a, b) for a, b in past_result(f"cloud-hours:{sn}:{day.isoformat()}", day, lambda: _cloud_hours(acc, sn, day))]
+
+
+def _cloud_hours(acc: Any, sn: str, day: date) -> list[tuple[float, float]]:
     now = datetime.now(SOLAR_TIMEZONE)
     readings = _kw(acc, sn, day)
     if not readings:
@@ -246,6 +252,11 @@ def stops_data(account_ids: list[str], start_date: str, end_date: str) -> dict[s
     last = min(last, datetime.now(SOLAR_TIMEZONE).date())
     first = max(min(first, last), last - timedelta(days=MAX_DAYS - 1))
     days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+    mark = settings_mark([get_account_or_404(i) for i in account_ids])
+    return held_answer(("compare-stops", tuple(account_ids), first.isoformat(), last.isoformat()), last, lambda: _stops(account_ids, days, last), mark)
+
+
+def _stops(account_ids: list[str], days: list[date], last: date) -> dict[str, Any]:
     known = {a["id"]: a for a in overview_any_age().get("accounts", [])}
 
     def inverter(account_id: str) -> str | None:

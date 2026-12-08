@@ -2,6 +2,7 @@
 // Shown as bands on the chart and a short list under it.
 import { useEffect, useState } from 'react';
 import { getStops } from '../api';
+import { useSavedFirst } from '../useSavedFirst';
 
 const IST = 19_800_000;
 const hm = (ts) => new Date(ts + IST).toISOString().slice(11, 16);
@@ -10,16 +11,9 @@ const andList = (a) => (a.length < 2 ? a.join('') : `${a.slice(0, -1).join(', ')
 
 // null while loading, false when the check itself failed.
 export function useStops(ids, start, end, version) {
-  const [res, setRes] = useState({});
-  const key = JSON.stringify([ids, start, end]);
-  useEffect(() => {
-    let live = true;
-    getStops({ accountIds: ids, startDate: start, endDate: end })
-      .then((data) => { if (live) setRes({ key, plants: data.plants }); })
-      .catch(() => { if (live) setRes((cur) => (cur.key === key && cur.plants ? cur : { key, plants: false })); });
-    return () => { live = false; };
-  }, [key, version]); // eslint-disable-line react-hooks/exhaustive-deps
-  return res.key === key ? res.plants : null;
+  const { data, error } = useSavedFirst(`stops:${JSON.stringify([ids, start, end])}`,
+    () => getStops({ accountIds: ids, startDate: start, endDate: end }), version);
+  return error ? false : data?.plants ?? null;
 }
 
 // One entry for the same thing happening to several plants at about the same time.

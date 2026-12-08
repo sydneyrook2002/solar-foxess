@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowLeftRight, Check, Download, Plus, TriangleAlert, Users } from 'lucide-react';
 import { getDeviceFaults, getDiagnostics, getExportUrl, postWeatherContribution } from '../api';
+import { getSnap, putSnap } from '../snapshot';
 import { cutNear } from '../compareFacts';
 import { contributeWeather } from '../weatherContribute';
 import { isDaylightIST, toSolarDatetimeInput } from '../solarTime';
@@ -46,6 +47,7 @@ function useDiagnostics({ ids, reference, from, to, guide, active, version }) {
       .then((diag) => {
         if (!alive) return;
         setRes({ key, baseKey, diag });
+        putSnap(`diag:${baseKey}`, diag);
         // The server's sunlight provider refused it: ask from this browser, hand the answer over, and read the comparison again once.
         const sites = Object.values(diag?.plants || {}).map((p) => ({ ...(p.siteMeta || {}), dcCapacityKwp: p.dcCapacityKwp }))
           .filter((m) => Number.isFinite(Number(m.latitude)) && Number.isFinite(Number(m.longitude)) && Number(m.dcCapacityKwp) > 0);
@@ -59,6 +61,8 @@ function useDiagnostics({ ids, reference, from, to, guide, active, version }) {
         if (!alive) return;
         if (attempt < 2) { attempt += 1; timer = setTimeout(run, 3000 * attempt); } else setRes((cur) => ({ key, baseKey, diag: cur.baseKey === baseKey ? cur.diag : null, error: err?.message || 'Comparison request failed.' }));
       });
+    // The last answer for these plants and days stands in while the new one is fetched.
+    getSnap(`diag:${baseKey}`).then((s) => { if (alive && s) setRes((cur) => (cur.baseKey === baseKey && cur.diag ? cur : { key: null, baseKey, diag: s.data })); });
     run();
     return () => { alive = false; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -193,7 +197,7 @@ function EventsCard({ diag, colorOf, logs }) {
 }
 
 export default function CompareDashboard({ accounts, active = true, dataVersion, onOpenSettings, onSelectAccount, selectedAccountId }) {
-  const [period, setPeriod] = useState('7');
+  const [period, setPeriod] = useState('today');
   const [custom, setCustom] = useState(null);
   const [selection, setSelection] = useState(null);
   const [technical, setTechnical] = useState(false);

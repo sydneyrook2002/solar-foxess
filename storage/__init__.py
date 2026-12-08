@@ -103,6 +103,7 @@ from storage.cache_store import (
     get_history_days,
     get_weather_cache,
     get_weather_cache_many,
+    drop_old_results,
     put_history_day,
     drop_history_day,
     put_weather_cache,

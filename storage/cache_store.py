@@ -49,6 +49,21 @@ def put_weather_cache(cache_key: str, payload: dict[str, Any]) -> None:
 
 
 # ---- Finished days of inverter readings, so each past day is fetched from FoxESS once and then read from here ----
+def drop_old_results(before: int) -> None:
+    """Worked-out results (not readings or sunlight) older than `before` are only dead weight: they are cheap to make again."""
+    try:
+        init_storage()
+        mode = _engine_mode()
+        ph = _placeholder(mode)
+        with closing(_connect()) as conn:
+            conn.cursor().execute(f"DELETE FROM weather_cache WHERE (cache_key LIKE {ph} OR cache_key LIKE {ph}) AND fetched_at < {ph}",
+                                  ("answer:%", "day:%", before))
+            if mode == "sqlite":
+                conn.commit()
+    except Exception:
+        pass
+
+
 def _pack_series(series: dict[str, Any]) -> str:
     import base64
     import zlib

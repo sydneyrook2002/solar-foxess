@@ -2,6 +2,7 @@
 import { Fragment, useEffect, useState } from 'react';
 import { Activity, CalendarDays, ChevronDown, Scale, SearchCheck, Sun } from 'lucide-react';
 import { getCompareModel } from '../api';
+import { savedTime, useSavedFirst } from '../useSavedFirst';
 import { lookTimes, spanOf } from '../shadeWords';
 import { StopList, groupStops, stopSeries } from './Stops';
 import { Card, Chart, Empty, Retry, Skeleton, axisTheme, zoom } from './PlantDashboard';
@@ -21,18 +22,10 @@ export function totals(plant, only) {
 }
 
 export function useModelCompare(ids, start, end, version) {
-  const [res, setRes] = useState({});
   const [tick, setTick] = useState(0);
-  const key = JSON.stringify([ids, start, end]);
-  useEffect(() => {
-    let live = true;
-    getCompareModel({ accountIds: ids, startDate: start, endDate: end })
-      .then((data) => { if (live) setRes({ key, data }); })
-      .catch(() => { if (live) setRes((cur) => (cur.key === key && cur.data ? cur : { key, error: true })); });
-    return () => { live = false; };
-  }, [key, version, tick]); // eslint-disable-line react-hooks/exhaustive-deps
-  const mine = res.key === key;
-  return { data: mine ? res.data : null, error: mine && res.error, reload: () => { setRes({}); setTick((n) => n + 1); } };
+  const res = useSavedFirst(`model:${JSON.stringify([ids, start, end])}`,
+    () => getCompareModel({ accountIds: ids, startDate: start, endDate: end }), `${version}:${tick}`);
+  return { ...res, data: res.data || null, reload: () => setTick((n) => n + 1) };
 }
 
 function reading(plant, t) {
@@ -202,7 +195,7 @@ function PowerCard({ plants, colorOf, pair, stops, manyDays }) {
 }
 
 export default function CompareModel({ stops, ids, start, end, version, colorOf, preferred, onOpenPlant }) {
-  const { data, error, reload } = useModelCompare(ids, start, end, version);
+  const { data, error, reload, savedAt, failed } = useModelCompare(ids, start, end, version);
   const [picked, setPair] = useState(null);
   if (error) return <Card title="Comparison" icon={Scale} span="2"><Retry what="comparison" onRetry={reload} /></Card>;
   if (!data) return <><Card span="2"><Skeleton h={34} /><Skeleton h={260} /></Card><Card span="2"><Skeleton h={34} /><Skeleton h={190} /></Card></>;
@@ -215,6 +208,7 @@ export default function CompareModel({ stops, ids, start, end, version, colorOf,
   const pair = known(picked) ? picked : [first?.id, worst?.id];
   return (
     <>
+      {savedAt && <p className="pd-saved" role="status" style={{ gridColumn: '1 / -1' }}>Saved comparison from {savedTime(savedAt)}. {failed ? 'It could not be updated.' : 'Updating now.'}</p>}
       <ExpectedCard plants={plants} when={when} colorOf={colorOf} onOpenPlant={onOpenPlant} />
       <MissingCard plants={plants} when={when} colorOf={colorOf} />
       <HeadToHead plants={plants} when={when} a={pair[0]} b={pair[1]} setPair={setPair} />

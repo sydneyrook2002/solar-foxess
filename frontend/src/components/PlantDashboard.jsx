@@ -8,6 +8,7 @@ import {
 import { getCompareModel,
   addCleaningLog, deleteCleaningLog, getAccountWeather, getDayForecast, getOrientationCheck, getCleaningTracker, getSunlightCheck, getClearBenchmark, getDeviceFaults, getDeviceHistory, getDeviceReport, postWeatherContribution,
 } from '../api';
+import { savedTime, useSavedFirst } from '../useSavedFirst';
 import { resolveWeatherWithFallback } from '../openMeteoFallback';
 import { contributeWeather } from '../weatherContribute';
 import RoofSunView from './RoofSunView';
@@ -84,6 +85,11 @@ function washSummary(series, lastWash, date) {
 
 const NO_EXTRA = { cleaning: null, series: [], logs: [], allLogs: [], soil: {}, faults: [], extraFailed: [] };
 
+// The roof-angle and shade check, shared by several cards. New roof details mean a new check.
+function useOrientation(account, wanted = true) {
+  return useSavedFirst(wanted ? `orient:${account.id}:${JSON.stringify([account.siteMeta, account.dcCapacityKwp])}` : null, () => getOrientationCheck(account.id));
+}
+
 function useDashboard(account, device, date, peerIds) {
   const [core, setCore] = useState({ date: null });
   const [extra, setExtra] = useState({ key: null });
@@ -126,8 +132,8 @@ function useDashboard(account, device, date, peerIds) {
       if (willRetry) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
       const ok = (r) => (r.status === 'fulfilled' ? r.value : null);
       const raw = { hist: ok(hist), wx: ok(wx), wxPrev: ok(wxPrev) };
-      // While a retry is coming, keep showing the saved copy instead of an error.
-      if (willRetry && cachedShown) return;
+      // Keep showing the saved copy instead of an error while a retry is coming, and when the readings cannot be had at all.
+      if (cachedShown && (willRetry || !raw.hist)) return;
       fresh = true;
       build(raw, failed, null);
       if (!failed.length) putSnap(snapKey, raw);
@@ -208,7 +214,7 @@ function useDashboard(account, device, date, peerIds) {
       const willRetry = extraFailed.length && attempt < 2;
       if (willRetry) { attempt += 1; clearTimeout(retryTimer); retryTimer = setTimeout(load, 3000 * attempt); }
       const ok = (r) => (r.status === 'fulfilled' ? r.value : null);
-      if (willRetry && cachedShown) return;
+      if (cachedShown && extraFailed.length) return;
       fresh = true;
       const faultList = ok(faults)?.events || [];
       build(ok(clean), faultList, extraFailed, null, null);
@@ -422,22 +428,11 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
   const isToday = date === todayStr();
   const clockNow = useNow();
   // The plant's own hour-by-hour pattern against the sunlight model, learned from its finished days (the server keeps it for an hour).
-  const [shape, setShape] = useState(null);
-  useEffect(() => {
-    if (!isToday) return undefined;
-    let live = true;
-    getOrientationCheck(account.id).then((r) => { if (live) setShape(r?.hourProfile || null); }).catch(() => {});
-    return () => { live = false; };
-  }, [account.id, isToday]);
+  const shape = useOrientation(account, isToday).data?.hourProfile || null;
   // Where this plant is likely to finish, from its own recent days; asked again when a new reading arrives.
-  const [likely, setLikely] = useState(null);
   const newest = account.devices?.[0]?.lastUpdateTime;
-  useEffect(() => {
-    if (!isToday) return undefined;
-    let live = true;
-    getDayForecast(account.id).then((r) => { if (live) setLikely({ ...r, id: account.id }); }).catch(() => {});
-    return () => { live = false; };
-  }, [account.id, isToday, newest]);
+  const forecast = useSavedFirst(isToday ? `forecast:${account.id}:${todayStr()}` : null, () => getDayForecast(account.id), newest).data;
+  const likely = forecast ? { ...forecast, id: account.id } : null;
   const w = data.weather;
   const past1 = isToday ? null : pastDayTotal(data, date);
   const energy = isToday ? num(t.todayGeneration) : past1.kwh;
@@ -446,7 +441,8 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
   const first = day[0]?.timestamp;
   const last = day.at(-1)?.timestamp;
   // The inverter going idle at dusk is not 'offline', but the day is over: stop saying 'now' and 'on track'.
-  const readAt = account.staleReading ? String(account.staleReading.readAt).slice(11, 16) : null; // FoxESS is not answering
+  const readDay = account.staleReading ? String(account.staleReading.readAt).slice(0, 10) : null; // these readings are not live
+  const readAt = account.staleReading ? `${readDay !== todayStr() ? `${readDay.slice(8)}/${readDay.slice(5, 7)} ` : ''}${String(account.staleReading.readAt).slice(11, 16)}` : null;
   const live = isToday && !readAt && (num(t.generationPower) ?? 0) > 0.02;
   const pastSunset = sunset != null && Date.now() > sunset;
   const nearSunset = sunset != null && sunset - Date.now() < 30 * 60_000;
@@ -513,7 +509,7 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
         {wifi && <span className="pd-wifi" data-tone={!online || wifi.signalDbm < -75 ? 'watch' : undefined}><Wifi size={13} strokeWidth={1.8} aria-hidden="true" />Wi-Fi: <b>{wifi.name || 'name not known'}</b>{!online ? ` · offline now${wifi.name ? '' : ', the name shows once it reconnects'}` : wifi.signalDbm != null ? ` · signal ${signalText(wifi.signalDbm)}` : ''}</span>}
       </p>}
       <div className="pd-hero-notes">
-        {isToday && readAt && <p className="pd-proj" data-tone="watch">Can't reach {account.staleReading.source === 'server' ? 'the app server' : 'FoxESS'} right now. These are the readings from <b>{readAt}</b>; they will update when it answers.</p>}
+        {isToday && readAt && <p className="pd-proj" data-tone="watch">{account.staleReading.source === 'saved' ? 'Getting the latest readings. ' : `Can't reach ${account.staleReading.source === 'server' ? 'the app server' : 'FoxESS'} right now. `}These are the readings from <b>{readAt}</b>{account.staleReading.source === 'saved' ? '.' : '; they will update when it answers.'}</p>}
         {isToday && silent && <p className="pd-proj" data-tone="watch">{silent}</p>}
         {projected && (leftKwh >= 1
           ? <p className="pd-proj">A healthy plant of this size should make about <b>{f(healthyDay, 0)} kWh</b> today, going by the sunlight</p>
@@ -927,12 +923,8 @@ const compassName = (deg) => `${COMPASS_POINTS[Math.round((((deg % 360) + 360) %
 // Would a different direction or tilt give more over a year here? A design estimate from the sunlight model for the roof angle entered
 // in Settings (the plant's own few winter weeks cannot say what suits a whole year), kept apart from the data check above.
 function RotationCard({ account }) {
-  const [res, setRes] = useState(null);
-  useEffect(() => {
-    let live = true;
-    getOrientationCheck(account.id).then((r) => { if (live) setRes(r); }).catch(() => { if (live) setRes({}); });
-    return () => { live = false; };
-  }, [account.id]);
+  const orientation = useOrientation(account);
+  const res = orientation.error ? {} : orientation.data;
   const r = res?.rotation;
   if (!res) return <Card title="Best roof direction" span="2" icon={Compass} subtitle="Would a different direction give more over a year?"><Skeleton h={80} /></Card>;
   if (!r) return <Card title="Best roof direction" span="2" icon={Compass} subtitle="Would a different direction give more over a year?"><p className="pd-foot">Enter the roof direction and tilt in Settings to see whether another direction would give more.</p></Card>;
@@ -986,17 +978,10 @@ const shortDay = (iso) => new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-IN
 // Expected is the solar model for this roof; the difference is split into what can be accounted for (stops, daily shade, cloud) and what
 // cannot. Only a large unaccounted part on several days points at the panels. Days before the last wash say nothing about them.
 function PanelsCard({ data, account, date }) {
-  const [res, setRes] = useState({});
-  const key = `${account.id}|${date}`;
-  useEffect(() => {
-    let live = true;
-    const start = new Date(Date.parse(`${date}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
-    getCompareModel({ accountIds: [account.id], startDate: start, endDate: date })
-      .then((got) => { if (live) setRes({ key, days: got.plants?.[0]?.days || [] }); })
-      .catch(() => { if (live) setRes({ key, failed: true }); });
-    return () => { live = false; };
-  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  const mine = res.key === key ? res : {};
+  const start = new Date(Date.parse(`${date}T00:00:00Z`) - 6 * 86_400_000).toISOString().slice(0, 10);
+  const got = useSavedFirst(`model:${JSON.stringify([[account.id], start, date])}`,
+    () => getCompareModel({ accountIds: [account.id], startDate: start, endDate: date }));
+  const mine = { days: got.data ? got.data.plants?.[0]?.days || [] : undefined, failed: got.error };
   const day = mine.days?.find((d) => d.date === date);
   // Whether the inverter passes the panels' power on as AC, from the day's own readings.
   const conv = useMemo(() => {
@@ -1291,17 +1276,10 @@ function PartsCard({ weather, loading, isToday = true }) {
 /* --------------------------------------------------------------- energy */
 function EnergyCard({ account, device, date, dayKwh = null }) {
   const [dim, setDim] = useState('day');
-  const [res, setRes] = useState(null);
   const [y, m, d] = date.split('-').map(Number);
-  const key = `${account.id}|${dim}|${date}`;
   const dipped = stopNote(useDayStops(solarDateWindow(date).begin).groups);
-  useEffect(() => {
-    let alive = true;
-    getDeviceReport(account.id, device.deviceSN, dim, { year: y, month: m, day: d })
-      .then((r) => alive && setRes({ key, r })).catch(() => alive && setRes({ key, r: null }));
-    return () => { alive = false; };
-  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  const r = res?.key === key ? res.r : undefined;
+  const report = useSavedFirst(`report:${account.id}|${dim}|${date}`, () => getDeviceReport(account.id, device.deviceSN, dim, { year: y, month: m, day: d }));
+  const r = report.error ? null : report.data;
   const raw = r?.data?.find((s) => s.variable === 'generation')?.values;
   const [cy, cm, cd, ch] = toSolarDatetimeInput(new Date()).split(/[-T:]/).map(Number);
   const slots = !Array.isArray(raw) ? 0 : dim === 'day' && cy === r.year && cm === r.month && cd === r.day ? ch + 1 : dim === 'month' && cy === r.year && cm === r.month ? cd : dim === 'year' && cy === r.year ? cm : raw.length;
@@ -1624,12 +1602,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
   const dayBefore = (n) => new Date(Date.parse(`${date}T00:00:00Z`) - n * DAY).toISOString().slice(0, 10);
   const stops = useStops([account.id], dayBefore(3), date, isToday ? data.rows?.at(-1)?.timestamp || 0 : 0);
   // The plant against ITS OWN roof's sunlight model, hour by hour (the server keeps it for an hour).
-  const [orient, setOrient] = useState(null);
-  useEffect(() => {
-    let live = true;
-    getOrientationCheck(account.id).then((r) => { if (live) setOrient(r); }).catch(() => {});
-    return () => { live = false; };
-  }, [account.id]);
+  const orient = useOrientation(account).data || null;
   const insights = useMemo(() => (data.ready && data.extraReady ? buildInsights({ account, flow, device, profile, diagnosis, isToday: inProgress, date, lean, orient, ...data }) : null), [inProgress, data, account, flow, profile, diagnosis, isToday, lean, orient]);
   // A silent inverter cannot be 'running well'.
   const v = silent ? { tone: 'watch', text: device?.status != null && device.status !== 1 ? 'Offline' : 'No readings' } : insights ? verdict(insights, diagnosis) : null;
@@ -1665,7 +1638,7 @@ export default function PlantDashboard({ account, onOpenCompare, onOpenSettings,
       {data.ready && account.siteMeta?.latitude != null && !data.weather?.available && (
         <p className="pd-banner" role="status"><TriangleAlert size={15} aria-hidden="true" /> {/429|limit|exceed/i.test(String(data.weather?.error || '')) ? "Open-Meteo's free request limit has been reached (this is the sunlight service, not your inverter or FoxESS). It resets about 05:30 IST." : data.weather?.error ? 'Open-Meteo could not be reached (a network or service problem on its side, not your inverter or FoxESS).' : 'Sunlight data has not arrived yet.'} Until it returns, expected output, performance ratio and the clean-panel baseline cannot be worked out. Your real readings are unaffected. <button onClick={data.reload}>Try again</button></p>
       )}
-      {data.savedAt && <p className="pd-saved" role="status">Showing what you saw at {new Date(data.savedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}. Updating now.</p>}
+      {data.savedAt && <p className="pd-saved" role="status">Showing what you saw at {savedTime(data.savedAt)}. {account.staleReading?.source === 'server' ? 'It could not be updated.' : 'Updating now.'}</p>}
       {data.ready && data.weather?.stale && (
         <p className="pd-banner" role="status"><TriangleAlert size={15} aria-hidden="true" /> Sunlight data is old{data.weather.asOf ? ` (last received ${new Date(data.weather.asOf * 1000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} IST)` : ''}, because Open-Meteo is not answering right now. Expected output and the cards that depend on sunlight are dimmed and may be out of date. Your real readings are live. <button onClick={data.reload}>Try again</button></p>
       )}

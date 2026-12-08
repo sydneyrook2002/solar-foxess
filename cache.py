@@ -10,11 +10,14 @@ Nothing here knows about routes or payloads.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from datetime import datetime
 from threading import Lock, Thread
 from typing import Any
 
@@ -23,7 +26,8 @@ from fastapi import HTTPException
 from accounts_store import invalidate_accounts_cache
 from config import CACHE_TTL_SECONDS
 from foxess_gateway import _REASON
-from storage import DB_STATS, get_weather_cache, put_weather_cache, workspace_id
+from solar_model.timeutil import SOLAR_TIMEZONE
+from storage import DB_STATS, drop_old_results, get_weather_cache, list_cleaning_logs, put_weather_cache, workspace_id
 from sun import is_daytime
 from usage import note_saved, record_db_work
 
@@ -38,6 +42,9 @@ def touch_activity(ws: str) -> None:
 
 _cache: OrderedDict[tuple[str, str], tuple[float, Any]] = OrderedDict()
 _cache_lock = Lock()
+# Six plants need a few hundred entries (readings, weather by day, plant details). Too few, and today's readings are pushed out and
+# asked of FoxESS again on every pass.
+MAX_ENTRIES = 2000
 _overview_locks = tuple(Lock() for _ in range(16))
 
 
@@ -57,17 +64,18 @@ def get_cached(key: str, force_refresh: bool = False, ttl: int = CACHE_TTL_SECON
         return entry[1]
 
 
-def set_cached(key: str, data: Any) -> Any:
+def set_cached(key: str, data: Any, age: float = 0) -> Any:
     scoped_key = (workspace_id.get(), key)
     with _cache_lock:
-        _cache[scoped_key] = (time.monotonic(), data)
+        _cache[scoped_key] = (time.monotonic() - age, data)
         _cache.move_to_end(scoped_key)
-        while len(_cache) > 128:
+        while len(_cache) > MAX_ENTRIES:
             _cache.popitem(last=False)
     return data
 
 
 _swr_inflight: set[tuple[Any, str]] = set()
+NEVER_WARM = 10**9   # for answers that are only worth working out when somebody asks
 # Everything asked for recently, so a background warmer can keep it fresh and the next visitor never waits on FoxESS or Open-Meteo.
 _swr_registry: dict[tuple[Any, str], dict[str, Any]] = {}
 
@@ -114,6 +122,59 @@ def swr(key: str, fresh: int, stale: int, compute, *, force: bool = False, cache
     return result
 
 
+def settings_mark(accounts: list[Any]) -> str:
+    """Changes when a plant's size, roof or wash log does."""
+    facts = [(a.id, a.dc_capacity_kwp, a.site_meta) for a in accounts] + [list_cleaning_logs()]
+    return hashlib.md5(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()[:10]
+
+
+_tidied: list[Any] = [None]   # the day old results were last cleared out
+
+
+def _keep(key: str, value: Any) -> None:
+    today = datetime.now(SOLAR_TIMEZONE).date()
+    if _tidied[0] != today:
+        _tidied[0] = today
+        drop_old_results(int(time.time()) - 14 * 86_400)
+    put_weather_cache(key, value)
+
+
+def held_answer(parts: tuple, last_day, work, settings: str):
+    """An answer about whole days, kept in memory and in the database, so it appears at once even on a restarted server and is renewed
+    behind the screen. One that includes today is renewed after four minutes; one about finished days after an hour. `settings` is a
+    mark of the plant details it was worked out with: new details, new answer."""
+    over = last_day < datetime.now(SOLAR_TIMEZONE).date()
+    fresh, stale = (3600, 21600) if over else (240, 900)
+    key = repr((*parts, settings))
+    stored_key = f"answer:{workspace_id.get()}:{key}"   # the table is shared, the answer is not
+
+    def compute():
+        result = work()
+        _keep(stored_key, result)
+        return result
+
+    if peek_cached(key) is None:
+        stored = get_weather_cache(stored_key)
+        if stored is not None and time.time() - stored[1] < stale:
+            set_cached(key, stored[0], age=time.time() - stored[1])
+    return swr(key, fresh, stale, compute, warm=NEVER_WARM)
+
+
+def past_result(key: str, day, work):
+    """Something worked out from one finished day, so it is worked out once: kept in memory and in the database. Readings can still
+    arrive late in the first week, so those are redone after six hours; older ones after a week."""
+    good_for = 7 * 86_400 if (datetime.now(SOLAR_TIMEZONE).date() - day).days > 7 else 6 * 3600
+    held = get_cached(key, ttl=min(good_for, 43200))
+    if held is not None:
+        return held
+    stored = get_weather_cache(f"day:{key}")
+    if stored is not None and time.time() - stored[1] < good_for:
+        return set_cached(key, stored[0]["v"])
+    value = work()
+    _keep(f"day:{key}", {"v": value})
+    return set_cached(key, value)
+
+
 def warm_once() -> None:
     now = time.monotonic()
     night = not is_daytime()  # nothing changes overnight, so keep quiet and spare the free API limits
@@ -125,6 +186,8 @@ def warm_once() -> None:
             entry = _cache.get(scoped_key)
             busy = scoped_key in _swr_inflight
         age = now - entry[0] if entry else None
+        if e["warm"] >= NEVER_WARM:
+            continue
         # Nobody is looking: spend no FoxESS or Open-Meteo calls at all.
         if now - _workspace_activity.get(e["ws"], -1e9) > WARM_WHILE_ACTIVE_SECONDS:
             continue

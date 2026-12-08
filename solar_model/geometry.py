@@ -7,6 +7,8 @@ middle of the hour: label 11 means 10:00 to 11:00 and the middle is 10.5.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import math
 from datetime import date
 
@@ -27,6 +29,7 @@ def _declination_and_eot(day: date) -> tuple[float, float]:
     return decl, eot
 
 
+@lru_cache(maxsize=60000)  # asked for the same moments over and over: every roof angle, every screen
 def sun_position(lat: float, lon: float, day: date, clock_hour_ist: float) -> tuple[float, float]:
     """(cosine of the zenith angle, sun azimuth in compass degrees: 0 north, 90 east, 180 south) at a local (IST) clock time."""
     decl, eot = _declination_and_eot(day)

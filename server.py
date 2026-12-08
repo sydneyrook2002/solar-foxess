@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from analytics import SOLAR_TIMEZONE
 from foxess_gateway import _REASON as _REASON_VAR
-from storage import DB_STATS, OWNER_WORKSPACE, load_project_env, workspace_id
+from storage import DB_STATS, OWNER_WORKSPACE, init_storage, load_project_env, workspace_id
 
 load_project_env()  # before the modules below read the environment
 
@@ -140,14 +140,27 @@ def _start_warmer() -> None:
     # On Render (it sets RENDER) or when asked for with SOLAR_WARMER=1; never inside tests, which start the app with a cleared environment.
     if os.environ.get("SOLAR_WARMER") == "1" or (os.environ.get("RENDER") and os.environ.get("SOLAR_WARMER") != "0"):
         Thread(target=_warmer_loop, daemon=True, name="cache-warmer").start()
+        # Copy the database down as the server starts, not when the first visitor is waiting for it.
+        Thread(target=init_storage, daemon=True, name="storage-start").start()
     # Calls are counted in memory and saved once a minute, everywhere the server runs: otherwise a restart loses them.
     Thread(target=_usage_flush_loop, daemon=True, name="usage-flush").start()
+
+
+class _HashedFiles(StaticFiles):
+    """Built files carry a hash of their content in the name, so a browser may keep each one for good."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
 if FRONTEND_DIST_DIR.is_dir():
     assets_dir = FRONTEND_DIST_DIR / "assets"
     if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+        app.mount("/assets", _HashedFiles(directory=str(assets_dir)), name="assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def serve_spa(full_path: str) -> FileResponse:
