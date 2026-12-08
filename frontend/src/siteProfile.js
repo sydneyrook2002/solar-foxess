@@ -94,12 +94,6 @@ export function siteProfile(account, device) {
     const centroid = (c) => { const s = c.reduce((a, x) => a + x.v, 0); return s ? c.reduce((a, x) => a + x.ts * x.v, 0) / s : null; };
     return { relativePct: (mine.sum / best.sum) * 100, centroidTs: centroid(mine.curve), idealCentroidTs: centroid(best.curve), curve: mine.curve };
   };
-  p.annualOrientationPct = (() => {
-    if (!hasLoc || !hasAim) return null;
-    const y = new Date(Date.now() + IST).getUTCFullYear();
-    const v = [`${y}-03-21`, `${y}-06-21`, `${y}-09-21`, `${y}-12-21`].map((d) => p.orientation(d)?.relativePct).filter(Boolean);
-    return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
-  })();
   return p;
 }
 

@@ -245,9 +245,10 @@ class FoxESSClient:
         """Query historical telemetry between begin_ms and end_ms (epoch ms).
 
         FoxESS Cloud limits each history/query request to 24 hours, so longer
-        windows are chunked into <=24h requests and merged per variable.
+        windows are chunked into <=24h requests and merged per variable. A whole
+        solar day goes as one request (checked against FoxESS on 8 Dec 2026).
         """
-        max_window_ms = 23 * 3600 * 1000
+        max_window_ms = 24 * 3600 * 1000
         if end_ms - begin_ms <= max_window_ms:
             body = {
                 "sn": sn,

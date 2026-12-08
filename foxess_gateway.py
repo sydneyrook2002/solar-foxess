@@ -22,6 +22,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from call_log import asked_for, came_empty
 from foxess_client import (
     FoxESSClient,
     FoxESSError,
@@ -32,7 +33,7 @@ from foxess_client import (
     foxess_purpose,
 )
 
-__all__ = ["foxess", "foxess_for_key", "foxess_purpose", "foxess_reason", "current_reason", "add_call_listener", "recent_calls", "FoxESSError"]
+__all__ = ["foxess", "foxess_for_key", "foxess_purpose", "foxess_reason", "foxess_note", "current_reason", "add_call_listener", "recent_calls", "FoxESSError"]
 
 _log = logging.getLogger("foxess")
 if not _log.handlers:  # uvicorn only shows its own loggers; give this one a line per call in the console and in Render's logs
@@ -53,6 +54,19 @@ def foxess_reason(name: str):
         yield
     finally:
         _REASON.reset(token)
+
+
+_NOTE: contextvars.ContextVar[str] = contextvars.ContextVar("foxess_note", default="")
+
+
+@contextlib.contextmanager
+def foxess_note(text: str):
+    """Why a call is being made again, when the caller knows ("late": readings may have reached FoxESS since)."""
+    token = _NOTE.set(text)
+    try:
+        yield
+    finally:
+        _NOTE.reset(token)
 
 
 def current_reason() -> str:
@@ -82,8 +96,11 @@ def _observe(op: str, plant: str, fn: Callable[..., Any], *args: Any, **kwargs: 
     ok, error = True, None
     tally = [0]
     token = REQUEST_TALLY.set(tally)
+    empty = False
     try:
-        return fn(*args, **kwargs)
+        result = fn(*args, **kwargs)
+        empty = came_empty(op, result)
+        return result
     except Exception as exc:  # noqa: BLE001 - recorded, then raised again unchanged
         ok, error = False, f"{type(exc).__name__}: {exc}"[:200]
         raise
@@ -95,7 +112,9 @@ def _observe(op: str, plant: str, fn: Callable[..., Any], *args: Any, **kwargs: 
             "requests": requests_sent,
             "op": op, "plant": plant, "purpose": purpose, "reason": reason, "ok": ok, "error": error, "skipped": False,
             "ms": int((time.perf_counter() - started) * 1000), "at": time.time(),
+            "empty": empty, "note": _NOTE.get(),
         }
+        event["sn"], event["period"], event["vars"] = asked_for(op, args, kwargs)
         _emit(event)
 
 

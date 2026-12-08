@@ -16,12 +16,17 @@ from analytics import SOLAR_TIMEZONE
 from foxess_client import drain_pending_calls
 from foxess_gateway import add_call_listener, current_reason, recent_calls
 from storage import add_foxess_usage, add_usage_log, get_foxess_usage, get_usage_log
+from storage.call_store import add_calls, drop_live_calls_before, get_calls
 from weather_http import drain_weather_calls
 
 # FoxESS calls and database work are added up in memory by (day, source, plant, reason, detail) and written once a minute.
 FOXESS_DAILY_LIMIT = 1440  # FoxESS allows this many calls per interface per API key per day
 _usage_pending: dict[tuple[str, str, str, str, str], dict[str, int]] = {}
 _usage_pending_lock = Lock()
+LIVE_CALL_DAYS = 14
+_calls_pending: list[dict[str, Any]] = []   # one row per FoxESS call, written with the counters
+_flush_lock = Lock()
+_pruned_on = ""
 
 
 def usage_add(key: tuple[str, str, str, str, str], *, n: int = 0, skipped: int = 0, queries: int = 0, ms: int = 0) -> None:
@@ -53,6 +58,12 @@ def record_foxess_event(event: dict[str, Any]) -> None:
         usage_add(key, skipped=1)
     else:
         sent = event.get("requests", 1)
+        if sent:
+            row = {"at": int(event["at"]), "day": day, "plant": str(event["plant"]), "op": event["op"], "reason": event["reason"],
+                   "past": int(event.get("purpose") == "past-day"), "ok": int(event.get("ok", True)), "empty": int(event.get("empty", False)),
+                   "requests": sent, "ms": event["ms"], **{k: event.get(k, "") for k in ("sn", "period", "vars", "note")}}
+            with _usage_pending_lock:
+                _calls_pending.append(row)
         usage_add(key, n=sent, ms=event["ms"])
         hour = datetime.fromtimestamp(event["at"], SOLAR_TIMEZONE).hour
         usage_add((day, "hour", event["plant"], f"{hour:02d}", "calls"), n=sent)  # shows that FoxESS is left alone once the day is done
@@ -69,7 +80,45 @@ def record_db_work(reason: str, stats: list[Any], total_ms: float) -> None:
     usage_add((day, "db", "", reason, "request"), n=1, queries=int(stats[0]), ms=int(total_ms))
 
 
+def flush_calls() -> None:
+    global _pruned_on
+    with _flush_lock:
+        with _usage_pending_lock:
+            calls = list(_calls_pending)
+            _calls_pending.clear()
+        add_calls(calls)
+        today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
+        if calls and _pruned_on != today:
+            drop_live_calls_before(int(time.time()) - LIVE_CALL_DAYS * 86_400)
+            _pruned_on = today
+
+
+def todays_calls(plants: set[str] | None) -> list[dict[str, Any]]:
+    """Today's calls (IST), newest first, only for the plants named."""
+    flush_calls()
+    rows = get_calls(datetime.now(SOLAR_TIMEZONE).date().isoformat())
+    return [{k: v for k, v in r.items() if k not in ("id", "sn", "vars")} for r in rows if plants is None or r["plant"] in plants]
+
+
+def waste_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """From today's calls: how many requests were wasted, per plant, and what was asked more than once."""
+    by_plant: dict[str, int] = {}
+    wasted: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for r in rows:  # newest first, so the first wasted row of a thing is its latest
+        if r["why"] == "wasted":
+            by_plant[r["plant"]] = by_plant.get(r["plant"], 0) + r["requests"]
+            wasted.setdefault((r["plant"], r["op"], r["period"]), {"plant": r["plant"], "op": r["op"], "period": r["period"],
+                                                                 "reason": r["reason"], "at": r["at"], "times": 0})
+    for r in rows:
+        item = wasted.get((r["plant"], r["op"], r["period"]))
+        if item and r["past"]:
+            item["times"] += 1
+    return {"wasted": sum(by_plant.values()), "byPlant": by_plant, "items": list(wasted.values()),
+            "since": rows[-1]["at"] if rows else None, "calls": len(rows)}
+
+
 def flush_usage() -> None:
+    flush_calls()
     rows: dict[tuple[str, str, str, str], int] = {}
     for ts, host, label in drain_weather_calls():
         day = datetime.fromtimestamp(ts, SOLAR_TIMEZONE).date().isoformat()
@@ -163,6 +212,7 @@ def build_report(days: int, plants: set[str] | None = None) -> dict[str, Any]:
     import local_first
 
     return {
+        "log": waste_summary(todays_calls(plants)),
         "sync": local_first.status(),
         "saved": {**saved, "byPlant": saved_by_plant},
         "byHour": by_hour,

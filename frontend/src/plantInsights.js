@@ -318,15 +318,13 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     if (Math.abs(sum / profile.kwp - 1) > 0.05) out.push({ key: 'cap2', tone: 'watch', rank: 3, cta: 'site', title: 'Panel size does not add up', body: `${profile.panels} × ${profile.watts} W is ${sum.toFixed(2)} kWp but the plant is set to ${profile.kwp} kWp.`, learn: { what: 'Yield per kWp and expected output both scale with the array size.', why: 'If the two numbers disagree, every percentage in the app is off by the same amount.', action: 'Correct the panel count, wattage or capacity in plant settings.' } });
   }
   if (profile?.dcAcRatio && profile.kwp && profile.acKw) {
-    const o = profile.orientation?.(date || new Date(Date.now() + 19_800_000).toISOString().slice(0, 10));
-    const yr = profile.annualOrientationPct;
     out.push({
       key: 'site', tone: 'info', rank: 7,
-      title: `${profile.panels ? `${profile.panels} panels` : `${profile.kwp} kWp`} on a ${profile.acKw} kW inverter${o ? `, ${pct(o.relativePct)} of an ideal angle ${isToday ? 'today' : 'on this day'}` : ''}`,
-      body: `The array is ${pct(profile.dcAcRatio * 100)} of the inverter's size${profile.dcAcRatio < 0.9 ? `, so it will almost never clip and has room for about ${(profile.acKw * 1.1 - profile.kwp).toFixed(1)} kWp more` : profile.dcAcRatio > 1.3 ? ', so it will clip on bright days' : ''}.${o && profile.facingLabel ? ` Facing ${profile.facingLabel} at ${Math.round(profile.tiltDeg)}° tilt collects ${pct(o.relativePct)} of what a south-facing panel at your latitude would ${isToday ? 'today' : 'on this day'}${yr ? ` and about ${pct(yr)} over a year` : ''}.` : ''}`,
+      title: `${profile.panels ? `${profile.panels} panels` : `${profile.kwp} kWp`} on a ${profile.acKw} kW inverter`,
+      body: `The array is ${pct(profile.dcAcRatio * 100)} of the inverter's size${profile.dcAcRatio < 0.9 ? `, so it will almost never clip and has room for about ${(profile.acKw * 1.1 - profile.kwp).toFixed(1)} kWp more` : profile.dcAcRatio > 1.3 ? ', so it will clip on bright days' : ''}.`,
       learn: {
-        what: 'These come from your plant settings and the sun\'s path over your location, not from readings.',
-        why: `${profile.tiltDeg != null && profile.tiltDeg < 15 ? 'With a flat tilt, direction matters little, so a north-east roof costs less than you might expect. ' : ''}A fixed panel collects most when it faces the equator at a tilt close to your latitude. How far yours is from that explains part of any gap to the model.`,
+        what: 'These come from your plant settings, not from readings.',
+        why: 'The size of the panels against the inverter says whether it can clip at midday, and whether there is room to add panels. Whether another roof direction would give more is in "Best roof direction".',
         action: 'Nothing to do. This is the context behind the numbers elsewhere on the page.',
       },
     });

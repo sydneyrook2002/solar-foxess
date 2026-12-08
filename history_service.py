@@ -20,7 +20,7 @@ from cache import get_cached, run_in_pool, set_cached, peek_cached
 from config import CACHE_TTL_SECONDS
 from diagnostics.variables import HISTORY_VARIABLES
 from solar_model.timeutil import parse_foxess_time
-from foxess_gateway import foxess, foxess_purpose
+from foxess_gateway import foxess, foxess_note, foxess_purpose
 from storage import StoredAccount, drop_history_day, get_history_day, get_history_days, put_history_day
 from sun import day_window_hours, is_daytime, solar_day_final, sun_phase
 from usage import note_saved
@@ -170,7 +170,7 @@ def _day_series(acc: StoredAccount, sn: str, day_iso: str, variables: list[str],
     else:
         ask = list(dict.fromkeys([*HISTORY_VARIABLES, *variables, *(peek_cached(live_key) or {})]))
     client = foxess(acc)
-    with fetch_purpose(finished):
+    with fetch_purpose(finished), foxess_note("late" if held else ""):
         res = client.get_history_data(sn=sn, variables=ask, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
     got = {s.get("variable"): s for item in (res if isinstance(res, list) else []) for s in item.get("datas", [])}
     fresh = {v: got.get(v) or {"variable": v, "unit": "", "name": v, "data": []} for v in ask}

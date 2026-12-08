@@ -2,197 +2,119 @@ import { Fragment, useEffect, useState } from 'react';
 import { Activity, CheckCircle2, KeyRound, LogIn, LogOut, MapPin, Pencil, Plus, RefreshCw, SlidersHorizontal, Trash2, TriangleAlert, Users, Zap } from 'lucide-react';
 import { Card } from './PlantDashboard';
 import './dashboard.css';
-import { getUsage, answerSuggestion, createAccount, deleteAccount, loginWithFoxess, testAccountConnection, updateAccount } from '../api';
+import { getUsage, getUsageCalls, answerSuggestion, createAccount, deleteAccount, loginWithFoxess, testAccountConnection, updateAccount } from '../api';
 import { distanceKm } from '../geo';
 import { RoofThumb } from './Roof3D';
 import SiteSetupEditor, { buildArraySpecSummary } from './SiteSetupEditor';
 
 const REASONS = [
-  [/^warmer/, 'Background refresh'], [/orientation-check/, 'Roof and sun'], [/\/weather/, 'Sunlight comparison'], [/\/history/, 'Day chart'],
-  [/\/report$/, 'Daily totals'], [/\/faults/, 'Fault log'], [/^user:overview/, 'All plants screen'], [/^user:cleaning/, 'Cleaning advice'],
-  [/^user:diagnostics/, 'Diagnostics'], [/^user:compare/, 'Compare screen'], [/^user:accounts$/, 'Plant list'], [/sunlight-check/, 'Sunlight check'], [/^user:accounts\/foxess-login/, 'Signing in'], [/^user:usage/, 'This screen'],
+  [/^warmer/, 'Background refresh'], [/^user:compare/, 'Compare screen'], [/^user:cleaning/, 'Cleaning advice'], [/^user:diagnostics/, 'Diagnostics'],
+  [/orientation-check/, 'Roof and sun'], [/sunlight-check/, 'Sunlight check'], [/\/weather/, 'Sunlight comparison'], [/day-forecast/, "Today's forecast"],
+  [/\/history/, 'Day chart'], [/\/report$/, 'Daily totals'], [/\/faults/, 'Fault log'], [/^user:overview/, 'All plants screen'],
+  [/^user:accounts\/foxess-login/, 'Signing in'], [/^user:accounts$/, 'Plant list'], [/^user:usage/, 'This screen'],
 ];
 const reasonName = (raw) => REASONS.find(([re]) => re.test(raw))?.[1] || raw.replace(/^user:/, '');
-// FoxESS addresses in plain words. Rows saved before the address was kept in full only have its last word.
-const CALL_NAMES = {
-  'real/query': 'Live reading', 'device/generation': "Today's total", generation: "Today's total", 'history/query': 'Day chart',
-  'report/query': 'Energy totals', 'fault/history': 'Fault log', history: 'Fault log', query: 'Readings and charts',
-  'user/getAccessCount': 'Allowance check (free)', getAccessCount: 'Allowance check (free)', 'device/list': 'Inverter list', 'plant/list': 'Plant list',
-  'module/list': 'Logger list', list: 'Inverter and plant lists', 'device/detail': 'Inverter details', 'plant/detail': 'Plant details', detail: 'Inverter and plant details',
-};
 const OP_NAMES = {
-  get_real_time_data: 'Live reading', get_generation: "Today's total", get_history_data: 'Day chart', get_report: 'Energy totals',
-  get_fault_history: 'Fault log', get_access_count: 'Allowance check', list_devices: 'Inverter list', get_plant_list: 'Plant list',
-  get_plant_detail: 'Plant details', get_device_detail: 'Inverter details', get_module_list: 'Logger list', get_scheduler: 'Schedule',
+  get_real_time_data: 'live reading', get_generation: "today's total", get_history_data: 'day readings', get_report: 'energy totals',
+  get_fault_history: 'fault log', get_access_count: 'allowance check', list_devices: 'inverter list', get_plant_list: 'plant list',
+  get_plant_detail: 'plant details', get_device_detail: 'inverter details', get_module_list: 'logger list', get_scheduler: 'schedule',
 };
+const WHY_NAMES = { new: 'first time', retry: 'trying again', late: 'late readings', more: 'more readings', wasted: 'wasted' };
 const clockAt = (seconds) => new Date(seconds * 1000).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });
-const CALL_GROUPS = [['today-live', "Today's data"], ['past-day', 'Older days'], ['metadata', 'Plant setup, no readings']];
 const count = (n) => Number(n || 0).toLocaleString('en-IN');
-const dayName = (iso) => new Date(`${iso}T00:00:00Z`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+// "2026-12-07" -> "7 Dec", "2026-11" -> "Nov 2026", "2026" -> "2026"
+const periodName = (p) => {
+  const [y, m, d] = String(p || '').split('-').map(Number);
+  if (!m) return p || '';
+  return new Date(Date.UTC(y, m - 1, d || 1)).toLocaleDateString('en-IN', { timeZone: 'UTC', month: 'short', ...(d ? { day: 'numeric' } : { year: 'numeric' }) });
+};
+const askedText = (c) => `${OP_NAMES[c.op] || c.op}${c.period ? ` for ${periodName(c.period)}` : ''}`;
 
-// Leads with the one question that matters (are we near FoxESS's limit?), then each plant; the debugging lists stay folded away.
-// The allowance figures are FoxESS's own (per plant key); the breakdowns underneath come from the app's log.
+// Answers two questions: will a plant run out of FoxESS calls today, and was anything asked that we already had?
+// The allowance figures are FoxESS's own (per plant key); what was wasted comes from the app's log of every call.
 function UsageCard({ accounts, resetsIn, onRefresh }) {
   const [usage, setUsage] = useState(null);
   const [failed, setFailed] = useState(false);
+  const [calls, setCalls] = useState(null);
+  const [shown, setShown] = useState(false);
   useEffect(() => {
     let live = true;
-    getUsage(7).then((u) => { if (live) setUsage(u); }).catch(() => { if (live) setFailed(true); });
+    getUsage(1).then((u) => { if (live) setUsage(u); }).catch(() => { if (live) setFailed(true); });
     return () => { live = false; };
   }, []);
-  const days = usage?.days || [];
-  const today = days[0];
+  const showCalls = () => {
+    setShown((s) => !s);
+    if (!shown) getUsageCalls().then(setCalls).catch(() => setCalls({ failed: true }));
+  };
   const plants = accounts.map((acc) => {
     const total = Number(acc.apiQuota?.total || 0);
     const used = total > 0 ? Math.max(0, total - Number(acc.apiQuota.remaining ?? 0)) : null;
     return { id: acc.id, name: acc.name, total, used, pct: used != null ? (100 * used) / total : null };
   }).sort((a, b) => (b.used ?? -1) - (a.used ?? -1));
   const known = plants.filter((p) => p.used != null);
-  const worst = known[0] && known.reduce((m, p) => (p.pct > m.pct ? p : m));
-  const tight = worst?.pct >= 60;
-  const usedAll = known.reduce((n, p) => n + p.used, 0);
-  const asked = CALL_GROUPS.map(([purpose, label]) => {
-    const rows = Object.entries(today?.calls || {}).filter(([key]) => key.startsWith(`${purpose}|`))
-      .map(([key, n]) => [CALL_NAMES[key.split('|')[1]] || key.split('|')[1], n]);
-    const named = rows.reduce((m, [name, n]) => m.set(name, (m.get(name) || 0) + n), new Map());
-    return { purpose, label, total: today?.byPurpose?.[purpose] || 0, rows: [...named].sort((a, b) => b[1] - a[1]) };
-  });
-  const older = today?.byPurpose?.['past-day'] || 0;
-  const mostInADay = Math.max(1, ...days.map((d) => d.total));
-  const notes = (usage?.warnings || []).filter((w) => !w.includes('allowance'));
-  const saved = usage?.saved || { database: 0, asleep: 0, byPlant: {} };
-  const hours = usage?.byHour || [];
-  const busiestHour = Math.max(1, ...hours);
-  const firstHour = hours.findIndex((n) => n > 0);
-  const since = firstHour > 0 ? String(firstHour).padStart(2, '0') : null;
+  const worst = known.length ? known.reduce((m, p) => (p.pct > m.pct ? p : m)) : null;
+  const log = usage?.log;
   return (
     <Card title="FoxESS usage" icon={Activity} span="2" phoneShut
-      subtitle={known.length ? `${count(usedAll)} calls used today · resets in ${resetsIn}` : 'FoxESS has not reported the allowance yet'}
-      help="The app asks FoxESS for your readings; each request is one call. Each plant has its own key with its own daily allowance, which resets at 05:30 IST. The used figures are FoxESS's own count, refreshed every few minutes. When a plant runs out, its live readings pause until the reset.">
-      {worst && (
-        <p className="pd-alert" data-tone={tight ? 'error' : 'ok'}>
-          {tight ? <TriangleAlert size={18} aria-hidden="true" /> : <CheckCircle2 size={18} aria-hidden="true" />}
-          <span>{tight
-            ? <><b>Running low.</b> {worst.name} has used {Math.round(worst.pct)}% of today's FoxESS allowance. At 100% its live readings pause until the reset.</>
-            : <><b>Well within the limit.</b> The most any plant has used is {Math.round(worst.pct)}% of today's FoxESS allowance.</>}</span>
-        </p>
-      )}
+      subtitle={known.length ? `Allowance resets in ${resetsIn}` : 'FoxESS has not reported the allowance yet'}
+      help="Each time the app asks FoxESS for something is one call, and each plant has its own daily allowance that resets at 05:30 IST. The used figures are FoxESS's own count. A call is wasted when it asks again for a finished day that FoxESS had already given us.">
       {failed && <p className="pd-foot">Could not load the app's call log.</p>}
       {usage?.sync?.last_error && <p className="pd-alert" data-tone="error"><TriangleAlert size={18} aria-hidden="true" /><span>Saving to the database had a problem: {usage.sync.last_error}</span></p>}
-      <table className="pd-usage">
-        <thead><tr><th scope="col">Plant</th><th scope="col">Used today</th><th scope="col">Share of daily allowance</th><th scope="col">Avoided</th></tr></thead>
+      <dl className="pd-asks">
+        <div>
+          <dt>Will we run out today?</dt>
+          <dd data-tone={!worst ? '' : worst.pct >= 60 ? 'warn' : 'good'}>{!worst ? 'Unknown' : worst.pct >= 100 ? 'Yes' : worst.pct >= 60 ? 'It could' : 'No'}</dd>
+          {worst && <small>{worst.pct >= 100 ? `${worst.name} has none left` : `Highest is ${worst.name}, ${Math.round(worst.pct)}% used`}</small>}
+        </div>
+        <div>
+          <dt>Calls wasted today</dt>
+          <dd data-tone={!log ? '' : log.wasted ? 'warn' : 'good'}>{log ? count(log.wasted) : '…'}</dd>
+          {log && <small>{log.since ? `Old data we already had, counted from ${clockAt(log.since)}` : 'No calls logged yet today'}</small>}
+        </div>
+      </dl>
+      <table className="pd-usage pd-quota">
+        <thead><tr><th scope="col">Plant</th><th scope="col">Used</th><th scope="col"><span className="pd-sr">Share of daily allowance</span></th><th scope="col">Wasted</th></tr></thead>
         <tbody>
           {plants.map((p) => (
             <tr key={p.id}>
               <th scope="row">{p.name}</th>
               <td>{p.used != null ? `${count(p.used)} of ${count(p.total)}` : 'unknown'}</td>
-              <td>{p.pct != null ? <><span className="pd-fbar" aria-hidden="true"><i data-tone={p.pct >= 60 ? 'warn' : 'green'} style={{ width: `${Math.min(100, Math.max(2, p.pct))}%` }} /></span><b>{Math.round(p.pct)}%</b></> : '–'}</td>
-              <td>{count(saved.byPlant[p.name])}</td>
+              <td>{p.pct != null && <span className="pd-fbar" aria-hidden="true"><i data-tone={p.pct >= 60 ? 'warn' : 'green'} style={{ width: `${Math.min(100, Math.max(2, p.pct))}%` }} /></span>}</td>
+              <td>{log ? count(log.byPlant[p.name]) : '…'}</td>
             </tr>
           ))}
         </tbody>
       </table>
-      <button type="button" className="pd-btn" onClick={onRefresh}><RefreshCw size={14} aria-hidden="true" /> Refresh</button>
-      {today && (
+      {log?.items?.length > 0 && (
         <>
-          <h3 className="pd-usage-head">Were only today's readings asked for?</h3>
-          <p className="pd-answer">{older === 0
-            ? <><b>Yes.</b> Every reading asked from FoxESS today was today's. The rest was plant setup, which holds no readings.</>
-            : <><b>Not entirely.</b> {count(older)} calls fetched older days that were not saved yet. Each is saved now and not asked again.</>}</p>
-          <table className="pd-usage">
-            <tbody>
-              {asked.map((g) => (
-                <tr key={g.purpose}>
-                  <th scope="row">{g.label}{g.rows.length > 0 && <small>{g.rows.map(([name, n]) => `${name} ${count(n)}`).join(' · ')}</small>}</th>
-                  <td>{count(g.total)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <p className="pd-foot">This covers the {count(today.total)} calls the app logged.{usedAll > today.total ? ` FoxESS counts ${count(usedAll)}, so some calls are not in the log.` : ''}</p>
-        </>
-      )}
-      {today && (
-        <>
-          <h3 className="pd-usage-head">Calls we avoided today</h3>
-          <dl className="pd-kinds">
-            <div><dt>Read from our database instead</dt><dd>{count(saved.database)}</dd></div>
-            <div><dt>Skipped: inverter off or day done</dt><dd>{saved.asleep ? count(saved.asleep) : 'none yet'}</dd></div>
-          </dl>
-          {since != null && <p className="pd-foot">Counted from {since}:00 today.</p>}
-        </>
-      )}
-      {hours.some((n) => n > 0) && (
-        <>
-          <h3 className="pd-usage-head">FoxESS calls by hour{since != null ? `, counted from ${since}:00` : ''}</h3>
-          <ol className="pd-hours">
-            {hours.map((n, h) => (
-              <li key={h} title={`${String(h).padStart(2, '0')}:00, ${n} calls`}>
-                <i style={{ height: n ? `${Math.max(6, (100 * n) / busiestHour)}%` : 0 }} aria-hidden="true" />
-                <span>{h % 3 === 0 ? h : ''}</span>
-                <em>{`${h}:00 ${n} calls`}</em>
+          <h3 className="pd-usage-head">What was wasted</h3>
+          <ul className="pd-wasted">
+            {log.items.map((w) => (
+              <li key={`${w.plant}-${w.op}-${w.period}`}>
+                {w.plant}: {askedText(w)}, asked {w.times} times
+                <small>{reasonName(w.reason)}, {clockAt(w.at)}</small>
               </li>
             ))}
-          </ol>
+          </ul>
         </>
       )}
-      {days.length > 1 && (
+      <div className="pd-usage-actions">
+        <button type="button" className="pd-btn" aria-expanded={shown} onClick={showCalls}>{shown ? 'Hide the calls' : 'Show every call'}</button>
+        <button type="button" className="pd-btn" onClick={onRefresh}><RefreshCw size={14} aria-hidden="true" /> Refresh</button>
+      </div>
+      {shown && (!calls ? <p className="pd-foot">Loading…</p> : calls.failed ? <p className="pd-foot">Could not load the calls.</p> : (
         <>
-          <h3 className="pd-usage-head">Calls the app logged, day by day</h3>
-          <table className="pd-usage">
-            <tbody>
-              {days.map((d, n) => (
-                <tr key={d.day}>
-                  <th scope="row">{n === 0 ? 'Today so far' : dayName(d.day)}</th>
-                  <td>{count(d.total)}</td>
-                  <td><span className="pd-fbar" aria-hidden="true"><i style={{ width: `${Math.max(2, (100 * d.total) / mostInADay)}%` }} /></span></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <p className="pd-foot">{calls.total > calls.calls.length ? `The latest ${count(calls.calls.length)} of ${count(calls.total)} calls today.` : `${count(calls.total)} calls today.`}</p>
+          <ul className="pd-wasted pd-calls">
+            {calls.calls.map((c, n) => (
+              <li key={`${c.at}-${n}`} data-why={c.why}>
+                {c.plant}: {askedText(c)}
+                <small>{[clockAt(c.at), reasonName(c.reason), !c.ok ? 'failed' : c.empty ? 'came back empty' : '', WHY_NAMES[c.why]].filter(Boolean).join(' · ')}</small>
+              </li>
+            ))}
+          </ul>
         </>
-      )}
-      {(usage?.recent || []).length > 0 && (
-        <>
-          <h3 className="pd-usage-head">Latest calls and why</h3>
-          <table className="pd-usage">
-            <tbody>
-              {usage.recent.map((c, n) => (
-                <tr key={`${c.at}-${n}`}>
-                  <th scope="row">{c.plant}: {OP_NAMES[c.op] || c.op}<small>{reasonName(c.reason)}{c.skipped ? ' · not sent, inverter off' : c.ok ? '' : ' · failed'}</small></th>
-                  <td>{clockAt(c.at)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      )}
-      {today && (
-        <details className="pd-tech">
-          <summary>Technical details</summary>
-          {notes.map((w) => <p key={w} className="pd-foot">{w}</p>)}
-          {(usage.byReason || []).length > 0 && (
-            <>
-              <h3 className="pd-usage-head">What started the calls (last 7 days)</h3>
-              <table className="pd-usage">
-                <thead><tr><th scope="col">Started by</th><th scope="col">Today</th><th scope="col">7 days</th></tr></thead>
-                <tbody>{usage.byReason.slice(0, 8).map((r) => <tr key={r.reason}><th scope="row">{reasonName(r.reason)}</th><td>{count(r.today)}</td><td>{count(r.calls)}</td></tr>)}</tbody>
-              </table>
-            </>
-          )}
-          {(usage.db || []).length > 0 && (
-            <>
-              <h3 className="pd-usage-head">Database time (last 7 days)</h3>
-              <table className="pd-usage">
-                <thead><tr><th scope="col">Screen or job</th><th scope="col">Average</th><th scope="col">Slowest</th></tr></thead>
-                <tbody>{usage.db.slice(0, 8).map((r) => <tr key={r.reason}><th scope="row">{reasonName(r.reason)}</th><td>{count(Math.round(r.ms / Math.max(1, r.requests)))} ms</td><td>{count(r.slowestMs)} ms</td></tr>)}</tbody>
-              </table>
-            </>
-          )}
-          {Object.keys(today.weather || {}).length > 0 && <p className="pd-foot">Sunlight data requests today: {Object.entries(today.weather).map(([k, n]) => `${k} ${n}`).join(' · ')}</p>}
-          {usage.sync?.enabled && <p className="pd-foot">{usage.sync.pending ? `${usage.sync.pending} change(s) waiting to be saved to the database` : 'Everything is saved to the database'}</p>}
-        </details>
-      )}
+      ))}
     </Card>
   );
 }

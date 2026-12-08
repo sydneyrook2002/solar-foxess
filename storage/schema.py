@@ -218,6 +218,29 @@ def _initialize_storage() -> None:
                 PRIMARY KEY (day, source, plant, reason, detail)
             )
         """)
+        # One row per FoxESS call: what was asked, for which day, who asked and whether it was a waste (see call_log.py).
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS foxess_calls (
+                id TEXT PRIMARY KEY,
+                at BIGINT NOT NULL,
+                day TEXT NOT NULL,
+                plant TEXT NOT NULL,
+                op TEXT NOT NULL,
+                sn TEXT NOT NULL,
+                period TEXT NOT NULL,
+                vars TEXT NOT NULL,
+                past INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                empty INTEGER NOT NULL,
+                requests INTEGER NOT NULL,
+                ms INTEGER NOT NULL,
+                note TEXT NOT NULL,
+                why TEXT NOT NULL
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS foxess_calls_day ON foxess_calls (day)")
+        cur.execute("CREATE INDEX IF NOT EXISTS foxess_calls_asked ON foxess_calls (plant, sn, period)")
         # What the app predicted (said) and, once the day was over, how it turned out (outcome). Both JSON.
         cur.execute("""
             CREATE TABLE IF NOT EXISTS prediction_log (

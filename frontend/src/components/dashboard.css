@@ -539,21 +539,29 @@
 .pd-usage td .pd-fbar:last-child { width: 100%; margin: 0; }
 .pd-usage td { white-space: nowrap; }
 .pd-usage-head { margin: 22px 0 6px; font-size: .92rem; font-weight: 650; }
-.pd-kinds { display: flex; flex-wrap: wrap; gap: 10px 40px; margin: 0; }
-.pd-kinds dt { font-size: .76rem; color: var(--solar-muted); }
-.pd-kinds dd { margin: 2px 0 0; font-size: 1.15rem; font-weight: 650; font-variant-numeric: tabular-nums; }
 .pd-alert svg { flex: none; }
 .pd-usage tr > :nth-child(4) { text-align: right; padding-right: 0; width: 14%; }
 .pd-usage tr > :nth-child(3):not(:last-child) { padding-right: 18px; }
-.pd-hours { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(24, 1fr); gap: 2px; }
-.pd-hours li { display: grid; grid-template-rows: 56px 16px; align-items: end; min-width: 0; border-bottom: 0; }
-.pd-hours i { display: block; border-radius: 3px 3px 0 0; background: var(--solar-accent); }
-.pd-hours span { font-size: .66rem; color: var(--solar-muted); text-align: center; align-self: start; padding-top: 3px; }
-.pd-hours em { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.pd-usage + .pd-btn { align-self: flex-start; margin-top: 8px; }
 .pd-usage tbody th small { display: block; margin-top: 3px; font-weight: 400; font-size: .76rem; color: var(--solar-muted); }
-.pd-answer { margin: 0 0 6px; font-size: .9rem; }
-.pd-tech summary { cursor: pointer; font-size: .84rem; color: var(--solar-muted); padding: 8px 0; }
+.pd-asks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 0 0 14px; }
+.pd-asks > div { padding: 12px 14px; border: 1px solid var(--solar-line); border-radius: 14px; }
+.pd-asks dt, .pd-asks small { font-size: .78rem; color: var(--solar-muted); }
+.pd-asks dd { margin: 2px 0; font-size: 1.4rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.pd-asks dd[data-tone='good'] { color: #34d399; }
+.pd-asks dd[data-tone='warn'] { color: #f59e0b; }
+.pd-asks small { display: block; }
+.pd-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.pd-wasted { list-style: none; margin: 0; padding: 0; font-size: .86rem; }
+.pd-wasted li { padding: 8px 0; border-bottom: 1px solid var(--solar-line); }
+.pd-wasted li:last-child { border-bottom: 0; }
+.pd-wasted small { display: block; margin-top: 2px; font-size: .76rem; color: var(--solar-muted); }
+.pd-calls { max-height: 360px; overflow-y: auto; }
+.pd-calls li[data-why='wasted'] small { color: #f59e0b; }
+.pd-usage-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+@media (max-width: 640px) {
+  .pd-quota tr > :nth-child(3) { display: none; }
+  .pd-quota tr > :nth-child(2) { width: auto; }
+}
 @media (max-width: 640px) { .pd-plant-actions { width: 100%; } .pd-plant-actions .pd-btn { flex: 1; } }
 @media (min-width: 900px) { .pd-insights ul > li:last-child:nth-child(odd) { grid-column: 1 / -1; } }
 
@@ -911,3 +919,29 @@ button.pd-cmp-row { cursor: pointer; }
 .pd-stops > b { font-size: 13px; }
 .pd-stops .pd-events { margin-top: 6px; }
 .pd-stops summary { cursor: pointer; font-size: 12px; color: var(--solar-muted); margin-top: 6px; }
+
+/* ------------------------------------------------------------ phone widths */
+.pd-whys summary { display: none; }
+.pd-whys .pd-why, .pd-whys .pd-unverified { flex-basis: 100%; }
+.pd-card-title p[data-full] { display: block; -webkit-line-clamp: unset; }
+.pd-rs-stage { overflow-x: auto; }
+@media (max-width: 640px) {
+  .pd-whys summary { display: list-item; cursor: pointer; margin-top: 8px; font-size: .8rem; color: var(--solar-muted); }
+  /* Figures first, sentences after. */
+  .pd-hero > .pd-stats { order: 1; }
+  .pd-hero > .pd-hero-notes { order: 2; margin-top: 14px; border-top: 1px solid var(--solar-line); padding-top: 4px; }
+  .pd-issue-list button { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; }
+  .pd-issue-list small { grid-column: 1 / -1; }
+  /* A readable chart that slides sideways rather than one shrunk to half size. */
+  .pd-rs-day { min-width: 520px; }
+  .pd-stops .pd-events li b + small, .pd-events li b + small { display: block; }
+  .pd-cmp-row { grid-template-columns: minmax(0, 1fr) 60px 60px 38px; gap: 6px; }
+  .pd-cmp-name { font-size: 13px; }
+  .pd-cmp-row > span:not(:first-child) small { display: block; margin: 0; }
+  .pd-proof { font-size: 12px; }
+  .pd-proof th, .pd-proof td { padding: 6px 3px; }
+  .pd-proof td:not(:first-child), .pd-tablewrap .pd-proof td:first-child { white-space: nowrap; }
+  .pd-proof.pd-heat { font-size: 11px; }
+  .pd-proof.pd-heat th, .pd-proof.pd-heat td { padding: 6px 1px; text-align: center; }
+  .pd-proof.pd-heat th:first-child, .pd-proof.pd-heat td:first-child { text-align: left; padding-left: 6px; }
+}

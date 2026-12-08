@@ -25,6 +25,13 @@ def get_foxess_usage_report(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]
     return usage.build_report(days, {a.name for a in load_accounts()})
 
 
+@router.get("/api/usage/calls")
+def get_todays_calls(limit: int = Query(300, ge=1, le=1000)) -> dict[str, Any]:
+    """Today's FoxESS calls one by one, newest first, for this person's plants."""
+    rows = usage.todays_calls({a.name for a in load_accounts()})
+    return {"total": len(rows), "calls": rows[:limit]}
+
+
 @router.get("/api/usage/recent")
 def get_recent_foxess_calls(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
     """The newest FoxESS calls and skipped calls of this server process, with who caused each (for debugging)."""

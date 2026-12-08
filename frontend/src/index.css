@@ -204,6 +204,8 @@ button:disabled { cursor: default; opacity: .55; }
   .dashboard-plants button span { min-width: 0; overflow-wrap: anywhere; }
   .dashboard-plants button:hover { background: var(--solar-paper); color: var(--solar-ink); }
   .dashboard-plants button[aria-current="true"] { color: var(--solar-cyan); background: var(--solar-paper); font-weight: 650; }
+  /* "Overview" opens the selected plant, which the plant list beside it already does. */
+  .dashboard-shell .solar-nav button[data-listed] { display: none; }
   .dashboard-shell .solar-header, .dashboard-shell .solar-main { grid-column: 2; }
   .dashboard-fleet-label { color: var(--solar-muted); font-weight: 610; font-size: .79rem; }
   .dashboard-shell .solar-main { padding-top: 24px; padding-bottom: 36px; }

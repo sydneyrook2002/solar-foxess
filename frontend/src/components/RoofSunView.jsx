@@ -65,8 +65,6 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
 
   // The reading, in one place with its evidence.
   const ref = Number(weather?.referencePrFactor); const own = Number(weather?.expectedPrFactor);
-  const modelSoFar = weather?.expectedAcKwh > 0 && ref > 0 && own > 0 ? weather.expectedAcKwh * (ref / own) : null;
-  const todayPct = modelSoFar && weather?.actualAcKwh != null ? Math.round((100 * weather.actualAcKwh) / modelSoFar) : null;
   const learnedPct = ref > 0 && own > 0 && weather?.calibration?.status === 'fitted' ? Math.round((100 * own) / ref) : null;
   const dirWrong = !!aboves;
   const point = (deg) => `${facingWords(deg)} (${Math.round(deg)}°)`;
@@ -146,7 +144,6 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
       <div className="pd-rs-chips">
         {chip('Entered in Settings', tilt === 0 ? 'flat roof' : `faces ${point(facing)}`, tilt != null ? `tilted ${Math.round(tilt)}°${unverified ? ' · unverified' : ''}` : unverified ? 'unverified' : null)}
         {directionChip(orient?.direction)}
-        {todayPct != null ? chip('Today vs the sun', `${todayPct}%`, `${weather.actualAcKwh} of ${modelSoFar.toFixed(1)} kWh in the hours compared`) : null}
         {overall != null ? chip('Last days vs the sun', `${overall}%`, `${orient.hourProfile.days} finished days`) : null}
       </div>
       <details className="pd-rs-more">

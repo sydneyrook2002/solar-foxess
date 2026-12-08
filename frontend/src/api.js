@@ -149,6 +149,10 @@ export function getUsage(days = 7) {
   return fetchJson(`/api/usage?days=${days}`, {}, 30_000);
 }
 
+export function getUsageCalls() {
+  return fetchJson('/api/usage/calls', {}, 30_000);
+}
+
 export function getSunlightCheck() {
   return fetchJson('/api/sunlight-check?days=30', {}, 300_000);
 }

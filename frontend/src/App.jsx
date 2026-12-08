@@ -316,7 +316,7 @@ export default function App() {
           <div className="desktop-brand">{brand}</div>
           <nav className="solar-nav" aria-label="Main navigation">
             {navItems.map(({ id, label, shortLabel, icon: Icon }) => (
-              <button key={id} onClick={() => openView(id)} aria-label={label} aria-current={view === id ? 'page' : undefined}>
+              <button key={id} data-view={id} data-listed={id === 'home' && accounts.length > 0 ? '' : undefined} onClick={() => openView(id)} aria-label={label} aria-current={view === id ? 'page' : undefined}>
                 <Icon size={19} aria-hidden="true" />
                 <span>{shortLabel || label}</span>
               </button>

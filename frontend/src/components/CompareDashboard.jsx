@@ -7,7 +7,7 @@ import { isDaylightIST, toSolarDatetimeInput } from '../solarTime';
 import { Card, Chart, Empty, More, Retry, Segmented, Skeleton, axisTheme, zoom } from './PlantDashboard';
 import { LongTerm, Moment, MomentHint } from './CompareDetails';
 import CompareModel from './CompareModel';
-import { StopList, groupStops, stopSeries, stopsOnly, useStops } from './Stops';
+import { groupStops, stopSeries, stopsOnly, useStops } from './Stops';
 import './dashboard.css';
 
 const COLORS = ['#f59e0b', '#38bdf8', '#a78bfa', '#34d399', '#f472b6', '#fb923c', '#22d3ee', '#a3e635'];
@@ -101,12 +101,12 @@ const cutFor = (logs, e) => cutNear(logs?.[e.plant], e.ts, e.type === 'mppt_tran
 const andList = (a) => (a.length < 2 ? a.join('') : `${a.slice(0, -1).join(', ')} and ${a.at(-1)}`);
 
 const METRICS = [
-  ['ac', 'AC power', 'generationPower', 'kW'], ['dc', 'DC power', 'pvPower', 'kW'], ['volt', 'DC voltage', 'pv1Volt', 'V'], ['cur', 'DC current', 'pv1Current', 'A'],
+  ['dc', 'DC power', 'pvPower', 'kW'], ['volt', 'DC voltage', 'pv1Volt', 'V'], ['cur', 'DC current', 'pv1Current', 'A'],
   ['grid', 'Grid voltage', 'RVolt', 'V'], ['freq', 'Frequency', 'RFreq', 'Hz'], ['temp', 'Inverter temp', 'invTemp', '°C'], ['eff', 'Efficiency', 'efficiencyPct', '%'],
 ];
 
 function Timeline({ diag, colorOf, stops, manyDays }) {
-  const [metric, setMetric] = useState('ac');
+  const [metric, setMetric] = useState('grid');
   const [hidden, setHidden] = useState({});
   const [moment, setMoment] = useState(null);
   const names = Object.keys(diag.plants);
@@ -143,7 +143,6 @@ ${hhmm(v)}` } },
           </button>
         ))}
       </div>
-      <StopList plants={stops} groups={['ac', 'dc', 'cur'].includes(metric) ? groups : stopsOnly(groups)} dated={manyDays} />
       {moment == null ? <MomentHint /> : <Moment diag={diag} colorOf={colorOf} ts={moment} onClear={(ts) => setMoment(ts)} />}
     </Card>
   );
