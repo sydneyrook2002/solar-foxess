@@ -108,6 +108,11 @@ from storage.cache_store import (
     put_weather_cache,
     put_weather_cache_many,
 )
+from storage.prediction_store import (
+    get_predictions,
+    log_prediction,
+    save_outcome,
+)
 from storage.usage_store import (
     add_foxess_usage,
     add_usage_log,

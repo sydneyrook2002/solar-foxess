@@ -6,6 +6,9 @@ from typing import Any
 
 from fastapi import APIRouter, Query
 import compare_service
+import model_compare_service
+import prediction_service
+import stops_service
 
 router = APIRouter()
 
@@ -35,3 +38,35 @@ def compare_monthly_drift(
 ) -> dict[str, Any]:
     """Compare month-by-month energy totals across N selected plants since commissioning."""
     return compare_service.compare_monthly_data(year, account_ids, refresh)
+
+
+@router.get("/api/compare/model")
+def compare_model(
+    start_date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    end_date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    account_ids: list[str] = Query(...),
+) -> dict[str, Any]:
+    """Expected (each plant's own solar model) against generated, day by day, and where the difference went."""
+    return model_compare_service.model_compare_data(account_ids[:12], start_date, end_date)
+
+
+@router.get("/api/compare/stops")
+def compare_stops(
+    start_date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    end_date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    account_ids: list[str] = Query(...),
+) -> dict[str, Any]:
+    """Every time output fell to nothing or readings stopped, with what each inverter recorded about it."""
+    return stops_service.stops_data(account_ids[:12], start_date, end_date)
+
+
+@router.get("/api/accounts/{account_id}/day-forecast")
+def day_forecast(account_id: str) -> dict[str, Any]:
+    """How much this plant is likely still to make today, going by its own recent days."""
+    return stops_service.day_forecast_data(account_id)
+
+
+@router.get("/api/predictions")
+def predictions(days: int = Query(7, ge=1, le=60)) -> dict[str, Any]:
+    """What the app predicted and, for days that are over, how it turned out."""
+    return prediction_service.predictions_data(days)

@@ -56,7 +56,7 @@ def _upsert_plant_link(
                 UPDATE user_plant_links
                 SET role = CASE WHEN {ph} = 'owner' THEN 'owner' ELSE role END,
                     alias_name = COALESCE({ph}, alias_name),
-                    is_primary = MAX(is_primary, {ph})
+                    is_primary = CASE WHEN {ph} > 0 THEN 1 ELSE is_primary END  -- also replayed on Neon, which has no two-value MAX
                 WHERE workspace_id = {ph} AND account_id = {ph}
                 """,
                 (role, alias_name, prim_int, scope, account_id),

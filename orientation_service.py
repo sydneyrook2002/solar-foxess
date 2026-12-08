@@ -19,6 +19,7 @@ from solar_model.geometry import sun_position, tilted_irradiance
 from solar_model.orientation import date_of, fit_orientation
 from solar_model.profile import hour_kw_table, hour_profile
 from solar_model.reference import MODEL_LAG_MS
+from solar_model.shade import find_shade
 from solar_model.yield_by_angle import suggest_rotation
 from solar_model.site import resolve_site_profile
 from solar_model.timeutil import SOLAR_TIMEZONE, parse_foxess_time
@@ -47,6 +48,23 @@ def _hourly_power(series_list: list[dict[str, Any]], variable: str) -> dict[tupl
         local = datetime.fromtimestamp((ts - MODEL_LAG_MS) / 1000, SOLAR_TIMEZONE)
         label = local.hour + 1
         buckets.setdefault((local.strftime("%Y-%m-%d"), label), []).append(value)
+    return {k: sum(v) / len(v) for k, v in buckets.items() if len(v) >= 3}
+
+
+def _half_hour_power(series_list: list[dict[str, Any]], variable: str) -> dict[tuple[Any, float], float]:
+    """Mean power per (date, half-hour start), on the inverter's own clock."""
+    buckets: dict[tuple[Any, float], list[float]] = {}
+    for series in series_list:
+        if series.get("variable") != variable:
+            continue
+        for pt in series.get("data", []) or []:
+            dt = parse_foxess_time(str(pt.get("time", "")))
+            try:
+                value = float(pt.get("value"))
+            except (TypeError, ValueError):
+                continue
+            if dt is not None and value >= 0:
+                buckets.setdefault((dt.date(), dt.hour + (0.5 if dt.minute >= 30 else 0.0)), []).append(value)
     return {k: sum(v) / len(v) for k, v in buckets.items() if len(v) >= 3}
 
 
@@ -95,7 +113,14 @@ def orientation_check_data(account_id: str, days: int = DEFAULT_DAYS, refresh: b
     angle = (result.get("entered") or result.get("best") or {})
     tilt_deg, facing_deg = angle.get("tiltDeg", profile.get("tiltDeg")), angle.get("facingDeg", profile.get("facingDeg"))
     if tilt_deg is not None and facing_deg is not None:
-        result["hourProfile"] = hour_profile(obs, float(lat), float(lon), float(tilt_deg), float(facing_deg))
+        result["hourProfile"] = hour_profile(obs)
+        kwp = acc.dc_capacity_kwp or profile.get("specCapacityKwp")
+        shade = find_shade(_half_hour_power(series, "generationPower"),
+                           {(date_of(h["date"]), h["hour"]): float(h["ghiWm2"]) for h in hourly},
+                           float(lat), float(lon), float(tilt_deg), float(facing_deg), float(kwp)) if kwp else None
+        result["hourProfile"]["lowWindows"] = shade["windows"] if shade else []
+        result["hourProfile"]["shadeJudged"] = bool(shade and shade["judged"])
+        result["hourProfile"]["byDay"] = shade["byDay"] if shade else []
         # Real kW against the solar model's kW for the same hours (AC against AC), so the page can draw the gap.
         ac = _hourly_power(series, "generationPower")
         best = result.get("best") or {}

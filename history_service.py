@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -17,6 +18,7 @@ from typing import Any
 from analytics import SOLAR_TIMEZONE
 from cache import get_cached, run_in_pool, set_cached, peek_cached
 from config import CACHE_TTL_SECONDS
+from diagnostics.variables import HISTORY_VARIABLES
 from solar_model.timeutil import parse_foxess_time
 from foxess_gateway import foxess, foxess_purpose
 from storage import StoredAccount, drop_history_day, get_history_day, get_history_days, put_history_day
@@ -103,73 +105,97 @@ def late_upload_possible(hits: list[tuple[Any, int]], sn: str, day_iso: str) -> 
     return has_daylight_gap([series for series, _ in hits], day_iso)
 
 
+_day_locks: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _day_lock(sn: str, day_iso: str) -> threading.Lock:
+    """One lock per inverter and day: screens that load together wait for one FoxESS answer instead of each asking."""
+    return _day_locks.setdefault((sn, day_iso), threading.Lock())
+
+
 def history_day_series(acc: StoredAccount, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """variable -> series for one solar day. A finished day is read from the database; only what it lacks is fetched
-    from FoxESS (and kept). Today is always fetched live, since it is still changing."""
+    from FoxESS (and kept). Today is still changing, so it is held in memory for a few minutes. Either way, one call to FoxESS
+    brings every reading the app uses (HISTORY_VARIABLES)."""
+    held_already = _day_series(acc, sn, day_iso, variables, prefetched, fetch=False)
+    if held_already is not None:
+        return held_already
+    with _day_lock(sn, day_iso):
+        return _day_series(acc, sn, day_iso, variables, None, fetch=True)  # looked up again: someone else may have just fetched it
+
+
+def _day_series(acc: StoredAccount, sn: str, day_iso: str, variables: list[str], prefetched: dict[str, Any] | None, *, fetch: bool) -> dict[str, dict[str, Any]] | None:
+    """history_day_series without the lock. With fetch=False it answers only from memory or the database, else None."""
     day_start = int(datetime.strptime(day_iso, "%Y-%m-%d").replace(tzinfo=SOLAR_TIMEZONE).timestamp())
     day_end = day_start + 86_400
     now = time.time()
     final_ts = solar_day_final(day_iso)
     finished = now >= final_ts
     stored = (prefetched if prefetched is not None else get_history_day(sn, day_iso, variables)) if finished else {}
-    out: dict[str, dict[str, Any]] = {}
-    missing: list[str] = []
     live_key = None
     if not finished:
-        # Today is still changing, but FoxESS only reports every 5 minutes. Every screen and every period (today, 3 days, 7 days)
-        # shares one copy for four minutes instead of each asking FoxESS again.
-        live_key = f"live-day:{sn}:{day_iso}:{','.join(variables)}"
+        # Today is still changing, but FoxESS only reports every 5 minutes. Every screen, period and check shares one copy per
+        # inverter for four minutes, whichever readings it wants, instead of each asking FoxESS again.
+        live_key = f"live-day:{sn}:{day_iso}"
         # Before sunrise there is nothing to read yet.
         if now < day_start or (now < day_end and sun_phase() == "before"):
             note_saved("asleep", getattr(acc, "name", "unknown"), "get_history_data")
             return {v: {"variable": v, "unit": "", "name": v, "data": []} for v in variables}
         over = done_copy(live_key, sn)
-        if over is not None:
+        if over is not None and all(v in over for v in variables):
             note_saved("asleep", getattr(acc, "name", "unknown"), "get_history_data")
-            return over
+            return {v: over[v] for v in variables}
         shared = get_cached(live_key, ttl=240)
         # ... unless the inverter has since reported something this copy does not have (asked at most once a minute).
-        if shared is not None and (not behind_last_report(shared, sn) or get_cached(live_key, ttl=60) is not None):
-            return shared
+        if shared is not None and all(v in shared for v in variables) and (not behind_last_report(shared, sn) or get_cached(live_key, ttl=60) is not None):
+            return {v: shared[v] for v in variables}
     # Kept only if fetched after the day's data stopped changing; otherwise fetch it once more and keep that.
     good = {v: stored[v] for v in variables if copy_is_good(stored.get(v), final_ts)}
     held = {v: hit[0] for v, hit in good.items()} if late_upload_possible(list(good.values()), sn, day_iso) else {}
-    for v in variables:
-        hit = good.get(v)
-        if hit and v not in held:
-            out[v] = hit[0]
-        else:
-            missing.append(v)
-    if finished and not missing:
+    out = {v: good[v][0] for v in variables if v in good and v not in held}
+    missing = [v for v in variables if v not in out]
+    if not missing:
         note_saved("database", getattr(acc, "name", "unknown"), "get_history_data")
-    if missing:
-        client = foxess(acc)
-        with fetch_purpose(finished):
-            res = client.get_history_data(sn=sn, variables=missing, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
-        got = {s.get("variable"): s for item in (res if isinstance(res, list) else []) for s in item.get("datas", [])}
-        fresh = {v: got.get(v) or {"variable": v, "unit": "", "name": v, "data": []} for v in missing}
-        grew = False
-        for v, old in held.items():
-            if len(fresh[v]["data"]) > len(old.get("data", [])):
-                grew = True
-            else:
-                fresh[v] = old  # never trade readings we have for fewer
-        if grew:
-            # Readings arrived late, so the fault list and energy totals saved earlier may be short too.
-            on = datetime.strptime(day_iso, "%Y-%m-%d")
-            drop_history_day(sn, day_iso, ["faults"])
-            drop_history_day(sn, f"rep:day:{on.year}-{on.month}-{on.day}")
-            drop_history_day(sn, f"report:{on.year:04d}-{on.month:02d}")  # the month's daily totals
-        out.update(fresh)
-        # A blank answer for the whole day is not kept (it may be a hiccup, and asking again is cheap); a day with
-        # any data is, including variables that are quiet that day.
-        # A day that is a few days old and still empty is genuinely empty (before the plant existed or was installed): keep that too,
-        # or every longer view would ask FoxESS about those days again and again.
-        long_gone = day_end <= now - 2 * 86_400
-        if finished and (any(v.get("data") for v in fresh.values()) or long_gone):
-            put_history_day(sn, day_iso, fresh)
+        return out
+    if not fetch:
+        return None
+    # Asking anyway, so bring everything else the app uses that is not already kept.
+    if finished:
+        others = [v for v in HISTORY_VARIABLES if v not in variables]
+        kept = get_history_day(sn, day_iso, others) if others else {}
+        kept = {v: hit for v, hit in kept.items() if copy_is_good(hit, final_ts)}
+        if held:  # the day is being asked for again because readings may have arrived late: refresh all of it
+            held.update({v: hit[0] for v, hit in kept.items()})
+        ask = list(dict.fromkeys([*missing, *held, *[v for v in others if v not in kept]]))
+    else:
+        ask = list(dict.fromkeys([*HISTORY_VARIABLES, *variables, *(peek_cached(live_key) or {})]))
+    client = foxess(acc)
+    with fetch_purpose(finished):
+        res = client.get_history_data(sn=sn, variables=ask, begin_ms=day_start * 1000, end_ms=min(day_end * 1000 - 1000, int(now * 1000)))
+    got = {s.get("variable"): s for item in (res if isinstance(res, list) else []) for s in item.get("datas", [])}
+    fresh = {v: got.get(v) or {"variable": v, "unit": "", "name": v, "data": []} for v in ask}
+    grew = False
+    for v, old in held.items():
+        if len(fresh[v]["data"]) > len(old.get("data", [])):
+            grew = True
+        else:
+            fresh[v] = old  # never trade readings we have for fewer
+    if grew:
+        # Readings arrived late, so the fault list and energy totals saved earlier may be short too.
+        on = datetime.strptime(day_iso, "%Y-%m-%d")
+        drop_history_day(sn, day_iso, ["faults"])
+        drop_history_day(sn, f"rep:day:{on.year}-{on.month}-{on.day}")
+        drop_history_day(sn, f"report:{on.year:04d}-{on.month:02d}")  # the month's daily totals
+    # A blank answer for the whole day is not kept (it may be a hiccup, and asking again is cheap); a day with
+    # any data is, including variables that are quiet that day.
+    # A day that is a few days old and still empty is genuinely empty (before the plant existed or was installed): keep that too,
+    # or every longer view would ask FoxESS about those days again and again.
+    long_gone = day_end <= now - 2 * 86_400
+    if finished and (any(v.get("data") for v in fresh.values()) or long_gone):
+        put_history_day(sn, day_iso, fresh)
     if live_key is not None:
-        set_cached(live_key, out)
+        set_cached(live_key, fresh)
+    out.update({v: fresh[v] for v in missing})
     return out
 
 
@@ -216,6 +242,21 @@ def report_raw(acc: StoredAccount, sn: str, dimension: str, year: int, month: in
     return res
 
 
+def parse_faults(records: list[Any]) -> list[dict[str, Any]]:
+    """FoxESS fault records as {timestamp (ms), code, message}, oldest first. Records without a time are dropped."""
+    events = []
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        try:
+            ts = int(float(item.get("timestamp") or 0))
+        except (TypeError, ValueError):
+            continue
+        if ts > 0:
+            events.append({"timestamp": ts, "code": str(item.get("faultCode") or ""), "message": str(item.get("faultMessage") or "Inverter fault")})
+    return sorted(events, key=lambda e: e["timestamp"])
+
+
 def fault_history_raw(acc: StoredAccount, sn: str, day_iso: str) -> Any:
     """Fault records for one day. A finished day is read from the database; today's are shared for four minutes, like its readings."""
     final_ts = solar_day_final(day_iso)
@@ -232,13 +273,21 @@ def fault_history_raw(acc: StoredAccount, sn: str, day_iso: str) -> Any:
     shared = None if finished else get_cached(live_key, ttl=240)
     if shared is not None:
         return shared
-    with fetch_purpose(finished):
-        raw = foxess(acc).get_fault_history(sn, day_iso)
-    if finished:
-        put_history_day(sn, day_iso, {"faults": {"variable": "faults", "raw": raw}})
-    else:
-        set_cached(live_key, raw)
-    return raw
+    with _day_lock(sn, f"faults:{day_iso}"):
+        # Someone else may have fetched it while this one waited.
+        again = stored_copy(sn, day_iso, "faults", solar_day_final(day_iso)) if finished else None
+        if again is not None:
+            return again["raw"]
+        shared = None if finished else get_cached(live_key, ttl=240)
+        if shared is not None:
+            return shared
+        with fetch_purpose(finished):
+            raw = foxess(acc).get_fault_history(sn, day_iso)
+        if finished:
+            put_history_day(sn, day_iso, {"faults": {"variable": "faults", "raw": raw}})
+        else:
+            set_cached(live_key, raw)
+        return raw
 
 
 def fetch_monthly_daily_kwh(acc_cfg: StoredAccount, sn: str, year: int, month: int, refresh: bool = False, *, fail_on_error: bool = False, stored: dict[str, Any] | None = None) -> dict[str, float]:

@@ -1,0 +1,275 @@
+"""Why each plant's power line drops: stops (nothing made, or no readings) with what the inverter recorded, and on the last day asked
+for, stretches well under what is usual for that time, checked against its own panel readings, earlier days and solar model, with plants
+close by as support (solar_model.cloud), and its daily shade hours.
+
+The fault log and the electrical readings are only asked for on a plant-day that needs them, so a smooth day costs no extra FoxESS
+calls. No routes.
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from accounts_store import get_account_or_404
+from cache import run_in_pool
+from history_service import fault_history_raw, history_range, parse_faults
+from overview_service import overview_any_age
+from orientation_service import orientation_check_data
+from prediction_service import record_finish, record_verdicts
+from solar_model.cloud import NEXT_DOOR_KM, in_shade, judge, less_light, low_stretches, overlaps, usual_kw
+from solar_model.day_forecast import forecast_rest
+from solar_model.shade import clear_sky_kw
+from solar_model.site import resolve_site_profile
+from solar_model.stops import explain, find_stops
+from solar_model.timeutil import SOLAR_TIMEZONE, parse_foxess_time
+
+MAX_DAYS = 7
+EARLIER_DAYS = 14
+NEAR_KM = 2.0
+ELECTRICAL = ("RVolt", "pv1Volt", "pv1Current")
+
+
+def _midnight_ms(day: date) -> int:
+    return int(datetime.combine(day, datetime.min.time()).replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
+
+
+def _series(acc: Any, sn: str, day: date, *variables: str) -> dict[str, list[tuple[int, float]]]:
+    begin = _midnight_ms(day)
+    out: dict[str, list[tuple[int, float]]] = {}
+    for series in history_range(acc, sn, begin, begin + 86_400_000 - 1000, list(variables)):
+        for pt in series.get("data", []) or []:
+            at = parse_foxess_time(str(pt.get("time", "")))
+            try:
+                value = float(pt.get("value"))
+            except (TypeError, ValueError):
+                continue
+            if at is not None:
+                out.setdefault(series.get("variable"), []).append((at.hour * 60 + at.minute, value))
+    return out
+
+
+def _faults(acc: Any, sn: str, day: date) -> list[tuple[int, str]] | None:
+    try:
+        raw = fault_history_raw(acc, sn, day.isoformat())
+    except Exception:
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("faults"), list):
+        return None
+    midnight = _midnight_ms(day)
+    return [((e["timestamp"] - midnight) // 60_000, e["message"]) for e in parse_faults(raw["faults"])]
+
+
+def _place(acc: Any) -> tuple[float, float] | None:
+    meta = acc.site_meta or {}
+    try:
+        return float(meta["latitude"]), float(meta["longitude"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    east = math.radians(b[1] - a[1]) * math.cos(math.radians((a[0] + b[0]) / 2))
+    return 6371 * math.hypot(east, math.radians(b[0] - a[0]))
+
+
+def _kw(acc: Any, sn: str, day: date) -> list[tuple[int, float]]:
+    return _series(acc, sn, day, "generationPower").get("generationPower", [])
+
+
+def _earlier(acc: Any, sn: str, day: date) -> list[list[tuple[int, float]]]:
+    """Output readings of each of the fortnight before this day (finished days, so they come from the database)."""
+    begin = _midnight_ms(day - timedelta(days=EARLIER_DAYS))
+    days: dict[str, list[tuple[int, float]]] = {}
+    try:
+        found = history_range(acc, sn, begin, _midnight_ms(day) - 1000, ["generationPower"])
+    except Exception:
+        return []
+    for series in found:
+        for pt in series.get("data", []) or []:
+            at = parse_foxess_time(str(pt.get("time", "")))
+            try:
+                value = float(pt.get("value"))
+            except (TypeError, ValueError):
+                continue
+            if at is not None:
+                days.setdefault(at.date().isoformat(), []).append((at.hour * 60 + at.minute, value))
+    return list(days.values())
+
+
+def _clear_kw(acc: Any, day: date, minute: int) -> float | None:
+    """What the solar model for this roof says a clear sky gives at this time."""
+    here = _place(acc)
+    profile = resolve_site_profile(acc.site_meta, acc.array_spec)
+    if not here or not acc.dc_capacity_kwp or profile.get("tiltDeg") is None or profile.get("facingDeg") is None:
+        return None
+    return clear_sky_kw(here[0], here[1], day, minute / 60 - 0.25, float(profile["tiltDeg"]), float(profile["facingDeg"]), float(acc.dc_capacity_kwp))
+
+
+def _level(acc: Any, sn: str, day: date) -> tuple[Any, bool]:
+    """What this plant should be making at a minute of the day: its own better days, or the solar model when it has too few.
+    Also whether that came from its own days."""
+    earlier = _earlier(acc, sn, day)
+    own = usual_kw(earlier, 12 * 60) is not None
+    held: dict[int, float | None] = {}
+
+    def level(minute: int) -> float | None:
+        if minute not in held:
+            held[minute] = usual_kw(earlier, minute) if own else _clear_kw(acc, day, minute)
+        return held[minute]
+
+    return level, own
+
+
+def _shade_hours(acc: Any) -> list[dict[str, Any]]:
+    try:
+        return (orientation_check_data(acc.id).get("hourProfile") or {}).get("lowWindows") or []
+    except Exception:
+        return []
+
+
+def _low(acc: Any, sn: str, readings: list[tuple[int, float]], day: date, others: list[tuple[Any, str]], electrical: Any,
+         faults_for: Any, stops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Stretches well under usual, each with the verdict, and the daily shade hours in which the day was short as usual."""
+    kwp = float(acc.dc_capacity_kwp or 0)
+    if kwp <= 0:
+        return []
+    windows = _shade_hours(acc)
+    level, own = _level(acc, sn, day)
+    # A restart after a stop climbs back for a few minutes: that belongs to the stop.
+    seen_readings = [(m, kw) for m, kw in readings if not any(s["from"] <= m <= s["to"] + 10 for s in stops if s["kind"] == "zero")]
+    found = low_stretches(seen_readings, level, kwp)
+    shade = []
+    for w in windows:
+        first, last = int(w["from"] * 60), int(w["to"] * 60)
+        got = [(kw, _clear_kw(acc, day, m)) for m, kw in readings if first <= m < last]
+        got = [(kw, clear) for kw, clear in got if clear]
+        if got and sum(kw for kw, _ in got) < 0.75 * sum(c for _, c in got):
+            shade.append({"kind": "drop", "cause": "shade", "from": first, "to": min(last, max(m for m, _ in readings)), "open": False,
+                          "kw": round(sum(k for k, _ in got) / len(got), 2), "clear": round(sum(c for _, c in got) / len(got), 2),
+                          "days": w.get("days"), "lowDays": w.get("lowDays"), "fell": [], "nextDoorHeld": [], "checked": 0})
+    if not found:
+        return shade
+    here = _place(acc)
+    near = []
+    for other, other_sn in others if here else []:
+        there = _place(other)
+        if other.id != acc.id and there and _km(here, there) <= NEAR_KM and other.dc_capacity_kwp:
+            try:
+                other_level, _ = _level(other, other_sn, day)
+                theirs = _kw(other, other_sn, day)
+                near.append((other, _km(here, there), other_level, low_stretches(theirs, other_level, float(other.dc_capacity_kwp))))
+            except Exception:
+                pass
+    got = electrical()
+    faults = faults_for()
+    out = []
+    for stretch in found:
+        # A shortfall the inverter logged a fault for is explained by the fault, not by the sky.
+        if any(stretch["from"] - 6 <= m <= stretch["to"] + 5 for m, _ in faults or []):
+            continue
+        # Inside shade hours already shown as shade there is nothing more that can honestly be said.
+        if shade and in_shade(stretch, [{"from": s["from"] / 60, "to": s["to"] / 60} for s in shade]):
+            continue
+        fell, held, checked = [], [], 0
+        for other, km, other_level, theirs in near:
+            # A neighbour counts only if it usually makes at least half as much for its size then: a shaded roof has little to lose.
+            their_usual = other_level(stretch["from"])
+            if their_usual is None or their_usual / float(other.dc_capacity_kwp) < 0.5 * stretch["usual"] / kwp:
+                continue
+            checked += 1
+            if any(overlaps(stretch, t) for t in theirs):
+                fell.append(other.name)
+            elif km <= NEXT_DOOR_KM:
+                held.append(other.name)
+        light = less_light(stretch, got.get("pv1Volt", []), readings)
+        out.append({"kind": "drop", "cause": judge(light, stretch, in_shade(stretch, windows)), "from": stretch["from"], "to": stretch["to"],
+                    "open": stretch["open"] and day == datetime.now(SOLAR_TIMEZONE).date(), "kw": round(stretch["kw"], 2),
+                    "usual": round(stretch["usual"], 2), "lost": round(stretch["lost"], 2), "ownDays": own,
+                    "fell": fell, "nextDoorHeld": held, "checked": checked})
+    return out + shade
+
+
+def _one_day(acc: Any, sn: str, day: date, others: list[tuple[Any, str]] | None) -> list[dict[str, Any]]:
+    """`others` (plants with their inverter) is given when sharp falls should be looked at too."""
+    now = datetime.now(SOLAR_TIMEZONE)
+    readings = _kw(acc, sn, day)
+    stops = find_stops(readings, now.hour * 60 + now.minute if day == now.date() else None)
+    held: dict[str, Any] = {}
+
+    def electrical() -> dict[str, list[tuple[int, float]]]:
+        if not held:
+            try:
+                held.update(_series(acc, sn, day, *ELECTRICAL) or {"RVolt": []})
+            except Exception:
+                held["RVolt"] = []
+        return held
+
+    held_faults: list[Any] = []
+
+    def faults_for() -> list[tuple[int, str]] | None:
+        if not held_faults:
+            held_faults.append(_faults(acc, sn, day))
+        return held_faults[0]
+
+    told = [explain(s, faults_for()) for s in stops]
+    if any(s["cause"] in ("none", "unread") and s["kind"] == "zero" for s in told):
+        got = electrical()
+        told = [explain(s, faults_for(), got.get("RVolt"), got.get("pv1Volt")) for s in stops]
+    drops = _low(acc, sn, readings, day, others, electrical, faults_for, stops) if others is not None and readings else []
+    record_verdicts(acc.id, sn, day, drops)
+    midnight = _midnight_ms(day)
+    return sorted([{**s, "date": day.isoformat(), **{k: midnight + s[k] * 60_000 for k in ("from", "to", "at") if k in s}} for s in told + drops], key=lambda s: s["from"])
+
+
+def stops_data(account_ids: list[str], start_date: str, end_date: str) -> dict[str, Any]:
+    first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    last = min(last, datetime.now(SOLAR_TIMEZONE).date())
+    first = max(min(first, last), last - timedelta(days=MAX_DAYS - 1))
+    days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+    known = {a["id"]: a for a in overview_any_age().get("accounts", [])}
+
+    def inverter(account_id: str) -> str | None:
+        return next(iter(known.get(account_id, {}).get("devices", [])), {}).get("deviceSN")
+
+    others: list[tuple[Any, str]] = []
+    for account_id, item in known.items():
+        try:
+            if inverter(account_id):
+                others.append((get_account_or_404(account_id), inverter(account_id)))
+        except Exception:
+            pass
+
+    def one(account_id: str) -> dict[str, Any]:
+        acc = get_account_or_404(account_id)
+        sn = inverter(account_id)
+        stops: list[dict[str, Any]] = []
+        unread = []
+        for day in days:
+            try:
+                stops += _one_day(acc, sn, day, others if day == last else None) if sn else []
+                if sn and day == datetime.now(SOLAR_TIMEZONE).date():
+                    _forecast(acc, sn, day)  # logged for every plant looked at today, not only the ones whose page is open
+            except Exception:
+                unread.append(day.isoformat())
+        return {"id": account_id, "name": acc.name, "stops": stops, "unread": unread if sn else [d.isoformat() for d in days]}
+
+    return {"plants": run_in_pool(one, account_ids, 3)}
+
+
+def day_forecast_data(account_id: str) -> dict[str, Any]:
+    """Energy likely still to come today, from the plant's own last fortnight (solar_model.day_forecast)."""
+    acc = get_account_or_404(account_id)
+    snap = next((a for a in overview_any_age().get("accounts", []) if a["id"] == account_id), None)
+    sn = next(iter((snap or {}).get("devices", [])), {}).get("deviceSN")
+    found = _forecast(acc, sn, datetime.now(SOLAR_TIMEZONE).date()) if sn else None
+    return found or {"rest": None}
+
+
+def _forecast(acc: Any, sn: str, today: date) -> dict[str, Any] | None:
+    """The finish forecast, noted in the prediction log."""
+    readings = _kw(acc, sn, today)
+    found = forecast_rest(readings, _earlier(acc, sn, today))
+    record_finish(acc.id, sn, today, readings, found)
+    return found

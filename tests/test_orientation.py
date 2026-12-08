@@ -81,34 +81,70 @@ class OrientationFitTest(unittest.TestCase):
         self.assertEqual(res["verdict"], "unknown")
 
 
-if __name__ == "__main__":
-    unittest.main()
+def _shade_inputs(share=lambda slot: 1.0, days=8, sky=1.0):
+    from solar_model.shade import clear_sky_kw
+    power, sunlight = {}, {}
+    for d in _days(days):
+        for slot in [7 + i / 2 for i in range(20)]:
+            power[(d, slot)] = sky * share(slot) * clear_sky_kw(LAT, LON, d, slot, 6, 213, 3.66)
+        for h in range(7, 18):
+            sunlight[(d, h)] = sky * geo.clear_sky_ghi(geo.sun_position(LAT, LON, d, h - 0.5)[0])
+    return power, sunlight
+
+
+class ShadeTest(unittest.TestCase):
+    def _find(self, power, sunlight):
+        from solar_model.shade import find_shade
+        return find_shade(power, sunlight, LAT, LON, 6, 213, 3.66)
+
+    def test_a_shadow_over_most_of_the_day_is_reported_whole(self):
+        res = self._find(*_shade_inputs(lambda slot: 0.4 if slot < 14 else 0.95))
+        self.assertEqual([(w["from"], w["to"]) for w in res["windows"]], [(8, 14)])
+        self.assertEqual(res["windows"][0]["pct"], 40)
+        self.assertEqual(res["windows"][0]["look"], "south-east to south-west")
+
+    def test_the_proof_shows_each_day(self):
+        res = self._find(*_shade_inputs(lambda slot: 0.4 if slot < 14 else 0.95))
+        self.assertEqual((res["windows"][0]["lowDays"], res["windows"][0]["days"]), (8, 8))
+        self.assertEqual(len(res["byDay"]), 8)
+        row = res["byDay"][0]
+        self.assertEqual((row["low"], row["rest"], row["sky"]), (40, 95, 100))
+
+    def test_an_afternoon_shadow(self):
+        res = self._find(*_shade_inputs(lambda slot: 0.45 if slot >= 13 else 0.9))
+        self.assertEqual([(w["from"], w["to"]) for w in res["windows"]], [(13, 16)])
+
+    def test_a_healthy_plant_has_no_window(self):
+        res = self._find(*_shade_inputs())
+        self.assertTrue(res["judged"])
+        self.assertEqual(res["windows"], [])
+
+    def test_cloud_on_some_days_is_not_shade(self):
+        power, sunlight = _shade_inputs()
+        for key in list(power):
+            if key[0] in _days(5):
+                power[key] *= 0.3
+        self.assertEqual(self._find(power, sunlight)["windows"], [])
+
+    def test_a_cloudy_fortnight_is_not_judged(self):
+        res = self._find(*_shade_inputs(sky=0.5))
+        self.assertEqual((res["judged"], res["windows"]), (False, []))
+
+    def test_too_few_days_are_not_judged(self):
+        self.assertFalse(self._find(*_shade_inputs(lambda slot: 0.4, days=3))["judged"])
 
 
 class HourProfileTest(unittest.TestCase):
-    def test_a_morning_shadow_is_found_on_most_days_and_nothing_else_is_flagged(self):
+    def test_hours_and_days_seen(self):
         from solar_model.profile import hour_profile
-        obs = _observations(15, 213, morning_factor=0.6)
-        res = hour_profile(obs, LAT, LON, 15, 213)
-        self.assertEqual(len(res["lowWindows"]), 1)
-        w = res["lowWindows"][0]
-        self.assertLessEqual(w["to"], 10)
-        self.assertGreaterEqual(w["days"], 5)
-        self.assertLess(w["medianPct"], 85)
-
-    def test_a_healthy_plant_has_no_low_window(self):
-        from solar_model.profile import hour_profile
-        res = hour_profile(_observations(15, 213), LAT, LON, 15, 213)
-        self.assertEqual(res["lowWindows"], [])
-
-    def test_a_cloudy_hour_on_one_day_is_not_a_pattern(self):
-        from solar_model.profile import hour_profile
-        obs = _observations(15, 213)
-        for o in obs:
-            if o["date"] == obs[0]["date"] and o["hour"] in (9, 10):
-                o["kw"] *= 0.4
-        self.assertEqual(hour_profile(obs, LAT, LON, 15, 213)["lowWindows"], [])
+        res = hour_profile(_observations(15, 213))
+        self.assertEqual(res["days"], 7)
+        self.assertIn(11, [h["hour"] for h in res["hours"]])
 
     def test_no_data_gives_an_empty_profile(self):
         from solar_model.profile import hour_profile
-        self.assertEqual(hour_profile([], LAT, LON, 15, 213)["days"], 0)
+        self.assertEqual(hour_profile([])["days"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

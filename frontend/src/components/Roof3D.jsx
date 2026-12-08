@@ -3,6 +3,7 @@ import { Pause, Play } from 'lucide-react';
 import { sunHours, sunPosition } from '../sunPosition';
 import { retryImport } from '../lazyRetry';
 import { facingWords } from '../roofAngleReading';
+import { clockOf } from '../shadeWords';
 
 // A roof in 3D, drawn in SVG: the house, the panels at their entered direction and tilt, the sun where it really is, and the shadow the
 // panels throw. World axes are metres: x east, y north, z up. The panel layout (one row) is a drawing, not a survey of the roof.
@@ -108,7 +109,7 @@ function Scene({ lat, lon, date, hour, facing, tilt, panels, white, mounting, ya
         return (
           <g key={i}>
             <polygon points={pts([...arcPts, ...foot])} fill="#ef4444" fillOpacity="0.14" stroke="#ef4444" strokeOpacity="0.6" strokeDasharray="4 4" />
-            <text x={lx} y={ly - 10} textAnchor="middle" fontSize={11 * words} fill="#f87171">low {pad(w.from)}-{pad(w.to)}h</text>
+            <text x={lx} y={ly - 10} textAnchor="middle" fontSize={11 * words} fill="#f87171">low {clockOf(w.from)}-{clockOf(w.to)}</text>
           </g>
         );
       })}

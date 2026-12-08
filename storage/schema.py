@@ -218,6 +218,20 @@ def _initialize_storage() -> None:
                 PRIMARY KEY (day, source, plant, reason, detail)
             )
         """)
+        # What the app predicted (said) and, once the day was over, how it turned out (outcome). Both JSON.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS prediction_log (
+                workspace_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                day TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                slot INTEGER NOT NULL,
+                made_at BIGINT NOT NULL,
+                said TEXT NOT NULL,
+                outcome TEXT,
+                PRIMARY KEY (workspace_id, account_id, day, kind, slot)
+            )
+        """)
         if mode == "sqlite":
             conn.commit()
 

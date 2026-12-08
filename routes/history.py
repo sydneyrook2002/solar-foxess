@@ -14,12 +14,10 @@ from analytics import SOLAR_TIMEZONE
 from cache import get_cached as _get_cached
 from cache import set_cached as _set_cached
 from foxess_client import FoxESSError
-from foxess_gateway import foxess
-from history_service import days_series as _days_series
+from history_service import days_series as _days_series, history_range as _history_range
 from history_service import fault_history_raw as _fault_history_raw
+from history_service import parse_faults
 from history_service import report_raw as _report_raw
-from sun import solar_day_final as _solar_day_final
-from windows import local_ms as _local_ms
 from windows import resolve_window as _resolve_window
 
 router = APIRouter()
@@ -92,53 +90,19 @@ def get_device_history(
         end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
         data = [{"deviceSN": sn, "datas": [merged[v] for v in var_list if v in merged]}]
         return _set_cached(cache_key, {"hours": hours, "begin": begin_ms, "end": end_ms, "data": data})
+    # Any other window (a time of day, or the last N hours) is cut from the same whole days: database first, FoxESS only for what is missing.
     if start_date or end_date:
         begin_dt, end_dt = _resolve_window(start_date, end_date or start_date, days=1)
         begin_ms = int(begin_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
         end_ms = int(end_dt.replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
-        cache_key = f"history:{account_id}:{sn}:range:{begin_ms}:{end_ms // 60_000}:{','.join(var_list)}"
-        window_days = [(begin_dt.date() + timedelta(days=i)).isoformat() for i in range((end_dt.date() - begin_dt.date()).days + 1)]
-        if all(time.time() >= _solar_day_final(d) for d in window_days):
-            # A custom time range inside finished days is cut from the stored whole days, so it never calls FoxESS again.
-            cached = _get_cached(cache_key)
-            if cached is not None:
-                return cached
-            day_list = [(begin_dt.date() + timedelta(days=i)).isoformat() for i in range((end_dt.date() - begin_dt.date()).days + 1)]
-            try:
-                per_day = _days_series(acc, sn, day_list, var_list)
-            except FoxESSError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
-            merged: dict[str, dict[str, Any]] = {}
-            for series_map in per_day:
-                for v, series in series_map.items():
-                    slot = merged.setdefault(v, {**{k: val for k, val in series.items() if k != "data"}, "data": []})
-                    for pt in series.get("data", []):
-                        try:
-                            ts = _local_ms(pt["time"])
-                            if ts is None:
-                                continue
-                        except (KeyError, ValueError):
-                            continue
-                        if begin_ms <= ts <= end_ms:
-                            slot["data"].append(pt)
-            data = [{"deviceSN": sn, "datas": [merged[v] for v in var_list if v in merged]}]
-            return _set_cached(cache_key, {"hours": hours, "begin": begin_ms, "end": end_ms, "data": data})
     else:
         end_ms = int(time.time() * 1000)
         begin_ms = end_ms - hours * 3600 * 1000
-        cache_key = f"history:{account_id}:{sn}:{hours}:{','.join(var_list)}"
-
-    cached = _get_cached(cache_key)
-    if cached is not None:
-        return cached
-
-    client = foxess(acc)
     try:
-        data = client.get_history_data(sn=sn, variables=var_list, begin_ms=begin_ms, end_ms=end_ms)
+        data = [{"deviceSN": sn, "datas": _history_range(acc, sn, begin_ms, end_ms, var_list)}]
     except FoxESSError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-    return _set_cached(cache_key, {"hours": hours, "begin": begin_ms, "end": end_ms, "data": data})
+    return {"hours": hours, "begin": begin_ms, "end": end_ms, "data": data}
 
 
 @router.get("/api/accounts/{account_id}/devices/{sn}/faults")
@@ -162,21 +126,6 @@ def get_device_faults(account_id: str, sn: str, day: date) -> dict[str, Any]:
     records = data.get("faults") if isinstance(data, dict) else None
     if not isinstance(records, list):
         return {"state": "unavailable", "events": []}
-    events = []
-    for item in records:
-        if not isinstance(item, dict):
-            continue
-        raw_ts = item.get("timestamp")
-        try:
-            ts_num = int(float(raw_ts)) if raw_ts is not None else 0
-        except (TypeError, ValueError):
-            ts_num = 0
-        if ts_num <= 0:
-            continue
-        events.append({
-            "timestamp": ts_num,
-            "code": str(item.get("faultCode") or ""),
-            "message": str(item.get("faultMessage") or "Inverter fault"),
-        })
+    events = parse_faults(records)
     state = "available" if events else "empty"
-    return _set_cached(cache_key, {"state": state, "events": sorted(events, key=lambda item: item["timestamp"])})
+    return _set_cached(cache_key, {"state": state, "events": events})

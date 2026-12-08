@@ -21,6 +21,14 @@ DIAGNOSTIC_VARIABLES = [
 ]
 
 
+# Every reading any screen or check uses. When FoxESS has to be asked about a day at all, it is asked for all of these in that one call, so
+# the next screen finds them already here instead of asking again.
+HISTORY_VARIABLES = list(dict.fromkeys([
+    *DIAGNOSTIC_VARIABLES, "generation", "RPower",
+    *[f"pv{index}{metric}" for index in (1, 2, 3) for metric in ("Volt", "Current", "Power")],
+]))
+
+
 EVIDENCE_VARIABLES = {
     **{f"pv{index}{metric}": (unit, f"PV{index} {label}")
        for index in range(1, 25) for metric, unit, label in

@@ -86,6 +86,9 @@ def _assemble_from_days(base: str, begin_date: date, end_date: date, today_ist: 
         if not got:
             return None
         entry, fetched = got
+        # Flat-ground sunlight saved under a tilted roof's key (a failed request once fell back to it) cannot answer for that roof.
+        if ":True:" in base and not (entry.get("meta") or {}).get("tiltedPlane"):
+            return None
         fresh = bool(entry.get("final")) or time.time() - fetched < WEATHER_TTL_SECONDS
         if not fresh and not allow_stale:
             return None
@@ -410,6 +413,10 @@ def fetch_hourly_solar_weather(
             print(f"[weather] {_last_wx_error}", flush=True)
             payload = None
 
+    if payload is not None and use_tilted and not payload["tiltedPlane"]:
+        # The roof-angle request failed and only flat-ground sunlight came back: prefer an older proper copy, and keep nothing of this,
+        # so the next look asks again.
+        return _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True) or payload
     if payload is not None:
         with _lock:
             _wx_cache[cache_key] = (now, payload)

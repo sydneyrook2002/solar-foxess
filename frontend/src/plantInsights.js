@@ -3,6 +3,7 @@ import { believableFit, directionSentence } from './roofAngleReading.js';
 // Each finding carries a plain-language explanation (learn) so the page teaches as well as reports.
 import { clippedRun } from './electricalDiagnosis.js';
 import { MIN_AFTER_DAYS } from './soilingEvidence.js';
+import { lookTimes, partOfDay, shortfalls, spanOf } from './shadeWords.js';
 const pct = (v) => `${Math.round(v)}%`;
 const kwh = (v) => `${v.toFixed(1)} kWh`;
 
@@ -255,10 +256,8 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
     // face another way.
     const windows = orient?.hourProfile?.lowWindows || [];
     const leanOff = windows.length > 0;
-    const afternoonStrong = leanOff && windows[0].to <= 12;   // the low hours are in the morning
-    const hh = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
     const cause = leanOff
-      ? ` Against this roof's own sunlight model it is consistently low at ${windows.map((w) => `${hh(w)} (about ${w.medianPct}% of its usual level, low on ${w.lowDays} of ${w.days} days)`).join(' and ')}, while the rest of the day is close to normal, so the panels and inverter can deliver. ${directionSentence(orient) ? ` ${directionSentence(orient)}` : believableFit(orient) ? 'A roof leaning another way would explain that, so either the direction entered in Settings is wrong or something shades it then.' : 'No believable roof angle explains it, so a fixed shadow at those hours is the likelier cause.'}${windows.some((w) => w.days < 8) ? ` Only ${Math.min(...windows.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`
+      ? ` Judged on this roof's own sunlight, ${shortfalls(windows)}.${partOfDay(windows) ? ' It does better at other times, so the panels and inverter can deliver.' : ''} ${directionSentence(orient) ? directionSentence(orient) : believableFit(orient) ? 'A roof leaning another way would explain that, so either the direction entered in Settings is wrong or something shades it then.' : 'No believable roof angle explains it, so a fixed shadow at that time is the likelier cause.'}${windows.some((w) => w.days < 8) ? ` Only ${Math.min(...windows.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`
       : '';
     out.push({
       key: 'fleet', tone: level <= 70 ? 'issue' : 'watch', rank: 0,
@@ -267,23 +266,21 @@ export function buildInsights({ isToday = true, date, account, flow, weather, pr
       learn: {
         what: `Its performance ratio (energy made against the sunlight it received) is compared two ways: with the plants that share its sky on the same days, and with a fixed reference taken from all plants on clear days.${direction} The other checks on this page compare the plant with its own normal, so a shortfall that has always been there looks normal to them. These two do not.`,
         why: 'A permanent gap this large usually means one of: the roof direction or tilt is not what is entered, a fixed shadow (look at the Shade tracker, which also checks the direction), a weak or disconnected string (compare the PV current with the others), or an export limit or cap.',
-        action: leanOff ? `Stand on the roof with a phone compass and note the real direction and slope, then look ${afternoonStrong ? 'east' : 'west'} for trees, tanks or walls that shade the panels ${afternoonStrong ? 'before' : 'after'} midday. If the direction differs from Settings, correct it and the expected output will follow. Then check the Shade tracker's roof-direction line.` : 'Open the Shade tracker and read its roof-direction line. Then check on the roof: compass direction and slope, and anything shading the panels in the morning. Compare the PV1 current and voltage of this plant with another plant at the same hour in Compare, and ask the installer whether an export limit is set.',
+        action: leanOff ? `Stand on the roof with a phone compass and note the real direction and slope, then look ${lookTimes(windows)} for trees, tanks or walls that shade the panels. If the direction differs from Settings, correct it and the expected output will follow. Then check the Shade tracker's roof-direction line.` : 'Open the Shade tracker and read its roof-direction line. Then check on the roof: compass direction and slope, and anything shading the panels in the morning. Compare the PV1 current and voltage of this plant with another plant at the same hour in Compare, and ask the installer whether an export limit is set.',
       },
     });
   }
   const lowWins = orient?.hourProfile?.lowWindows || [];
   if (lowWins.length) {
-    const hh = (w) => `${String(w.from).padStart(2, '0')}:00 to ${String(w.to).padStart(2, '0')}:00`;
-    const morning = lowWins[0].to <= 12;
     const unverifiedSite = account?.siteSource === 'community' || account?.dcSource === 'community';
     out.push({
       key: 'roofdir', tone: 'watch', rank: 1,
-      title: directionSentence(orient) ? `${lowWins.map(hh).join(' and ')} is low, but other hours are far above the model: the roof angle may be wrong` : `${lowWins.map(hh).join(' and ')} runs well below the rest of the day on most days`,
-      body: `Against the sunlight model for this roof as entered in Settings, ${lowWins.map((w) => `${hh(w)} makes about ${w.medianPct}% of this plant's usual level (low on ${w.lowDays} of ${w.days} days)`).join(' and ')}. A dip that comes at the same hours every day is not cloud. ${directionSentence(orient) ? directionSentence(orient) : believableFit(orient) ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : `No believable roof angle explains it, so a fixed shadow at those hours is the likelier cause${unverifiedSite ? ', but the roof details came from another user, so check the real direction and slope too' : ''}.`}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
+      title: directionSentence(orient) ? `${lowWins.map(spanOf).join(' and ')} is low, but other hours are far above the model: the roof angle may be wrong` : `Likely shade from ${lowWins.map(spanOf).join(' and ')}`,
+      body: `Judged on this roof's own sunlight, as entered in Settings, ${shortfalls(lowWins)}. A shortfall that is there even on good days is not cloud. ${directionSentence(orient) ? directionSentence(orient) : believableFit(orient) ? 'A roof leaning another way would explain it, so either the direction entered is wrong or something shades it then.' : `No believable roof angle explains it, so a fixed shadow at that time is the likelier cause${unverifiedSite ? ', but the roof details came from another user, so check the real direction and slope too' : ''}.`}${lowWins.some((w) => w.days < 8) ? ` Only ${Math.min(...lowWins.map((w) => w.days))} finished days are behind this so far, so it is early.` : ''}`,
       learn: {
-        what: 'Every hour of the day is compared with what the sunlight model says this roof should give at that hour, on all of its finished days, in any weather. Other plants are not used: roofs that face another way follow a different shape.',
-        why: 'The rest of the day is close to normal, so the panels, strings and inverter can deliver. A shadow can only lower output, so the usual causes are a fixed shadow at those hours or a roof direction or tilt that differs from Settings.',
-        action: `Look ${morning ? 'east' : 'west'} at that hour for trees, tanks or walls, and check the roof's real compass direction and slope against Settings.`,
+        what: 'Each half hour from 08:00 to 16:00 is compared with what a healthy plant of this size, at this roof angle, makes under a clear sky. It is judged on the better days of the last two weeks, so cloud does not count. No other plant is used.',
+        why: 'A healthy roof gets close on its good days. A shadow can only lower output and comes back at the same time every day, so the usual causes are a fixed shadow or a roof direction or tilt that differs from Settings.',
+        action: `Look ${lookTimes(lowWins)} for trees, tanks or walls, and check the roof's real compass direction and slope against Settings.`,
       },
     });
   }

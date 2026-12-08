@@ -224,7 +224,6 @@ export default function App() {
   const totalDcKwp = Number(
     accounts.reduce((acc, a) => acc + (Number(a.totals?.dcCapacityKwp || a.dcCapacityKwp) || 0), 0).toFixed(2)
   );
-  const sizedCount = accounts.filter((a) => Number(a.totals?.dcCapacityKwp || a.dcCapacityKwp) > 0).length;
   const totalAcKw = Number(
     accounts.reduce((acc, a) => acc + (Number(a.totals?.inverterCapacityKw) || 0), 0).toFixed(2)
   );
@@ -234,7 +233,7 @@ export default function App() {
       ? 'Add your first FoxESS plant in Settings'
       : accounts.length === 1
         ? `${accounts[0].name}${capLabel ? ` · ${capLabel}` : ''}`
-        : `${accounts.length}-Plant Fleet${capLabel ? ` · ${capLabel}${sizedCount < accounts.length ? ` (${sizedCount} of ${accounts.length} plants sized)` : ' Total'}` : ''}`;
+        : `${accounts.length} plants`;
 
   const handleSelectAccount = (accountId) => {
     if (accountId !== selectedAccountId) window.scrollTo(0, 0);

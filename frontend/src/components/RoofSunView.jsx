@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { sunPosition } from '../sunPosition';
 import Roof3D from './Roof3D';
 import { aboveModel, believableFit, directionSentence, facingWords, oneSidedShortfall, twoCauses } from '../roofAngleReading';
+import { shortfall, spanOf } from '../shadeWords';
 
 // Roof and sun in one place, so a verdict can be checked against the numbers it rests on:
 //  - the roof in 3D (Roof3D) with the sun's path coloured by how the plant did at each hour, and the hours that run low shaded red;
@@ -60,6 +61,7 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   const lows = orient?.hourProfile?.lowWindows || [];
   const aboves = aboveModel(orient);
   const wedges = lows.map((w) => ({ w, a: sunPosition(lat, lon, date, w.from + 0.2), b: sunPosition(lat, lon, date, w.to - 0.2) }));
+  const judged = !!orient?.hourProfile?.shadeJudged;
 
   // The reading, in one place with its evidence.
   const ref = Number(weather?.referencePrFactor); const own = Number(weather?.expectedPrFactor);
@@ -72,14 +74,14 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   const rowsAll = hours.filter((h) => h.realKw != null && h.modelKw > 0);
   const overallPct = rowsAll.length ? (100 * rowsAll.reduce((t, h) => t + h.realKw, 0)) / rowsAll.reduce((t, h) => t + h.modelKw, 0) : null;
   const bigGap = overallPct != null && overallPct < 75;
-  const tone = dirWrong ? 'watch' : lows.length ? 'watch' : hours.length ? 'good' : 'info';
+  const tone = dirWrong ? 'watch' : lows.length ? 'watch' : hours.length && judged ? 'good' : 'info';
   const headline = bigGap ? `Output is only about ${Math.round(overallPct)}% of what the sun should give` : dirWrong ? (unverified ? 'The roof details may be wrong' : 'The roof angle may not be as entered')
-    : lows.length ? 'A low spot that repeats: possibly a fixed shadow'
-      : hours.length ? 'Nothing unusual by the hour' : 'Not enough finished days to read the hours yet';
+    : lows.length ? 'A low stretch that repeats: likely a fixed shadow'
+      : hours.length && judged ? 'No sign of shade' : 'Not enough finished days to look for shade yet';
   const evidence = [];
   for (const { w, a, b } of wedges) {
     const top = Math.max(a.elevation, b.elevation);
-    evidence.push(<>{pad(w.from)}-{pad(w.to)}h makes <b>{w.medianPct}%</b> of what this plant manages in a typical hour, low on {w.lowDays} of {w.days} days. The sun is then {facingWords(a.azimuth) === facingWords(b.azimuth) ? facingWords(a.azimuth) : `${facingWords(a.azimuth)} to ${facingWords(b.azimuth)}`}, up to {Math.round(top)}° high, so a blocker would have to rise above {Math.round(top)}° as seen from the panels ({(Math.tan((top * Math.PI) / 180) * 10).toFixed(1)} m of height per 10 m of distance).{top > 40 ? ' That is steep: only a tall object right beside the panels would do it.' : ''}</>);
+    evidence.push(<>Short {shortfall(w)}. The sun is then {facingWords(a.azimuth) === facingWords(b.azimuth) ? facingWords(a.azimuth) : `${facingWords(a.azimuth)} to ${facingWords(b.azimuth)}`}, up to {Math.round(top)}° high, so a blocker would have to rise above {Math.round(top)}° as seen from the panels ({(Math.tan((top * Math.PI) / 180) * 10).toFixed(1)} m of height per 10 m of distance).{top > 40 ? ' That is steep: only a tall object right beside the panels would do it.' : ''}</>);
   }
   if (aboves) evidence.push(<>{pad(aboves.from)}-{pad(aboves.to)}h makes <b>{Math.round(aboves.min)}% to {Math.round(aboves.max)}%</b> of what a roof facing {facingWords(facing)} gets. Shade cannot raise output above the model, so the direction may be off too, though at a low tilt it explains little.</>);
   if (orient?.entered?.rms != null) {
@@ -88,7 +90,7 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
       : best ? <>Direction check on clear hours: as entered it is off by about <b>{off}%</b> hour to hour. Facing {point(best.facingDeg)}, tilted {Math.round(best.tiltDeg)}°, would be off by only <b>{Math.round(best.rms * 100)}%</b>.</>
         : <>Direction check on clear hours: as entered it is off by about <b>{off}%</b> hour to hour, and no believable roof angle fixes that. Something other than direction is involved: shade, an inverter limit or two roof planes.</>);
   }
-  if (!lows.length && !aboves && hours.length) evidence.push(<>No hour stands out from the rest of the day, so the output does not point to a shadow.</>);
+  if (!lows.length && !aboves && judged) evidence.push(<>No half hour falls far short on good days, so the output does not point to a shadow.</>);
 
   const chip = (label, value, sub) => <div className="pd-rs-chip"><small>{label}</small><b>{value}</b>{sub && <span>{sub}</span>}</div>;
   // What the output alone says about the way the panels face. Usually nothing, on low roofs, and then it says so.
@@ -108,7 +110,7 @@ export default function RoofSunView({ orient, weather, date, unverified = false 
   if (shade) plain.push(`${twoCauses(shade)} Look at the panels at about ${shade.side === 'morning' ? '10 am' : '3 pm'} on a sunny day, and check the roof's direction and slope.`);
   else if (bigGap) plain.push(`A gap this size is mostly not about direction: at ${tilt != null ? `${Math.round(tilt)}° tilt` : 'a low tilt'} the compass direction moves the prediction very little. Check shade and any inverter limit first.${dirWrong ? ' The uneven shape is a smaller hint that the direction may also be off.' : ''}`);
   else if (dirWrong) plain.push(unverified ? 'That shape is what a roof facing a different way looks like, and the details came from another user, so check the real direction first.' : 'That shape is what a roof facing a different way looks like: check the real direction with a phone compass.');
-  else if (lows.length) plain.push(`One time of day runs low on most days (${lows.map((w) => `${pad(w.from)}-${pad(w.to)}h`).join(', ')}), which points to something blocking the sun from the ${facingWords(wedges[0].a.azimuth)}.`);
+  else if (lows.length) plain.push(`It falls short on most days from ${lows.map(spanOf).join(' and ')}, which points to something blocking the sun from the ${lows.map((w) => w.look).join(' and the ')}.`);
   else if (overall != null && overall >= 85) plain.push('Every hour is close to what the sun should give. Nothing to fix.');
   const hasBars = table.length >= 3;
   const view = tab === 'hours' && hasBars ? 'hours' : 'sun';

@@ -42,7 +42,7 @@ if not _log.handlers:
 SYNC_TABLES = [
     "accounts", "plant_details_history", "plant_share_invites", "user_plant_links", "settings", "users",
     "workspace_settings", "workspace_users", "workspace_email_tokens", "cleaning_logs", "weather_cache",
-    "device_history", "foxess_usage", "usage_log",
+    "device_history", "foxess_usage", "usage_log", "prediction_log",
 ]
 _WRITE_WORDS = {"INSERT", "UPDATE", "DELETE", "REPLACE"}
 SYNC_INTERVAL_SECONDS = 3.0

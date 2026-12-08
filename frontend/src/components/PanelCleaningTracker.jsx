@@ -312,7 +312,7 @@ export default function PanelCleaningTracker({
           <p className="sp-muted-line">
             {data?.weatherAvailable
               ? 'Normalized against Open-Meteo sky irradiance so cloudy days stay separated from panel dust & wash recovery.'
-              : 'Track wash dates against daily yield & fleet baseline so you can see wash recovery and when dust builds up again.'}
+              : 'Track wash dates against daily yield so you can see wash recovery and when dust builds up again.'}
           </p>
         </div>
         <div className="sp-flow-badges">

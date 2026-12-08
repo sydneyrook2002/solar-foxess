@@ -214,6 +214,18 @@ export function resolveLocation(query) {
   return jsonRequest('/api/location/resolve', 'POST', { query });
 }
 
+export function getCompareModel({ accountIds, startDate, endDate }) {
+  const params = new URLSearchParams({ start_date: startDate, end_date: endDate });
+  accountIds.forEach((id) => params.append('account_ids', id));
+  return fetchJson(`/api/compare/model?${params.toString()}`);
+}
+
+export function getStops({ accountIds, startDate, endDate }) {
+  const params = new URLSearchParams({ start_date: startDate, end_date: endDate });
+  accountIds.forEach((id) => params.append('account_ids', id));
+  return fetchJson(`/api/compare/stops?${params.toString()}`);
+}
+
 export function getAccountWeather(accountId, opts = {}) {
   const params = new URLSearchParams();
   if (opts.startDate) {
@@ -274,4 +286,8 @@ export function getDiagnostics(options) {
 export function getExportUrl(kind, options) {
   const path = kind === 'csv' ? '/api/export/telemetry.csv' : '/api/export/diagnostics.json';
   return `${path}?${diagnosticParams(options)}`;
+}
+
+export function getDayForecast(accountId) {
+  return fetchJson(`/api/accounts/${accountId}/day-forecast`);
 }

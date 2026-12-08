@@ -6,6 +6,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { sunHours, sunPosition } from '../sunPosition';
+import { clockOf } from '../shadeWords';
 
 const rad = (d) => (d * Math.PI) / 180;
 const dir = (az, el) => new THREE.Vector3(Math.sin(rad(az)) * Math.cos(rad(el)), Math.sin(rad(el)), -Math.cos(rad(az)) * Math.cos(rad(el)));
@@ -186,7 +187,7 @@ function buildScene(renderer, config, { small }) {
       for (let i = 1; i < arc.length; i += 1) [arc[i - 1], foot(arc[i - 1]), arc[i], arc[i], foot(arc[i - 1]), foot(arc[i])].forEach((v) => verts.push(v.x, v.y, v.z));
       const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
       scene.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: '#ef4444', transparent: true, opacity: 0.13, side: THREE.DoubleSide, depthWrite: false })));
-      const s = label(`low ${pad(w.from)}-${pad(w.to)}h`, '#ffffff', 0.65, 'rgba(220,38,38,0.88)');
+      const s = label(`low ${clockOf(w.from)}-${clockOf(w.to)}`, '#ffffff', 0.65, 'rgba(220,38,38,0.88)');
       s.position.copy(arc[Math.floor(arc.length / 2)]).add(new THREE.Vector3(0, 0.9, 0)); scene.add(s);
     });
   }

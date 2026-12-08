@@ -69,15 +69,17 @@ class HistoryStoreTest(unittest.TestCase):
                     self.assertEqual(len(calls), 1)  # second read came from the database
                     self.assertEqual(a["generationPower"]["data"], b["generationPower"]["data"])
                     c = server._history_day_series(acc, "SN9", old, ["generationPower", "pvPower"])
-                    self.assertEqual(calls[-1], ["pvPower"])  # only what was missing
+                    self.assertEqual(len(calls), 1)  # the first call already brought every reading the app uses
+                    server._history_day_series(acc, "SN9", old, ["pv7Volt"])
+                    self.assertEqual(calls[-1], ["pv7Volt"])  # only what was missing
                     self.assertEqual(set(c), {"generationPower", "pvPower"})
                     today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
                     n = len(calls)
                     # Daytime: today is never saved, and is shared for four minutes only (FoxESS reports every five).
                     with patch.object(history_service, "solar_day_final", lambda d: time.time() + 3600), patch.object(history_service, "sun_phase", lambda: "up"):
                         server._history_day_series(acc, "SN9", today, ["generationPower"])
-                        server._history_day_series(acc, "SN9", today, ["generationPower"])
-                        self.assertEqual(len(calls), n + 1)
+                        got = server._history_day_series(acc, "SN9", today, ["pvPower", "RVolt"])
+                        self.assertEqual((len(calls), list(got)), (n + 1, ["pvPower", "RVolt"]))  # other readings, same copy
                         cache_mod._cache.clear()
                         server._history_day_series(acc, "SN9", today, ["generationPower"])
                         self.assertEqual(len(calls), n + 2)
