@@ -501,11 +501,17 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
     ['Producing', first ? `${hhmm(first)}–${isToday && !finished && !silent ? 'now' : hhmm(last)}` : null, '', Sunrise],
   ].filter((x) => x[1] != null);
   const waiting = !data.ready || !data.extraReady ? ['Peak', 'PR', 'PR vs 7 days'].filter((l) => !stats.some((x) => x[0] === l)) : [];
+  const reported = !readAt && !silent ? reportLine(account.devices?.[0]?.lastUpdateTime, clockNow) : null;
+  const wifi = account.wifi;
+  const online = account.devices?.[0]?.status === 1;
   return (
     <Card className="pd-hero" span="2">
       <p className="pd-eyebrow">{isToday ? `Generated today${account.devices?.[0]?.generation?.todayUpTo ? `, up to ${String(account.devices[0].generation.todayUpTo).slice(11, 16)}` : ''}` : `Generated on ${date}${past1.behind ? ', added up from the readings' : ''}`}</p>
       {energy != null || !data.ready ? <p className="pd-big">{energy != null ? f(energy, 2) : '…'}<span>kWh</span></p> : <p className="pd-unknown">Total not known</p>}
-      {isToday && !readAt && !silent && reportLine(account.devices?.[0]?.lastUpdateTime, clockNow) && <p className="pd-proj pd-reported">{account.updating ? 'Updating…' : reportLine(account.devices?.[0]?.lastUpdateTime, clockNow)}</p>}
+      {isToday && (reported || wifi) && <p className="pd-proj pd-reported">
+        {reported && <span>{account.updating ? 'Updating…' : reported}</span>}
+        {wifi && <span className="pd-wifi" data-tone={!online || wifi.signalDbm < -75 ? 'watch' : undefined}><Wifi size={13} strokeWidth={1.8} aria-hidden="true" />Wi-Fi: <b>{wifi.name || 'name not known'}</b>{!online ? ` · offline now${wifi.name ? '' : ', the name shows once it reconnects'}` : wifi.signalDbm != null ? ` · signal ${signalText(wifi.signalDbm)}` : ''}</span>}
+      </p>}
       <div className="pd-hero-notes">
         {isToday && readAt && <p className="pd-proj" data-tone="watch">Can't reach {account.staleReading.source === 'server' ? 'the app server' : 'FoxESS'} right now. These are the readings from <b>{readAt}</b>; they will update when it answers.</p>}
         {isToday && silent && <p className="pd-proj" data-tone="watch">{silent}</p>}
@@ -532,6 +538,10 @@ function Hero({ account, data: loaded, date, settings, sunset, silent }) {
     </Card>
   );
 }
+
+// Common rule of thumb for Wi-Fi signal, in dBm: closer to zero is stronger.
+const signalWord = (dbm) => (dbm >= -60 ? 'good' : dbm >= -75 ? 'fair' : 'weak, readings may drop out');
+const signalText = (dbm) => (dbm == null ? null : `${signalWord(dbm)} (${dbm} dBm)`);
 
 /* ------------------------------------------------------------- live flow */
 const clock = (ts) => (ts ? hhmm(ts) : '–');
@@ -995,7 +1005,7 @@ function PanelsCard({ data, account, date }) {
   }, [data.rows]);
 
   const title = 'Are the panels doing their job?';
-  const help = 'Expected is what a healthy plant of this size and roof angle should make from the sunlight at its place. What is missing is split into time the plant was stopped, its usual shade hours, likely cloud (only the drop beyond what it lost in its other hours that day, so an estimate), and the part nothing accounts for. Only that last part, large on several days, points at the panels (dirt, a new shadow, a weak panel).';
+  const help = 'Expected is what a healthy plant of this size and roof angle should make from the sunlight at its place. What is missing is split into time the plant was stopped, likely shade, likely cloud (the drop beyond what it made at the same hours on its recent clear days), and the part nothing accounts for. Only that last part, large on several days, points at the panels (dirt, a new shadow, a weak panel).';
   if (!mine.days && !mine.failed) return <Card title={title} icon={Zap} span="2" subtitle="Working it out…" help={help}><Skeleton h={120} /></Card>;
   if (!day || day.expected == null || day.made == null || day.expected < 0.5) return null;
 
@@ -1013,14 +1023,24 @@ function PanelsCard({ data, account, date }) {
   const verdict = shaded ? `Shade at its usual hours is the main loss: ${f(day.shade, 1)} kWh. ${panels}` : panels;
 
   const missing = day.expected - day.made;
-  const parts = [['Power cut, off or silent', day.stopped], ['Usual shade hours', day.shade], ['Likely cloud', day.cloud], ['Unexplained', day.other]].filter(([, v]) => v >= 0.05);
+  const clear = day.clearDays || [];
+  const against = clear.length === 1 ? `the same hours on one clear day, ${shortDay(clear[0])}, so this is rough`
+    : `the same hours on ${clear.length} clear days, ${shortDay(clear[0] || date)} to ${shortDay(clear.at(-1) || date)}`;
+  // Each part with how sure it is and why.
+  const parts = [
+    { name: 'Power cut, off or silent', v: day.stopped, why: 'It made nothing, or sent no readings, in daylight.' },
+    { name: 'Likely shade', v: day.shade, why: 'It is low at these hours day after day. Look at the panels then to be sure.' },
+    day.cloud == null ? { name: 'Cloud', v: null, why: 'Cannot be separated: no clear day in the 30 days before, so what it normally makes at those hours is not known. Counted under unexplained.' }
+      : { name: 'Likely cloud', v: day.cloud, why: `Its readings looked like less light. Measured against ${against}.${day.shade > 0 ? ' Rougher on a shaded roof.' : ''}` },
+    { name: 'Unexplained', v: day.other, why: 'No cause found. It can be dirt, a weak panel, cloud too small to spot, or error in the sunlight estimate.', open: true },
+  ].filter((p) => p.v == null || p.v >= 0.05);
   return (
     <Card title={title} icon={Zap} span="2" className="pd-wx" subtitle={verdict} help={help}>
       <p className="pd-gap-head">Should have made <b>{f(day.expected, 1)} kWh</b>{date === todayStr() ? ' by now' : ''}, made <b>{f(day.made, 1)} kWh</b>.</p>
       {missing >= 0.05 ? (
         <dl className="pd-gap" data-tone={persistent ? 'watch' : ''}>
           <div><dt>Missing</dt><dd>{f(missing, 1)} kWh</dd></div>
-          {parts.map(([name, v]) => <div key={name} data-part={name === 'Unexplained' ? 'open' : ''}><dt>{name}</dt><dd>{name === 'Likely cloud' ? 'about ' : ''}{f(v, 1)} kWh</dd></div>)}
+          {parts.map((p) => <div key={p.name} data-part={p.open ? 'open' : ''}><dt>{p.name}<small>{p.why}</small></dt><dd>{p.v == null ? 'unknown' : `${p.name === 'Likely cloud' ? 'about ' : ''}${f(p.v, 1)} kWh`}</dd></div>)}
           {day.other <= -0.05 && <div><dt>Made up at other times</dt><dd>{f(-day.other, 1)} kWh</dd></div>}
         </dl>
       ) : <p className="pd-gap-head">Nothing is missing.</p>}
@@ -1542,7 +1562,6 @@ function SoilingCard({ account, data }) {
 function DeviceCard({ account, device, profile, date }) {
   const sun = profile.sun?.(date);
   const d = device.detail || {};
-  const mod = account.modules?.[0];
   const q = account.apiQuota;
   const meta = account.siteMeta;
   const rows = [
@@ -1550,7 +1569,10 @@ function DeviceCard({ account, device, profile, date }) {
     ['Rated output', d.capacity ? `${d.capacity} kW AC` : null, Zap],
     ['Panels', meta?.panelCount && meta?.panelWatts ? `${meta.panelCount} × ${meta.panelWatts} W = ${f((meta.panelCount * meta.panelWatts) / 1000, 2)} kWp` : account.dcCapacityKwp ? `${account.dcCapacityKwp} kWp (${account.dcCapacitySource === 'foxcloud' ? 'from FoxCloud' : 'configured'})` : null, Sun],
     ['Array direction', meta?.facingCardinal ? `${meta.facingCardinal}${meta.facingDeg != null ? ` ${Math.round(meta.facingDeg)}°` : ''}${meta.tiltDeg != null ? ` · tilt ${Math.round(meta.tiltDeg)}°` : ''}` : 'not set', Compass],
-    ['Connection', mod ? `${mod.signal != null ? `${mod.signal}% signal` : 'online'}${mod.softVersion ? ` · fw ${mod.softVersion}` : ''}` : device.status === 1 ? 'online' : sun && Date.now() > sun.sunset ? 'idle after sunset' : 'offline', Wifi],
+    ['Connection', `${device.status === 1 ? 'online' : sun && Date.now() > sun.sunset ? 'idle after sunset' : 'offline'}${account.wifi?.firmware ? ` · logger fw ${account.wifi.firmware}` : ''}`, Wifi],
+    ['Wi-Fi network', account.wifi?.name, Wifi],
+    ['Wi-Fi signal', signalText(account.wifi?.signalDbm), Wifi],
+    ['Logger address', account.wifi?.ip ? `${account.wifi.ip}${account.wifi.gateway ? ` · router ${account.wifi.gateway}` : ''}` : null, Info],
     ['Last reading', device.lastUpdateTime ? device.lastUpdateTime.slice(0, 16).replace('T', ' ') + ' IST' : null, Clock],
     ['This month', f(account.totals?.monthGeneration, 0) != null && account.totals?.monthGeneration != null ? `${f(account.totals.monthGeneration, 0)} kWh` : null, CalendarDays],
     ['Lifetime', account.totals?.cumulativeGeneration != null ? `${f(account.totals.cumulativeGeneration, 0)} kWh` : null, History],

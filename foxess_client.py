@@ -350,6 +350,14 @@ class FoxESSClient:
             json_body={"currentPage": current_page, "pageSize": page_size},
         )
 
+    def get_wifi_info(self, module_sn: str) -> dict[str, Any]:
+        """The Wi-Fi a data logger is on: ssid, ip, gateway, mask. Fails while the logger is offline."""
+        return self._request("POST", "/op/v0/module/getWifiInfo", json_body={"sn": module_sn})
+
+    def get_module_signal(self, module_sn: str) -> dict[str, Any]:
+        """The data logger's Wi-Fi signal right now, in dBm (one sample; the Open API gives no history)."""
+        return self._request("POST", "/op/v0/module/getSignal", json_body={"sn": module_sn})
+
     def get_access_count(self) -> dict[str, Any]:
         """Return daily FoxESS Open API call quota (total & remaining)."""
         return self._request("GET", "/op/v0/user/getAccessCount")

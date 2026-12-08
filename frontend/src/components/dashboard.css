@@ -592,6 +592,10 @@
 .pd-fleet-foot b { color: var(--solar-ink); font-weight: 600; }
 .pd-hero > .pd-unknown { grid-column: 1; margin: 6px 0 10px; font-size: 1.6rem; font-weight: 650; }
 .pd-hero .pd-reported { font-size: .78rem; color: var(--solar-muted); }
+.pd-reported > span { display: block; }
+.pd-wifi svg { display: inline-block; vertical-align: -2px; margin-right: 5px; }
+.pd-wifi b { color: var(--solar-ink); font-weight: 600; overflow-wrap: anywhere; }
+.pd-wifi[data-tone='watch'] { color: var(--solar-accent); }
 @media (max-width: 640px) {
   .pd-fleet ul { display: flex; overflow-x: auto; scroll-snap-type: x proximity; margin-inline: -4px; padding: 0 4px 6px; scrollbar-width: none; }
   .pd-fleet li { flex: 0 0 62%; scroll-snap-align: start; }
@@ -706,7 +710,8 @@
 .pd-gap > div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0 7px 16px; border-bottom: 1px solid var(--solar-line); }
 .pd-gap > div:first-child { padding-left: 0; font-weight: 650; }
 .pd-gap > div:last-child { border-bottom: 0; }
-.pd-gap dd { margin: 0; }
+.pd-gap dd { margin: 0; white-space: nowrap; }
+.pd-gap dt small { display: block; margin-top: 2px; font-size: .76rem; color: var(--solar-muted); }
 .pd-gap[data-tone='watch'] > [data-part='open'] { color: #f59e0b; }
 @media (max-width: 520px) { .pd-chain { grid-template-columns: 1fr; } .pd-chain > i { transform: rotate(90deg); justify-self: center; } }
 

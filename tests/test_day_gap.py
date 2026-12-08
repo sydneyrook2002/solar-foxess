@@ -1,6 +1,6 @@
 import unittest
 
-from solar_model.day_gap import half_hours, split_day
+from solar_model.day_gap import half_hours, split_day, usual_shares
 
 HOURLY = {h: 2.0 for h in range(9, 17)}      # 2 kW expected from 08:00 to 16:00, seen 20 minutes later on the roof
 SHADE = [{"from": 13, "to": 16}]
@@ -32,14 +32,22 @@ class DayGapTest(unittest.TestCase):
         res = split_day(_readings(lambda h: 1.0, until=12.0), HOURLY, SHADE, 7.3, 7.3, until=12.0)
         self.assertEqual((res["stopped"], res["shade"]), (0.0, 0.0))
 
-    def test_a_cloudy_stretch_is_taken_out_of_what_is_unexplained(self):
-        res = split_day(_readings(lambda h: 0.5 if 11 <= h < 13 else 1.0), HOURLY, [], 16.0, 14.0, clouds=[(11.0, 13.0)])
-        self.assertEqual((res["cloud"], res["other"]), (2.0, 0.0))
+    def test_cloud_is_measured_against_the_same_hours_on_clear_days(self):
+        # On its clear days this plant makes 0.9 of the model; 11:00 to 13:00 it made 0.5, so 0.4 of those 4 kWh is the sky.
+        clear = [half_hours(_readings(lambda h: 0.9), HOURLY)]
+        res = split_day(_readings(lambda h: 0.5 if 11 <= h < 13 else 0.9), HOURLY, [], 16.0, 12.8, clouds=[(11.0, 13.0)],
+                        usual=usual_shares(clear))
+        self.assertEqual((res["cloud"], res["other"]), (1.6, 1.6))
 
-    def test_the_loss_a_plant_has_anyway_is_not_called_cloud(self):
-        res = split_day(_readings(lambda h: 0.5 if 11 <= h < 13 else 0.9), HOURLY, [], 16.0, 12.8, clouds=[(11.0, 13.0)])
-        self.assertEqual(res["cloud"], 1.6)  # 2.0 short in the cloudy hours, 0.4 of it the usual tenth
-        self.assertEqual(res["other"], 1.6)
+    def test_a_plant_low_at_that_hour_even_when_clear_gets_only_the_extra_drop(self):
+        clear = [half_hours(_readings(lambda h: 0.3 if 9 <= h < 11 else 1.0), HOURLY)]
+        res = split_day(_readings(lambda h: 0.2 if 9 <= h < 11 else 1.0), HOURLY, [], 16.0, 12.8, clouds=[(9.0, 11.0)],
+                        usual=usual_shares(clear))
+        self.assertEqual(res["cloud"], 0.4)
+
+    def test_without_a_clear_day_no_cloud_figure_is_given(self):
+        res = split_day(_readings(lambda h: 0.5 if 11 <= h < 13 else 1.0), HOURLY, [], 16.0, 14.0, clouds=[(11.0, 13.0)], usual={})
+        self.assertEqual((res["cloud"], res["other"]), (None, 2.0))
 
     def test_half_hours_pair_what_was_made_with_what_was_expected(self):
         rows = {at: (made, expected) for at, made, expected in half_hours(_readings(lambda h: 0.5), HOURLY)}

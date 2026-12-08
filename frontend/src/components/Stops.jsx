@@ -67,7 +67,7 @@ function lowEvidence(g) {
   else if (g.cause === 'long') parts.push('It stayed low and steady for over 90 minutes. Thick cloud does that, and so does something lying on the panels: if the sky was clear, look at them.');
   else if (g.cause === 'other') parts.push('The panel voltage did not behave as it does when light is lost, and no fault was logged.');
   else parts.push('This is in its daily shade hours or there are too few readings, so cloud cannot be told apart.');
-  if (g.open) parts.push('It has not come back yet.');
+  if (g.open) parts.push('It was still low at the latest reading.');
   // What the neighbours add, which never changes the answer.
   const fell = [...new Set(g.items.flatMap((x) => x.fell))].filter((n) => one || !g.items.some((x) => x.plant === n));
   const held = [...new Set(g.items.flatMap((x) => x.nextDoorHeld))];
@@ -94,7 +94,7 @@ function evidence(g) {
   return `${log}${grid.length ? ` The grid was on (${Math.min(...grid)} V).` : ''}`;
 }
 
-const spanOf = (g) => (g.open ? `${hm(g.from)} onwards` : hm(g.from) === hm(g.to) ? hm(g.from) : `${hm(g.from)} to ${hm(g.to)}`);
+const spanOf = (g) => (g.open ? `${hm(g.from)} to the latest reading` : hm(g.from) === hm(g.to) ? hm(g.from) : `${hm(g.from)} to ${hm(g.to)}`);
 
 // Cloud and shade change how much the panels make, so they belong only on charts of power or panel current. A stop (power cut, fault,
 // silence) belongs on every chart over the day.

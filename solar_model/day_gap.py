@@ -3,8 +3,8 @@
 Four parts, which always add up to expected minus generated:
   - stopped: daylight when the model expected output and the inverter made none or sent nothing (power cut, switched off, offline);
   - shade: how far short it was during its own repeating shade hours (solar_model.shade);
-  - cloud: how much further short it was during stretches judged likely cloud (solar_model.cloud) than in its other hours that day,
-    so the loss it has anyway is not put down to the sky;
+  - cloud: during stretches judged likely cloud (solar_model.cloud), how far short it was of what it made at the same clock time on its
+    own recent clear days, so a loss it has under a clear sky is not put down to the sky. None when there is no clear day to go by;
   - other: everything else. It can be negative, when the plant beat the model at other times.
 
 Pure functions: readings and the day's expected output in, figures out.
@@ -12,6 +12,7 @@ Pure functions: readings and the day's expected output in, figures out.
 
 from __future__ import annotations
 
+from statistics import median
 from typing import Any
 
 STEP_H = 1 / 12                  # five-minute steps
@@ -39,12 +40,23 @@ def _by_step(readings: list[tuple[float, float]]) -> dict[int, float]:
     return steps
 
 
+def usual_shares(days: list[list[tuple[float, float | None, float]]]) -> dict[float, float]:
+    """Half-hour start -> share of the solar model the plant reached then on a clear day (the middle value of `days`, each as half_hours
+    gives it). Capped at 1, so cloud can never be more than what is missing."""
+    got: dict[float, list[float]] = {}
+    for day in days:
+        for at, made, expected in day:
+            if made is not None and made >= IDLE_KW and expected > WORTH_EXPECTING_KW:  # a stop on a clear day says nothing
+                got.setdefault(at, []).append(made / expected)
+    return {at: min(1.0, median(values)) for at, values in got.items()}
+
+
 def split_day(readings: list[tuple[float, float]], hourly: dict[int, float], windows: list[dict[str, Any]],
               expected_kwh: float, made_kwh: float, until: float | None = None,
-              clouds: list[tuple[float, float]] | None = None) -> dict[str, float]:
+              clouds: list[tuple[float, float]] | None = None, usual: dict[float, float] | None = None) -> dict[str, float | None]:
     """Where expected minus made went. `until` (IST hours) ends a day still in progress; later steps are not counted."""
     steps = _by_step(readings)
-    stopped = shade = clouded = clouded_expected = rest = rest_expected = 0.0
+    stopped = shade = clouded = 0.0
     for step in range(FIRST_STEP, LAST_STEP):
         clock = step * STEP_H
         if until is not None and clock >= until:
@@ -57,15 +69,12 @@ def split_day(readings: list[tuple[float, float]], hourly: dict[int, float], win
             stopped += (kw - (real or 0.0)) * STEP_H
         elif real is not None and any(w["from"] <= clock < w["to"] for w in windows):
             shade += (kw - real) * STEP_H
-        elif real is not None and any(a <= clock < b for a, b in clouds or []):
-            clouded += (kw - real) * STEP_H
-            clouded_expected += kw * STEP_H
-        elif real is not None:
-            rest += (kw - real) * STEP_H
-            rest_expected += kw * STEP_H
-    usual = max(0.0, rest / rest_expected) if rest_expected else 0.0  # the share it was short by when no cloud was seen
-    shade, cloud = max(0.0, shade), max(0.0, clouded - usual * clouded_expected)
-    return {"stopped": round(stopped, 2), "shade": round(shade, 2), "cloud": round(cloud, 2),
+        elif real is not None and usual and any(a <= clock < b for a, b in clouds or []):
+            share = usual.get(int(clock * 2) / 2)
+            if share is not None:
+                clouded += (kw * share - real) * STEP_H
+    shade, cloud = max(0.0, shade), max(0.0, clouded)
+    return {"stopped": round(stopped, 2), "shade": round(shade, 2), "cloud": None if clouds and not usual else round(cloud, 2),
             "other": round(expected_kwh - made_kwh - stopped - shade - cloud, 2)}
 
 

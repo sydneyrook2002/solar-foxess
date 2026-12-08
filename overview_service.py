@@ -75,6 +75,7 @@ def empty_account_data(acc: StoredAccount) -> dict[str, Any]:
         "error": None,
         "plant": None,
         "modules": [],
+        "wifi": None,
         "apiQuota": None,
         "devices": [],
         "totals": {
@@ -108,6 +109,9 @@ def empty_account_data(acc: StoredAccount) -> dict[str, Any]:
     }
 
 
+SIGNAL_SECONDS = 900   # how long a Wi-Fi signal reading is shown before asking again
+
+
 def device_list_ttl(acc_id: str, now: datetime) -> int:
     """The inverter list carries the online/offline flag. It is kept 15 minutes, but only 2 while the sun is up and a reading is overdue,
     so an inverter that has gone offline is not shown as online."""
@@ -121,13 +125,18 @@ def device_list_ttl(acc_id: str, now: datetime) -> int:
     return 900
 
 
-def load_devices(acc: StoredAccount, client: FoxessConnection) -> list[dict[str, Any]]:
-    """The plant's inverters (kept in the database copy for a while). A comparison plant only shows its own device."""
-    devices_resp = cached_foxess_read(f"devices:{acc.id}", device_list_ttl(acc.id, datetime.now(SOLAR_TIMEZONE)), client.list_devices, acc.name)
-    raw_devices = devices_resp.get("data", []) if isinstance(devices_resp, dict) else []
-    if not acc.can_edit:
-        raw_devices = [device for device in raw_devices if acc.primary_sn and device.get("deviceSN") == acc.primary_sn]
-    return raw_devices
+def load_devices(acc: StoredAccount, client: FoxessConnection, refresh: bool = False) -> list[dict[str, Any]]:
+    """The plant's inverters (kept in the database copy for a while). A comparison plant only shows its own device.
+    The Refresh button asks again about one held as offline, so one that is back does not stay offline on screen."""
+    def shown(resp: Any) -> list[dict[str, Any]]:
+        raw = resp.get("data", []) if isinstance(resp, dict) else []
+        return raw if acc.can_edit else [device for device in raw if acc.primary_sn and device.get("deviceSN") == acc.primary_sn]
+
+    key = f"devices:{acc.id}"
+    devices = shown(cached_foxess_read(key, device_list_ttl(acc.id, datetime.now(SOLAR_TIMEZONE)), client.list_devices, acc.name))
+    if refresh and any(device.get("status") != 1 for device in devices):
+        devices = shown(set_cached(key, client.list_devices()))
+    return devices
 
 
 def load_plant_metadata(acc: StoredAccount, client: FoxessConnection, account_data: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -174,6 +183,34 @@ def load_plant_metadata(acc: StoredAccount, client: FoxessConnection, account_da
     except Exception:
         pass
     return plant_details_by_id
+
+
+def load_wifi(acc: StoredAccount, client: FoxessConnection, dev: dict[str, Any]) -> dict[str, Any] | None:
+    """The Wi-Fi the plant's data logger is on, for every plant: whoever linked it holds its API key, which reads this anyway.
+    The last name read is kept, so it still shows while the logger is offline, which is when it is wanted."""
+    module_sn = dev.get("moduleSN")
+    if not module_sn:
+        return None
+    key = f"wifi:{acc.id}:{module_sn}"
+    try:
+        info = cached_foxess_read(key, DEVICE_METADATA_SECONDS, lambda: client.get_wifi_info(module_sn), acc.name)
+    except Exception:
+        stored = get_weather_cache(f"fx:{key}")
+        info = stored[0] if stored else None
+    info = info if isinstance(info, dict) else {}
+    wifi = {"name": info.get("ssid") or None, "ip": info.get("ip"), "gateway": info.get("gateway"), "signalDbm": None, "firmware": None}
+    try:
+        modules = cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list, acc.name)
+        wifi["firmware"] = next((m.get("softVersion") for m in modules.get("data", []) if m.get("moduleSN") == module_sn), None)
+    except Exception:
+        pass
+    if dev.get("status") == 1:  # an offline logger has no signal to report
+        try:
+            got = cached_foxess_read(f"signal:{acc.id}:{module_sn}", SIGNAL_SECONDS, lambda: client.get_module_signal(module_sn), acc.name)
+            wifi["signalDbm"] = got.get("signal")
+        except Exception:
+            pass
+    return wifi
 
 
 def load_quota(acc: StoredAccount, client: FoxessConnection, account_data: dict[str, Any], force_refresh: bool) -> None:
@@ -417,7 +454,7 @@ def fetch_account_snapshot(acc: StoredAccount, force_refresh: bool = False) -> d
     account_data = empty_account_data(acc)
     try:
         client = foxess(acc)
-        raw_devices = load_devices(acc, client)
+        raw_devices = load_devices(acc, client, force_refresh)
     except Exception as exc:
         account_data["status"] = "error"
         account_data["error"] = str(exc)
@@ -425,6 +462,8 @@ def fetch_account_snapshot(acc: StoredAccount, force_refresh: bool = False) -> d
 
     load_plant_metadata(acc, client, account_data)
     load_quota(acc, client, account_data, force_refresh)
+    if raw_devices:
+        account_data["wifi"] = load_wifi(acc, client, raw_devices[0])
 
     totals = account_data["totals"]
     soc_values: list[float] = []
@@ -481,7 +520,7 @@ def keep_last_readings(snapshots: list[dict[str, Any]], previous: dict[str, Any]
             continue
         out.append({
             **snap, "status": "ok", "error": None,
-            **{k: old.get(k) for k in ("devices", "totals", "plant", "modules")},
+            **{k: old.get(k) for k in ("devices", "totals", "plant", "modules", "wifi")},
             "staleReading": {"readAt": read_at, "reason": reason},
         })
     return out

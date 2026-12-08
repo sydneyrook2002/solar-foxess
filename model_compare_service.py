@@ -14,13 +14,15 @@ from cache import run_in_pool
 from history_service import history_range
 from orientation_service import orientation_check_data
 from overview_service import overview_any_age
-from solar_model.day_gap import half_hours, split_day
+from solar_model.day_gap import half_hours, split_day, usual_shares
 from solar_model.site import resolve_site_profile
 from solar_model.timeutil import SOLAR_TIMEZONE, parse_foxess_time
 from stops_service import cloud_hours
 from weather_service import get_account_weather_data
 
 MAX_DAYS = 7
+CLEAR_LOOK_BACK = (14, 30)   # clear days from the last fortnight, else the last month: further back the sun's path and the shadows differ
+CLEAR_SKY_PCT = 12           # satellite sky cover, 09:00 to 15:00, under which a day may count as clear
 
 
 def _readings(acc: Any, sn: str, day: date) -> list[tuple[float, float]]:
@@ -38,6 +40,44 @@ def _readings(acc: Any, sn: str, day: date) -> list[tuple[float, float]]:
     return out
 
 
+def _sunlight_days(account_id: str, first: date, last: date) -> dict[str, tuple[float, dict[int, float]]]:
+    """date -> (mean sky cover 09:00 to 15:00, solar model kW by hour), for finished days."""
+    out: dict[str, tuple[list[float], dict[int, float]]] = {}
+    a = first
+    while a <= last:
+        b = min(last, a + timedelta(days=6))  # the weather window is limited to a week at a time
+        w = get_account_weather_data(account_id, 24, a.isoformat(), b.isoformat(), False) or {}
+        own, ref = w.get("expectedPrFactor"), w.get("referencePrFactor")
+        for h in w.get("hourly", []) if own and ref else []:
+            if h.get("date") and h.get("expectedKw") is not None:
+                sky, kw = out.setdefault(h["date"], ([], {}))
+                kw[h["hour"]] = float(h["expectedKw"]) * float(ref) / float(own)
+                if 10 <= h["hour"] <= 15 and h.get("skyCoverPct") is not None:
+                    sky.append(float(h["skyCoverPct"]))
+        a = b + timedelta(days=1)
+    return {d: (sum(sky) / len(sky), kw) for d, (sky, kw) in out.items() if sky}
+
+
+def _clear_days(account_id: str, acc: Any, sn: str, day: date, held: dict[str, Any]) -> list[tuple[str, list[Any]]]:
+    """The plant's own clear days before `day`, each as half_hours gives it: the satellite saw a clear sky and the plant's readings
+    showed no passing cloud either. The last fortnight, or the last month if that has none."""
+    for back in CLEAR_LOOK_BACK:
+        first = day - timedelta(days=back)
+        wanted = [first + timedelta(days=i) for i in range(back)]
+        missing = [d for d in wanted if d.isoformat() not in held]
+        if missing:
+            sunlight = _sunlight_days(account_id, missing[0], missing[-1])
+            for d in missing:
+                iso = d.isoformat()
+                got = sunlight.get(iso)
+                clear = got and got[0] <= CLEAR_SKY_PCT and not cloud_hours(acc, sn, d)
+                held[iso] = half_hours(_readings(acc, sn, d), got[1]) if clear else []
+        found = [(d.isoformat(), held[d.isoformat()]) for d in wanted if held[d.isoformat()]]
+        if found:
+            return found
+    return []
+
+
 def _one_plant(account_id: str, days: list[date]) -> dict[str, Any]:
     acc = get_account_or_404(account_id)
     snap = next((a for a in overview_any_age().get("accounts", []) if a["id"] == account_id), None)
@@ -51,6 +91,7 @@ def _one_plant(account_id: str, days: list[date]) -> dict[str, Any]:
     windows = shape.get("lowWindows") or []
     now = datetime.now(SOLAR_TIMEZONE)
     rows: list[dict[str, Any]] = []
+    clear_held: dict[str, Any] = {}
     series: list[list[Any]] = []
     for day in days:
         iso = day.isoformat()
@@ -70,11 +111,15 @@ def _one_plant(account_id: str, days: list[date]) -> dict[str, Any]:
         row["expected"] = round(float(w["expectedAcKwh"]) * scale, 2)
         until = now.hour + now.minute / 60 - 0.25 if day == now.date() else None
         if row["made"] is not None:
+            clouds, clear = [], []
             try:
                 clouds = cloud_hours(acc, sn, day) if sn else []
+                clear = _clear_days(account_id, acc, sn, day, clear_held) if clouds else []
             except Exception:
-                clouds = []  # then that part stays unexplained
-            row.update(split_day(readings, hourly, windows, row["expected"], float(row["made"]), until, clouds))
+                pass  # then that part stays unexplained
+            row.update(split_day(readings, hourly, windows, row["expected"], float(row["made"]), until, clouds,
+                                 usual_shares([half for _, half in clear])))
+            row["clearDays"] = [iso for iso, _ in clear]
         midnight = int(datetime.combine(day, datetime.min.time()).replace(tzinfo=SOLAR_TIMEZONE).timestamp() * 1000)
         series += [[midnight + int(at * 3_600_000), made, expected if until is None or at < until else None]
                    for at, made, expected in half_hours(readings, hourly)]

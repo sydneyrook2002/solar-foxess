@@ -17,7 +17,7 @@ const reasonName = (raw) => REASONS.find(([re]) => re.test(raw))?.[1] || raw.rep
 const OP_NAMES = {
   get_real_time_data: 'live reading', get_generation: "today's total", get_history_data: 'day readings', get_report: 'energy totals',
   get_fault_history: 'fault log', get_access_count: 'allowance check', list_devices: 'inverter list', get_plant_list: 'plant list',
-  get_plant_detail: 'plant details', get_device_detail: 'inverter details', get_module_list: 'logger list', get_scheduler: 'schedule',
+  get_plant_detail: 'plant details', get_device_detail: 'inverter details', get_module_list: 'logger list', get_wifi_info: 'Wi-Fi name', get_module_signal: 'Wi-Fi signal', get_scheduler: 'schedule',
 };
 const WHY_NAMES = { new: 'first time', retry: 'trying again', late: 'late readings', more: 'more readings', wasted: 'wasted' };
 const clockAt = (seconds) => new Date(seconds * 1000).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });
