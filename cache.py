@@ -253,9 +253,35 @@ def clear_all_caches() -> None:
         invalidate_accounts_cache(all_workspaces=True)
 
 
-def cached_foxess_read(key: str, ttl: int, fetch, plant: str = "unknown"):
+_refreshing: set[str] = set()
+
+
+def _refresh_behind(store_key: str, key: str, fetch) -> None:
+    """Renew one stored FoxESS answer on a background thread, once at a time; a failure leaves the stored copy as it was."""
+    token = (workspace_id.get(), store_key)
+    with _cache_lock:
+        if token in _refreshing:
+            return
+        _refreshing.add(token)
+
+    def work() -> None:
+        try:
+            result = fetch()
+            put_weather_cache(store_key, result)
+            set_cached(key, result)
+        except Exception:
+            pass
+        finally:
+            with _cache_lock:
+                _refreshing.discard(token)
+
+    Thread(target=copy_context().run, args=(work,), daemon=True, name="foxess-refresh").start()
+
+
+def cached_foxess_read(key: str, ttl: int, fetch, plant: str = "unknown", keep: int = 0):
     """Memory first, then the database, and only then FoxESS. After dark nothing changes, so a stored copy stays good for hours;
-    a restart therefore costs no metadata calls."""
+    a restart therefore costs no metadata calls. `keep` is for details that hardly ever change (modules, plant, device
+    settings): a stored copy up to that many seconds old is shown at once, and renewed behind the scenes once it is past `ttl`."""
     cached = get_cached(key, ttl=ttl)
     if cached is not None:
         return cached
@@ -263,8 +289,13 @@ def cached_foxess_read(key: str, ttl: int, fetch, plant: str = "unknown"):
     stored = get_weather_cache(store_key)
     if stored is not None:
         payload, saved_at = stored
-        if time.time() - saved_at < (ttl if is_daytime() else max(ttl, 6 * 3600)):
+        age = time.time() - saved_at
+        if age < (ttl if is_daytime() else max(ttl, 6 * 3600)):
             note_saved("database", plant, key.split(":")[0])
+            return set_cached(key, payload)
+        if age < keep:
+            note_saved("database", plant, key.split(":")[0])
+            _refresh_behind(store_key, key, fetch)
             return set_cached(key, payload)
     result = fetch()
     try:

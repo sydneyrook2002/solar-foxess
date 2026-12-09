@@ -47,15 +47,20 @@ class WeatherDaysTest(unittest.TestCase):
                 self.assertEqual(len(calls), n)  # an overlapping window needed no new request
                 self.assertEqual(len(one["hours"]), 2 * 24)
                 self.assertTrue({h["date"] for h in one["hours"]} == {(today - timedelta(days=2)).isoformat(), (today - timedelta(days=1)).isoformat()})
-            # The provider refuses: a window that includes today (copy now old) still comes back, marked stale.
+            # A copy kept earlier today is shown at once (the renewal runs behind it and may fail without harm).
             wc._wx_cache.clear()
-            with patch.object(weather_http, "get_json", side_effect=__import__("urllib.error").error.HTTPError("u", 429, "limit", {}, None)), \
-                    patch("weather_client.time.time", return_value=__import__("time").time() + 2 * 3600), patch.object(wc, "_backoff_until", 0.0):
+            refuse = __import__("urllib.error").error.HTTPError("u", 429, "limit", {}, None)
+            with patch.object(weather_http, "get_json", side_effect=refuse),                     patch("weather_client.time.time", return_value=__import__("time").time() + 2 * 3600), patch.object(wc, "_backoff_until", 0.0):
+                shown = wc.fetch_hourly_solar_weather(None, today - timedelta(days=1), today, **kw)
+            self.assertTrue(shown and not shown.get("stale"))
+            self.assertEqual(len(shown["hours"]), 2 * 24)
+            # The provider refuses and the copy is a whole working day old: it still comes back, marked stale.
+            wc._wx_cache.clear()
+            with patch.object(weather_http, "get_json", side_effect=refuse),                     patch("weather_client.time.time", return_value=__import__("time").time() + 10 * 3600), patch.object(wc, "_backoff_until", 0.0):
                 stale = wc.fetch_hourly_solar_weather(None, today - timedelta(days=1), today, **kw)
             self.assertTrue(stale and stale.get("stale"))
             self.assertEqual(len(stale["hours"]), 2 * 24)
             self.assertGreater(stale["asOf"], 0)
-
 
 if __name__ == "__main__":
     unittest.main()

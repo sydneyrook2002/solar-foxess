@@ -9,11 +9,13 @@ calls. No routes.
 from __future__ import annotations
 
 import math
+import threading
 import time
+from contextvars import copy_context
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from accounts_store import get_account_or_404
+from accounts_store import get_account_or_404, load_accounts
 from cache import held_answer, past_result, run_in_pool, settings_mark
 from history_service import fault_history_raw, history_range, parse_faults
 from overview_service import overview_any_age
@@ -27,7 +29,8 @@ from solar_model.shade import clear_sky_kw
 from solar_model.site import resolve_site_profile
 from solar_model.stops import explain, find_stops
 from solar_model.timeutil import SOLAR_TIMEZONE, parse_foxess_time
-from storage import list_cleaning_logs
+from storage import list_cleaning_logs, workspace_id
+from sun import sun_phase
 from weather_client import fetch_hourly_solar_weather
 
 MAX_DAYS = 7
@@ -362,3 +365,28 @@ def _forecast(acc: Any, sn: str, today: date) -> dict[str, Any]:
     found = _plant_day(acc, sn, today, readings)
     record_finish(acc.id, sn, today, readings, found)
     return found
+
+
+_logged_hour: dict[Any, tuple[str, int]] = {}
+
+
+def log_predictions_for_all_plants() -> None:
+    """Whoever opens the app, every plant's finish forecast for this clock hour is noted in the prediction log, not only the plant
+    on screen. Runs behind the response, at most once an hour per workspace, and only while the sun is up."""
+    now = datetime.now(SOLAR_TIMEZONE)
+    ws = workspace_id.get()
+    mark = (now.date().isoformat(), now.hour)
+    if sun_phase(now) != "up" or _logged_hour.get(ws) == mark:
+        return
+    _logged_hour[ws] = mark
+
+    def work() -> None:
+        try:
+            for acc in load_accounts():
+                sn = next(iter(next((a for a in overview_any_age().get("accounts", []) if a["id"] == acc.id), {}).get("devices", [])), {}).get("deviceSN")
+                if sn:
+                    _forecast(acc, sn, now.date())
+        except Exception:  # noqa: BLE001 - a missed note is not worth a failed visit
+            _logged_hour.pop(ws, None)
+
+    threading.Thread(target=copy_context().run, args=(work,), daemon=True, name="prediction-log").start()

@@ -20,7 +20,7 @@ INFO = {"ssid": "Home", "ip": "192.168.1.3", "gateway": "192.168.1.1"}
 
 class Wifi(unittest.TestCase):
     def setUp(self):
-        fresh = patch.object(overview_service, "cached_foxess_read", lambda key, ttl, fetch, plant: fetch())
+        fresh = patch.object(overview_service, "cached_foxess_read", lambda key, ttl, fetch, plant, keep=0: fetch())
         fresh.start()
         self.addCleanup(fresh.stop)
 

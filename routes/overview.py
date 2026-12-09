@@ -11,13 +11,16 @@ from cache import set_cached as _set_cached
 from foxess_client import FoxESSError
 from foxess_gateway import foxess
 import overview_service
+from stops_service import log_predictions_for_all_plants
 
 router = APIRouter()
 
 
 @router.get("/api/overview")
 def get_overview(refresh: bool = Query(False)) -> dict[str, Any]:
-    return overview_service.get_overview_data(refresh)
+    data = overview_service.get_overview_data(refresh)
+    log_predictions_for_all_plants()  # each visit notes every plant's forecast for this hour in the prediction log
+    return data
 
 
 @router.get("/api/variables")

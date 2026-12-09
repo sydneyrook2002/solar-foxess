@@ -63,3 +63,29 @@ class LogTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EveryVisitLogsEveryPlant(unittest.TestCase):
+    def test_one_note_per_plant_per_hour_and_none_at_night(self):
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import stops_service as st
+        st._logged_hour.clear()
+        seen, done = [], threading.Event()
+        plants = [SimpleNamespace(id="a"), SimpleNamespace(id="b")]
+        overview = {"accounts": [{"id": "a", "devices": [{"deviceSN": "SA"}]}, {"id": "b", "devices": [{"deviceSN": "SB"}]}]}
+        def forecast(acc, sn, today):
+            seen.append(acc.id)
+            if len(seen) == 2:
+                done.set()
+        with patch.object(st, "load_accounts", return_value=plants), patch.object(st, "overview_any_age", return_value=overview), \
+             patch.object(st, "_forecast", side_effect=forecast):
+            with patch.object(st, "sun_phase", return_value="after"):
+                st.log_predictions_for_all_plants()
+            self.assertEqual(seen, [])
+            with patch.object(st, "sun_phase", return_value="up"):
+                st.log_predictions_for_all_plants()
+                self.assertTrue(done.wait(5))
+                st.log_predictions_for_all_plants()   # the same hour again: nothing more
+        self.assertEqual(sorted(seen), ["a", "b"])

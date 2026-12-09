@@ -1,3 +1,4 @@
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -160,6 +161,23 @@ class MetadataComesFromDatabaseFirst(unittest.TestCase):
             got = server._cached_foxess_read("devices:test-y", 900, lambda: {"data": [2]})
         self.assertEqual(got, {"data": [2]})
         self.assertEqual(saved, ["fx:devices:test-y"])
+
+    def test_a_kept_detail_is_shown_at_once_and_renewed_behind(self):
+        server._clear_cache()
+        saved, done = [], threading.Event()
+        def put(k, v):
+            saved.append((k, v)); done.set()
+        with patch.object(cache_mod, "get_weather_cache", return_value=({"data": [1]}, int(time.time()) - 5000)),              patch.object(cache_mod, "is_daytime", return_value=True),              patch.object(cache_mod, "put_weather_cache", side_effect=put):
+            got = server._cached_foxess_read("modules:test-k", 900, lambda: {"data": [2]}, keep=86400)
+            self.assertEqual(got, {"data": [1]})  # the saved copy, with no wait
+            self.assertTrue(done.wait(5))
+        self.assertEqual(saved, [("fx:modules:test-k", {"data": [2]})])
+
+    def test_a_detail_older_than_keep_is_fetched_now(self):
+        server._clear_cache()
+        with patch.object(cache_mod, "get_weather_cache", return_value=({"data": [1]}, int(time.time()) - 90000)),              patch.object(cache_mod, "is_daytime", return_value=True), patch.object(cache_mod, "put_weather_cache"):
+            got = server._cached_foxess_read("modules:test-j", 900, lambda: {"data": [2]}, keep=86400)
+        self.assertEqual(got, {"data": [2]})
 
 
 class SunlightRequestsAreCounted(unittest.TestCase):

@@ -8,6 +8,8 @@ from __future__ import annotations
 import time
 import urllib.error
 from datetime import date, datetime, timedelta, timezone
+import threading
+from contextvars import copy_context
 from threading import Lock
 from typing import Any
 import weather_http
@@ -207,6 +209,28 @@ def _average_forecasts(hours: list[dict[str, Any]], params: dict[str, Any], day:
     return changed
 
 
+_renewing: set[str] = set()
+
+
+def _renew_behind(key: str, ask: dict[str, Any]) -> None:
+    """Fetch the range again on a background thread, one at a time per range; the answer lands in the stored copies."""
+    with _lock:
+        if key in _renewing:
+            return
+        _renewing.add(key)
+
+    def work() -> None:
+        try:
+            fetch_hourly_solar_weather(**ask, _renew=True)
+        except Exception:
+            pass
+        finally:
+            with _lock:
+                _renewing.discard(key)
+
+    threading.Thread(target=copy_context().run, args=(work,), daemon=True, name="weather-renew").start()
+
+
 def fetch_hourly_solar_weather(
     plant: dict[str, Any] | None,
     begin_date: date,
@@ -217,6 +241,7 @@ def fetch_hourly_solar_weather(
     location_label: str | None = None,
     tilt_deg: float | None = None,
     compass_facing_deg: float | None = None,
+    _renew: bool = False,
 ) -> dict[str, Any] | None:
     """Fetch hourly GHI, optional tilted GTI, direct/diffuse radiation, cloud cover, and temp (IST)."""
     global _last_wx_error, _backoff_until
@@ -267,6 +292,13 @@ def fetch_hourly_solar_weather(
         with _lock:
             _wx_cache[cache_key] = (now, stored[0])
         return stored[0]
+    if not _renew:
+        # Today's sunlight changes, but a copy kept earlier today is still the best answer at once: show it and renew it behind the scenes.
+        held = _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True)
+        if held and now >= _backoff_until and time.time() - held.get("asOf", time.time()) < 8 * 3600:
+            _renew_behind(cache_key, dict(plant=plant, begin_date=begin_date, end_date=end_date, latitude=latitude, longitude=longitude,
+                                          location_label=location_label, tilt_deg=tilt_deg, compass_facing_deg=compass_facing_deg))
+            return {k: v for k, v in held.items() if k not in ("stale", "asOf")}
     if now < _backoff_until:
         # The provider just refused us: do not hammer it, serve what we have (even if old).
         if stored:

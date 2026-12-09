@@ -109,6 +109,7 @@ def empty_account_data(acc: StoredAccount) -> dict[str, Any]:
     }
 
 
+KEEP_DETAILS_SECONDS = 24 * 3600   # plant, module and device settings: shown from the saved copy for a day, renewed behind the scenes
 SIGNAL_SECONDS = 900   # how long a Wi-Fi signal reading is shown before asking again
 
 
@@ -145,14 +146,14 @@ def load_plant_metadata(acc: StoredAccount, client: FoxessConnection, account_da
     if not acc.can_edit:
         return plant_details_by_id
     try:
-        plant_list_resp = cached_foxess_read(f"plants:{acc.id}", DEVICE_METADATA_SECONDS, client.get_plant_list, acc.name)
+        plant_list_resp = cached_foxess_read(f"plants:{acc.id}", DEVICE_METADATA_SECONDS, client.get_plant_list, acc.name, keep=KEEP_DETAILS_SECONDS)
         plant_items = plant_list_resp.get("data", []) if isinstance(plant_list_resp, dict) else []
         for p_item in plant_items[:3]:
             sid = p_item.get("stationID")
             if not sid:
                 continue
             try:
-                p_det = cached_foxess_read(f"plant:{acc.id}:{sid}", DEVICE_METADATA_SECONDS, lambda: client.get_plant_detail(sid), acc.name)
+                p_det = cached_foxess_read(f"plant:{acc.id}:{sid}", DEVICE_METADATA_SECONDS, lambda sid=sid: client.get_plant_detail(sid), acc.name, keep=KEEP_DETAILS_SECONDS)
                 if isinstance(p_det, dict):
                     plant_details_by_id[sid] = {
                         "stationID": sid,
@@ -177,7 +178,7 @@ def load_plant_metadata(acc: StoredAccount, client: FoxessConnection, account_da
     except Exception:
         pass
     try:
-        mod_resp = cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list, acc.name)
+        mod_resp = cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list, acc.name, keep=KEEP_DETAILS_SECONDS)
         if isinstance(mod_resp, dict):
             account_data["modules"] = mod_resp.get("data", [])
     except Exception:
@@ -195,14 +196,14 @@ def load_wifi(acc: StoredAccount, client: FoxessConnection, dev: dict[str, Any])
     try:
         if dev.get("status") != 1:
             raise LookupError("offline")  # FoxESS refuses an offline logger, so do not spend a call or the wait on it
-        info = cached_foxess_read(key, DEVICE_METADATA_SECONDS, lambda: client.get_wifi_info(module_sn), acc.name)
+        info = cached_foxess_read(key, DEVICE_METADATA_SECONDS, lambda: client.get_wifi_info(module_sn), acc.name, keep=KEEP_DETAILS_SECONDS)
     except Exception:
         stored = get_weather_cache(f"fx:{key}")
         info = stored[0] if stored else None
     info = info if isinstance(info, dict) else {}
     wifi = {"name": info.get("ssid") or None, "ip": info.get("ip"), "gateway": info.get("gateway"), "signalDbm": None, "firmware": None}
     try:
-        modules = cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list, acc.name)
+        modules = cached_foxess_read(f"modules:{acc.id}", DEVICE_METADATA_SECONDS, client.get_module_list, acc.name, keep=KEEP_DETAILS_SECONDS)
         wifi["firmware"] = next((m.get("softVersion") for m in modules.get("data", []) if m.get("moduleSN") == module_sn), None)
     except Exception:
         pass
@@ -293,7 +294,7 @@ def read_device_detail(acc: StoredAccount, client: FoxessConnection, sn: str) ->
     if not sn:
         return {}
     try:
-        det_res = cached_foxess_read(f"device:{acc.id}:{sn}", DEVICE_METADATA_SECONDS, lambda: client.get_device_detail(sn=sn), acc.name)
+        det_res = cached_foxess_read(f"device:{acc.id}:{sn}", DEVICE_METADATA_SECONDS, lambda: client.get_device_detail(sn=sn), acc.name, keep=KEEP_DETAILS_SECONDS)
         if isinstance(det_res, dict):
             return det_res
     except Exception:
@@ -649,14 +650,16 @@ def get_overview_data(refresh: bool = False) -> dict[str, Any]:
             cached = set_cached("overview", {**stored[0], "cached": True, "fromStore": True}, age=max(0, age))
     due = cached is not None and cached.get("nextReportAt") and is_daytime() and not still_current(cached, 0)
     # overview_compute stores its own result, so the wrapper does not.
-    result = swr("overview", 0 if due else live_ttl(), max(600, live_ttl() * 4), lambda: overview_compute(False), cacheable=lambda r: False,
-                 warm=LIVE_CACHE_SECONDS - 10)
+    # Today's copy is shown at once however old (marked as old below) and renewed behind it: nobody waits on FoxESS after a gap.
+    today_copy = cached is not None and str(cached.get("fetchedAt", ""))[:10] == datetime.now(SOLAR_TIMEZONE).date().isoformat()
+    result = swr("overview", 0 if due else live_ttl(), 20 * 3600 if today_copy else max(600, live_ttl() * 4), lambda: overview_compute(False),
+                 cacheable=lambda r: False, warm=LIVE_CACHE_SECONDS - 10)
     return _marked_if_old(result)
 
 
 def _marked_if_old(result: dict[str, Any]) -> dict[str, Any]:
     """A stored copy whose next reading is well overdue says so on every plant, so no page judges it as live."""
-    if not (result.get("fromStore") and is_daytime() and _age_of(result) > 600 and not still_current(result, _age_of(result))):
+    if not (is_daytime() and _age_of(result) > 600 and not still_current(result, _age_of(result))):
         return result
     return {**result, "accounts": [
         {**a, "staleReading": a.get("staleReading") or {"readAt": result["fetchedAt"], "source": "saved"}} for a in result.get("accounts", [])
