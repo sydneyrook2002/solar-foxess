@@ -144,6 +144,11 @@ def _one_plant(account_id: str, days: list[date]) -> dict[str, Any]:
     }
 
 
+def _all_expected(answer: dict[str, Any]) -> bool:
+    """Every plant has a solar model figure for every day: only such an answer is worth saving."""
+    return all(row.get("expected") is not None for plant in answer.get("plants", []) for row in plant.get("days", []))
+
+
 def model_compare_data(account_ids: list[str], start_date: str, end_date: str) -> dict[str, Any]:
     first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
     last = min(last, datetime.now(SOLAR_TIMEZONE).date())
@@ -154,4 +159,4 @@ def model_compare_data(account_ids: list[str], start_date: str, end_date: str) -
         return {"startDate": first.isoformat(), "endDate": last.isoformat(), "plants": run_in_pool(lambda i: _one_plant(i, days), account_ids, 3)}
 
     mark = settings_mark([get_account_or_404(i) for i in account_ids])
-    return held_answer(("compare-model", tuple(account_ids), first.isoformat(), last.isoformat()), last, work, mark)
+    return held_answer(("compare-model", tuple(account_ids), first.isoformat(), last.isoformat()), last, work, mark, complete=_all_expected)

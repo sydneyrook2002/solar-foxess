@@ -122,9 +122,16 @@ def swr(key: str, fresh: int, stale: int, compute, *, force: bool = False, cache
     return result
 
 
+def sunlight_arrived() -> None:
+    put_weather_cache(f"sunmark:{workspace_id.get()}", {"at": int(time.time())})
+
+
 def settings_mark(accounts: list[Any]) -> str:
     """Changes when a plant's size, roof or wash log does."""
     facts = [(a.id, a.dc_capacity_kwp, a.site_meta) for a in accounts] + [list_cleaning_logs()]
+    sunlight = get_weather_cache(f"sunmark:{workspace_id.get()}")   # sunlight a browser handed over: earlier blanks are worked out again
+    if sunlight is not None:
+        facts.append(sunlight[0])
     return hashlib.md5(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()[:10]
 
 
@@ -139,10 +146,11 @@ def _keep(key: str, value: Any) -> None:
     put_weather_cache(key, value)
 
 
-def held_answer(parts: tuple, last_day, work, settings: str):
+def held_answer(parts: tuple, last_day, work, settings: str, complete=lambda r: True):
     """An answer about whole days, kept in memory and in the database, so it appears at once even on a restarted server and is renewed
     behind the screen. One that includes today is renewed after four minutes; one about finished days after an hour. `settings` is a
-    mark of the plant details it was worked out with: new details, new answer."""
+    mark of the plant details it was worked out with: new details, new answer. One that `complete` rejects (a figure could not be had)
+    is shown but never saved, so it is worked out again next time."""
     over = last_day < datetime.now(SOLAR_TIMEZONE).date()
     fresh, stale = (3600, 21600) if over else (240, 900)
     key = repr((*parts, settings))
@@ -150,14 +158,15 @@ def held_answer(parts: tuple, last_day, work, settings: str):
 
     def compute():
         result = work()
-        _keep(stored_key, result)
+        if complete(result):
+            _keep(stored_key, result)
         return result
 
     if peek_cached(key) is None:
         stored = get_weather_cache(stored_key)
-        if stored is not None and time.time() - stored[1] < stale:
+        if stored is not None and time.time() - stored[1] < stale and complete(stored[0]):
             set_cached(key, stored[0], age=time.time() - stored[1])
-    return swr(key, fresh, stale, compute, warm=NEVER_WARM)
+    return swr(key, fresh, stale, compute, warm=NEVER_WARM, cacheable=complete)
 
 
 def past_result(key: str, day, work):

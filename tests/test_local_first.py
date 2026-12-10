@@ -134,6 +134,32 @@ class LocalFirstTest(unittest.TestCase):
         local_first.flush()  # Neon back
         self.assertEqual(local_first.pending_count(), 0)
 
+    def test_a_write_made_while_the_pull_downloads_is_kept(self):
+        storage.init_storage()
+        real = engine._open_postgres
+
+        def writes_meanwhile():
+            conn = real()
+            make = conn.cursor
+
+            def cursor():
+                if not storage.get_weather_cache("during"):
+                    storage.put_weather_cache("during", {"v": 9})
+                return make()
+            conn.cursor = cursor
+            return conn
+
+        with patch.object(engine, "_open_postgres", writes_meanwhile):
+            self.assertTrue(local_first.hydrate())
+        self.assertEqual(storage.get_weather_cache("during")[0], {"v": 9})
+        self.assertGreater(local_first.pending_count(), 0)  # still to be sent
+
+    def test_only_a_disk_without_a_copy_waits_for_the_pull(self):
+        storage.init_storage()
+        self.assertFalse(local_first._has_copy())
+        self.assertTrue(local_first.hydrate())
+        self.assertTrue(local_first._has_copy())
+
     def test_neon_down_keeps_writes_queued_and_reads_working(self):
         with patch.object(engine, "_open_postgres", side_effect=RuntimeError("neon down")):
             storage.put_weather_cache("q", {"v": 3})

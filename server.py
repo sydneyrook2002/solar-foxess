@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import time
 from pathlib import Path
@@ -92,6 +94,28 @@ async def require_dashboard_auth(request: Request, call_next):
     finally:
         workspace_id.reset(scope)
         _REASON_VAR.reset(_reason_token)
+
+
+@app.middleware("http")
+async def log_each_request(request: Request, call_next):
+    """Every API request with how long it took, and a line while one is still waiting, so a stuck request shows in the log.
+    Paths only: no query strings, bodies or cookies."""
+    path = request.url.path
+    if not path.startswith("/api/"):
+        return await call_next(request)
+    log = logging.getLogger("uvicorn.error")
+    started = time.perf_counter()
+    slow = asyncio.get_running_loop().call_later(10, log.warning, "still waiting after 10 s: %s %s", request.method, path)
+    try:
+        response = await call_next(request)
+    except Exception:
+        log.warning("failed after %d ms: %s %s", (time.perf_counter() - started) * 1000, request.method, path)
+        raise
+    finally:
+        slow.cancel()
+    if path != "/api/health":
+        log.info("%s %s -> %d in %d ms", request.method, path, response.status_code, (time.perf_counter() - started) * 1000)
+    return response
 
 
 _cors_origins = [

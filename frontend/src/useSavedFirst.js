@@ -4,6 +4,12 @@ import { getSnap, putSnap } from './snapshot';
 
 export function useSavedFirst(key, load, version = 0) {
   const [res, setRes] = useState({});
+  const [sunlight, setSunlight] = useState(0);
+  useEffect(() => {
+    const more = () => setSunlight((n) => n + 1);   // new sunlight was handed to the server: ask again
+    window.addEventListener('sunlight', more);
+    return () => window.removeEventListener('sunlight', more);
+  }, []);
   useEffect(() => {
     if (!key) return undefined;
     let live = true; let done = false;
@@ -13,7 +19,7 @@ export function useSavedFirst(key, load, version = 0) {
       .then((data) => { done = true; if (live) setRes({ key, data }); putSnap(key, data); })
       .catch(() => saved.then(() => { if (live) setRes((cur) => (cur.key === key && cur.data !== undefined ? { ...cur, failed: true } : { key, error: true })); }));
     return () => { live = false; };
-  }, [key, version]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [key, version, sunlight]); // eslint-disable-line react-hooks/exhaustive-deps
   const mine = res.key === key ? res : {};
   return { data: mine.data, error: !!mine.error, savedAt: mine.savedAt || null, failed: !!mine.failed };
 }

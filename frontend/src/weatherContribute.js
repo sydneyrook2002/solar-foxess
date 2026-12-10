@@ -95,3 +95,19 @@ export async function contributeWeather(sites, startDate, endDate, post) {
   }
   return kept;
 }
+
+let asked = 0;
+
+/** Whatever sunlight the server could not get for any plant is fetched here and handed over, so no plant has to be opened for it.
+    Screens that read it are told to ask again. */
+export async function fillSunlight(missing, post) {
+  if (Date.now() - asked < 20 * 60_000) return false;
+  asked = Date.now();
+  const { sites = [] } = (await missing()) || {};
+  let kept = false;
+  for (const site of sites) {
+    if (await contributeWeather([site], site.start, site.end, post)) kept = true;
+  }
+  if (kept) window.dispatchEvent(new Event('sunlight'));
+  return kept;
+}

@@ -14,7 +14,8 @@ import {
 import { getSnap, knownSnapshotUser, putSnap, rememberSnapshotUser, setSnapshotUser } from './snapshot';
 import { savedTime } from './useSavedFirst';
 import { rememberedLogin } from './components/LoginView';
-import { getAuthSession, getEncryptedVault, getOverview, logoutDashboard, restoreEncryptedVault } from './api';
+import { getAuthSession, getEncryptedVault, getMissingSunlight, getOverview, logoutDashboard, postWeatherContribution, restoreEncryptedVault } from './api';
+import { fillSunlight } from './weatherContribute';
 import { toSolarDatetimeInput } from './solarTime';
 import { ThemeContext } from './theme';
 import LoginView from './components/LoginView';
@@ -111,6 +112,7 @@ export default function App() {
         latest.current = data;
         hasData.current = true;
         putSnap('overview', data);
+        fillSunlight(getMissingSunlight, postWeatherContribution).catch(() => {}); // behind the screen: nothing waits for it
         setError('');
         setBackgroundError('');
         setServerDown(false);

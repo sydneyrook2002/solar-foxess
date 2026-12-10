@@ -13,7 +13,7 @@ Moving parts (all in this file):
     wrap(conn)         wraps the SQLite connection: write statements are recorded and queued on commit, reads are timed
     flush()            replays queued writes to Neon in order, in one transaction (a poisoned batch is retried one by one)
     hydrate()          replaces the local tables with Neon's rows (only when nothing is waiting to be sent)
-    start()/stop()     bootstrap (Neon schema, flush, hydrate) and the sync worker thread
+    start()/stop()     bootstrap (Neon schema, flush, hydrate) and the sync worker; only a disk with no copy waits for it
     status()           what is waiting, last error, last sync (shown in Settings)
 """
 
@@ -342,6 +342,30 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _replay_unsent(local: sqlite3.Connection) -> None:
+    """Writes made while the pull was downloading are not in Neon's rows: apply them again on top."""
+    for r in local.execute("SELECT sql, params, many FROM _outbox WHERE dead = 0 ORDER BY id").fetchall():
+        params = json.loads(r["params"])
+        try:
+            if r["many"]:
+                local.executemany(r["sql"], [tuple(_from_json(v) for v in row) for row in params])
+            else:
+                local.execute(r["sql"], tuple(_from_json(v) for v in params))
+        except sqlite3.IntegrityError:
+            pass  # already there
+
+
+def _has_copy() -> bool:
+    """Whether this disk holds a full pull from before, good enough to serve while the next one downloads."""
+    conn = _local()
+    try:
+        return conn.execute("SELECT 1 FROM _hydrated").fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
 def hydrate() -> bool:
     """Replace the local tables with Neon's rows. Never runs while writes are still waiting (they would be wiped)."""
     from storage import engine
@@ -365,15 +389,14 @@ def hydrate() -> bool:
     try:
         started = time.time()
         total = 0
-        local.execute("BEGIN IMMEDIATE")  # take the write lock, then make sure nothing slipped into the queue meanwhile
-        if local.execute("SELECT COUNT(*) FROM _outbox WHERE dead = 0").fetchone()[0]:
-            local.rollback()
-            _log.warning("local_first: a write arrived during the pull, trying again shortly")
-            return False
-        for table in SYNC_TABLES:
+        pulled: dict[str, list[Any]] = {}
+        for table in SYNC_TABLES:   # download first, with no lock held: the app keeps reading and writing meanwhile
             cur = remote.cursor()
             cur.execute(f"SELECT * FROM {table}")
-            rows = cur.fetchall()
+            pulled[table] = cur.fetchall()
+        local.execute("BEGIN IMMEDIATE")
+        for table in SYNC_TABLES:
+            rows = pulled[table]
             local_cols = {r["name"] for r in local.execute(f"PRAGMA table_info({table})").fetchall()}
             local.execute(f"DELETE FROM {table}")
             if not rows:
@@ -385,6 +408,10 @@ def hydrate() -> bool:
                 [tuple(_plain(row[c]) for c in cols) for row in rows],
             )
             total += len(rows)
+        _replay_unsent(local)
+        local.execute("CREATE TABLE IF NOT EXISTS _hydrated (at REAL)")
+        local.execute("DELETE FROM _hydrated")
+        local.execute("INSERT INTO _hydrated (at) VALUES (?)", (time.time(),))
         local.commit()
         with _state_lock:
             _state["hydrated"] = True
@@ -429,7 +456,9 @@ def _bootstrap() -> bool:
 
 def _worker_loop() -> None:
     hydrated = _state["hydrated"]
-    while not _stop.wait(SYNC_INTERVAL_SECONDS if hydrated else 10.0):
+    wait = SYNC_INTERVAL_SECONDS if hydrated else 0.0
+    while not _stop.wait(wait):
+        wait = SYNC_INTERVAL_SECONDS if hydrated else 10.0
         try:
             if not hydrated:
                 hydrated = _bootstrap()
@@ -445,7 +474,10 @@ def start() -> None:
     if not enabled() or (_worker is not None and _worker.is_alive()):
         return
     _stop.clear()
-    _bootstrap()
+    _state["hydrated"] = False
+    if not _has_copy():
+        _bootstrap()  # an empty disk (new deploy) has nothing to serve until the pull is done
+    # otherwise the worker pulls behind the app, which answers from the local copy meanwhile
     _worker = threading.Thread(target=_worker_loop, daemon=True, name="local-first-sync")
     _worker.start()
 

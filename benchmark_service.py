@@ -16,12 +16,12 @@ from fastapi import HTTPException
 
 from accounts_store import get_account_or_404
 from analytics import CLEAR_CUF, SOLAR_TIMEZONE, build_clear_benchmark, clear_day_cutoff_kwh, pick_clear_days, resolve_site_profile
-from cache import run_in_pool, swr
+from cache import peek_cached, run_in_pool, set_cached, swr
 from foxess_gateway import FoxESSError
 from history_service import fetch_monthly_daily_kwh, history_day_series
 from overview_service import overview_any_age
 from solar_model.season import season_adjust
-from storage import StoredAccount, get_history_days
+from storage import StoredAccount, get_history_days, get_weather_cache, put_weather_cache, workspace_id
 from sun import solar_day_final
 from weather_client import fetch_hourly_solar_weather
 from weather_satellite import fetch_model_daily_ghi, fetch_nasa_daily_ghi
@@ -106,7 +106,20 @@ def clear_benchmark_data(account_id: str, sn: str, date_text: str) -> dict[str, 
 
 def sunlight_check_data(days: int, refresh: bool) -> dict[str, Any]:
     """Open-Meteo daily sunlight against NASA POWER (free satellite series) per site, so the sunlight model can be checked."""
-    return swr(repr(("sunlight-check", days)), 3600, 21600, lambda: sunlight_check_payload(days), force=refresh)
+    key = repr(("sunlight-check", days))
+    stored_key = f"answer:{workspace_id.get()}:{key}"   # about finished days, so the saved copy is good to show for days
+
+    def compute() -> dict[str, Any]:
+        result = sunlight_check_payload(days)
+        if result["sites"] and all(site.get("available") for site in result["sites"]):
+            put_weather_cache(stored_key, result)
+        return result
+
+    if peek_cached(key) is None:
+        stored = get_weather_cache(stored_key)
+        if stored is not None:
+            set_cached(key, stored[0], age=time.time() - stored[1])
+    return swr(key, 6 * 3600, 3 * 86_400, compute, force=refresh)
 
 
 def sunlight_check_payload(days: int) -> dict[str, Any]:

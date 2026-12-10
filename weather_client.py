@@ -137,6 +137,24 @@ def _store_days(base: str, payload: dict[str, Any], today_ist: date) -> None:
     _day_cache_put_many(batch)  # one connection for every day
 
 
+def days_missing(latitude: float, longitude: float, tilt_deg: float | None, compass_facing_deg: float | None, begin: date, end: date) -> list[str]:
+    """The days of this roof with no stored sunlight, plus today when its copy is over an hour old."""
+    use_tilted = tilt_deg is not None and compass_facing_deg is not None and tilt_deg >= 0
+    om_az = compass_to_open_meteo_azimuth(compass_facing_deg) if use_tilted else 0.0
+    tilt_val = round(float(tilt_deg), 1) if use_tilted else 0.0
+    base = f"{float(latitude):.4f},{float(longitude):.4f}:{use_tilted}:{tilt_val}:{om_az}"
+    days = [(begin + timedelta(days=i)).isoformat() for i in range((end - begin).days + 1)]
+    found = _day_cache_get_many([f"v4d:{base}:{d}" for d in days])
+    today = datetime.now(SOLAR_TIMEZONE).date().isoformat()
+    out = []
+    for d in days:
+        got = found.get(f"v4d:{base}:{d}")
+        flat = got and use_tilted and not (got[0].get("meta") or {}).get("tiltedPlane")
+        if not got or flat or (d == today and time.time() - got[1] > 3600):
+            out.append(d)
+    return out
+
+
 def store_contributed_weather(
     latitude: float, longitude: float, tilt_deg: float | None, compass_facing_deg: float | None,
     hours: list[dict[str, Any]], minutely15: list[dict[str, Any]], tilted: bool, satellite: bool = False,
