@@ -394,6 +394,7 @@ def hydrate() -> bool:
             cur = remote.cursor()
             cur.execute(f"SELECT * FROM {table}")
             pulled[table] = cur.fetchall()
+        sizes = {t: sum(len(v) for row in rows for v in row.values() if isinstance(v, (str, bytes))) for t, rows in pulled.items()}
         local.execute("BEGIN IMMEDIATE")
         for table in SYNC_TABLES:
             rows = pulled[table]
@@ -416,7 +417,8 @@ def hydrate() -> bool:
         with _state_lock:
             _state["hydrated"] = True
             _state["last_error"] = None
-        _log.info("local_first: pulled %d rows from Neon in %.1fs", total, time.time() - started)
+        biggest = ", ".join(f"{t} {n / 1e6:.2f} MB" for t, n in sorted(sizes.items(), key=lambda x: -x[1])[:3] if n)
+        _log.info("local_first: pulled %d rows (%.2f MB) from Neon in %.1fs; biggest: %s", total, sum(sizes.values()) / 1e6, time.time() - started, biggest or "none")
         return True
     except Exception as exc:  # noqa: BLE001
         try:

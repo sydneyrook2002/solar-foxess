@@ -11,6 +11,8 @@ from threading import Lock
 import weather_http
 
 _lock = Lock()
+_lookup_lock = Lock()
+MISS_TTL_SECONDS = 10 * 60   # a failed lookup is tried again after this, not after a month
 
 _GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 
@@ -46,11 +48,28 @@ def geocode_plant_location(plant: dict[str, Any] | None) -> dict[str, Any] | Non
         return None
 
     cache_key = f"{country_code}|{'|'.join(candidates[:4])}"
+    # One lookup at a time per place: screens that load together share its answer instead of each asking (it takes 2-3 s).
+    with _lookup_lock:
+        return _resolve_place(cache_key, candidates, country_code)
+
+
+def _resolve_place(cache_key: str, candidates: list[str], country_code: str) -> dict[str, Any] | None:
     now = time.monotonic()
     with _lock:
         hit = _geo_cache.get(cache_key)
-        if hit and now - hit[0] < GEO_TTL_SECONDS:
+        if hit and now - hit[0] < (GEO_TTL_SECONDS if hit[1] else MISS_TTL_SECONDS):
             return hit[1]
+    # A place does not move: the answer is kept in the database, so a wake-up or restart does not ask again.
+    stored_key = f"geo:{cache_key}"
+    try:
+        from storage import get_weather_cache, put_weather_cache
+        stored = get_weather_cache(stored_key)
+    except Exception:  # noqa: BLE001
+        stored = put_weather_cache = None
+    if stored and stored[0].get("latitude") is not None:
+        with _lock:
+            _geo_cache[cache_key] = (now, stored[0])
+        return stored[0]
 
     resolved: dict[str, Any] | None = None
     for query in candidates[:4]:
@@ -75,6 +94,11 @@ def geocode_plant_location(plant: dict[str, Any] | None) -> dict[str, Any] | Non
 
     with _lock:
         _geo_cache[cache_key] = (now, resolved)
+    if resolved and put_weather_cache:  # a failed lookup is only remembered for a few minutes, and never saved
+        try:
+            put_weather_cache(stored_key, resolved)
+        except Exception:  # noqa: BLE001
+            pass
     return resolved
 
 

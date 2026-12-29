@@ -56,8 +56,9 @@ def drop_old_results(before: int) -> None:
         mode = _engine_mode()
         ph = _placeholder(mode)
         with closing(_connect()) as conn:
-            conn.cursor().execute(f"DELETE FROM weather_cache WHERE (cache_key LIKE {ph} OR cache_key LIKE {ph}) AND fetched_at < {ph}",
-                                  ("answer:%", "day:%", before))
+            # "v4:" are whole-window sunlight copies from an older version: unused now (sunlight is kept per day), and 100 kB each.
+            conn.cursor().execute(f"DELETE FROM weather_cache WHERE ((cache_key LIKE {ph} OR cache_key LIKE {ph}) AND fetched_at < {ph}) OR cache_key LIKE {ph}",
+                                  ("answer:%", "day:%", before, "v4:%"))
             if mode == "sqlite":
                 conn.commit()
     except Exception:

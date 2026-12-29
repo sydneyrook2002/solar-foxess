@@ -299,17 +299,7 @@ def fetch_hourly_solar_weather(
         with _lock:
             _wx_cache[cache_key] = (now, assembled)
         return assembled
-    # Shared persistent cache: finished days never change, so they are fetched once for everyone.
-    try:
-        from storage import get_weather_cache, put_weather_cache
-    except Exception:  # pragma: no cover
-        get_weather_cache = put_weather_cache = None
-    stored = get_weather_cache(cache_key) if get_weather_cache else None
-    immutable = clamped_end < today_ist
-    if stored and (immutable or time.time() - stored[1] < WEATHER_TTL_SECONDS):
-        with _lock:
-            _wx_cache[cache_key] = (now, stored[0])
-        return stored[0]
+    # Finished days are kept one by one in the database (see _store_days) and were read above; nothing else is saved per window.
     if not _renew:
         # Today's sunlight changes, but a copy kept earlier today is still the best answer at once: show it and renew it behind the scenes.
         held = _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True)
@@ -319,8 +309,6 @@ def fetch_hourly_solar_weather(
             return {k: v for k, v in held.items() if k not in ("stale", "asOf")}
     if now < _backoff_until:
         # The provider just refused us: do not hammer it, serve what we have (even if old).
-        if stored:
-            return {**stored[0], "stale": True, "asOf": stored[1]}
         return _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True)
 
     # Use forecast API for recent ~60 days (includes near-real-time hourly & 15-min radiation), archive for older dates
@@ -504,6 +492,4 @@ def fetch_hourly_solar_weather(
         return payload
     if _last_wx_error and ("429" in _last_wx_error or "limit" in _last_wx_error.lower()):
         _backoff_until = time.monotonic() + backoff_seconds(_last_wx_error)
-    if stored:
-        return {**stored[0], "stale": True, "asOf": stored[1]}
     return _assemble_from_days(day_base, begin_date, clamped_end, today_ist, geo, allow_stale=True)

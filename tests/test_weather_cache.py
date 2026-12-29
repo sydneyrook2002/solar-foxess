@@ -33,18 +33,24 @@ class WeatherCacheTests(unittest.TestCase):
     def call(self):
         return wc.fetch_hourly_solar_weather(None, TODAY - timedelta(days=3), TODAY - timedelta(days=1), latitude=11.7, longitude=78.2)
 
-    def test_finished_days_come_from_shared_cache_without_calling_provider(self):
-        with mock.patch("storage.get_weather_cache", return_value=(PAYLOAD, int(time.time()) - 5 * 86400)), \
+    def _days(self, keys, final, age):
+        """Per-day copies for every requested day, as the database returns them."""
+        entry = {"final": final, "meta": {"source": "test", "tiltedPlane": False}, "hours": [{"hour": 12, "ghiWm2": 600}], "minutely15": []}
+        return {k: (entry, int(time.time()) - age) for k in keys}
+
+    def test_finished_days_come_from_per_day_copies_without_calling_provider(self):
+        with mock.patch.object(wc, "_day_cache_get_many", side_effect=lambda keys: self._days(keys, True, 5 * 86400)), \
              mock.patch.object(weather_http, "get_json", side_effect=AssertionError("provider must not be called")):
-            self.assertEqual(self.call(), PAYLOAD)
+            got = self.call()
+        self.assertEqual(len(got["hours"]), 3)
 
     def test_rate_limit_serves_stale_copy_and_backs_off(self):
         err = wc.urllib.error.HTTPError("u", 429, "limit", {}, None)
-        stale = (PAYLOAD, int(time.time()) - 5 * 86400)
-        # today in range, so the stored copy is not immutable and the provider is tried
+
         def fetch():
             return wc.fetch_hourly_solar_weather(None, TODAY - timedelta(days=1), TODAY, latitude=11.7, longitude=78.2)
-        with mock.patch("storage.get_weather_cache", return_value=stale), \
+        # today is in range and its copy is old, so the provider is tried; it refuses, and the old copy is served and the provider left alone
+        with mock.patch.object(wc, "_day_cache_get_many", side_effect=lambda keys: self._days(keys, False, 5 * 86400)), \
              mock.patch.object(weather_http, "get_json", side_effect=err) as http:
             first = fetch()
             calls = http.call_count

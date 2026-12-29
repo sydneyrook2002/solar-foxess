@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 import logging
 import os
+import threading
 import time
 
 from fastapi import APIRouter, HTTPException, Query
@@ -38,12 +39,35 @@ def get_recent_foxess_calls(limit: int = Query(100, ge=1, le=500)) -> dict[str, 
     return {"calls": usage.latest_calls({a.name for a in load_accounts()}, limit)}
 
 
+def _storage_answers(wait: float = 1.5) -> bool:
+    """Whether the database answers within `wait` seconds. A fresh disk is still copying the database down for a few seconds after a
+    wake-up; the health check must not hang on that (a pinger or Render would time out), so it says "starting" instead."""
+    done = threading.Event()
+    failed: list[BaseException] = []
+
+    def look() -> None:
+        try:
+            check_storage()
+        except BaseException as exc:  # noqa: BLE001
+            failed.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=look, daemon=True, name="health-storage").start()
+    if not done.wait(wait):
+        return False
+    if failed:
+        raise failed[0]
+    return True
+
+
 @router.get("/api/health")
 def health() -> dict[str, Any]:
     try:
         if RUNNING_ON_RENDER and (get_storage_mode() != "postgres" or not os.getenv("SESSION_SECRET", "").strip()):
             raise RuntimeError("Render requires DATABASE_URL and SESSION_SECRET.")
-        check_storage()
+        if not _storage_answers():
+            return {"status": "starting", "timestamp": int(time.time() * 1000), "storageMode": get_storage_mode()}
     except Exception as exc:
         logging.getLogger("uvicorn.error").error(
             "Health check failed: %s: %s (storage=%s, render=%s, session_secret_set=%s, database_url_set=%s)",
