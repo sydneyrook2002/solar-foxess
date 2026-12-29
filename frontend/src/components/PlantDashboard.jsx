@@ -472,7 +472,8 @@ function Hero({ account, data: loaded, date, settings, sunset, silent, plantDay 
   const live = isToday && !readAt && (num(t.generationPower) ?? 0) > 0.02;
   const pastSunset = sunset != null && Date.now() > sunset;
   const nearSunset = sunset != null && sunset - Date.now() < 30 * 60_000;
-  const finished = isToday && !silent && !live && (pastSunset || nearSunset || (last != null && Date.now() - last > 15 * 60_000));
+  // A saved copy shown while the fresh reading loads is old because nobody asked for a while, not because the inverter stopped: only a live reading can say the day is done by its age.
+  const finished = isToday && !silent && !live && (pastSunset || nearSunset || (!account.staleReading && last != null && Date.now() - last > 15 * 60_000));
   const modelLeft = w?.expectedFullDayAcKwh != null && w?.expectedAcKwh != null ? Math.max(0, w.expectedFullDayAcKwh - w.expectedAcKwh) : null;
   const hourNow = new Date(Date.now() + 19_800_000).getUTCHours() + 1;
   const modelNow = (w?.hourly || []).filter((h) => h.date === date && h.hour === hourNow).map((h) => h.expectedKw)[0];

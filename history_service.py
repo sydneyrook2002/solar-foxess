@@ -199,13 +199,39 @@ def _day_series(acc: StoredAccount, sn: str, day_iso: str, variables: list[str],
     return out
 
 
+FOREGROUND_DAYS = 3   # a screen waits for at most this many finished days it lacks; older ones are filled in behind it
+
+
+def missing_days(acc: StoredAccount, sn: str, days: list[str], variables: list[str], stored_days: dict[str, Any] | None = None) -> list[str]:
+    """The finished days of these that have no good saved copy (so asking would mean a FoxESS call), newest first."""
+    now = time.time()
+    done = [d for d in days if now >= solar_day_final(d)]
+    if stored_days is None:
+        stored_days = get_history_days(sn, done, variables) if done else {}
+    late = [d for d in done if _day_series(acc, sn, d, variables, stored_days.get(d, {}), fetch=False) is None]
+    return sorted(late, reverse=True)
+
+
 def days_series(acc: StoredAccount, sn: str, days: list[str], variables: list[str]) -> list[dict[str, dict[str, Any]]]:
     """history_day_series for several days, with every finished day read from the database in ONE query (a trip to the
-    database costs ~200 ms from Render, so one per day made a week-long page wait seconds)."""
+    database costs ~200 ms from Render, so one per day made a week-long page wait seconds).
+
+    Only the newest few days that are not saved yet are fetched from FoxESS while the screen waits; the older ones are queued for
+    history_fill and come back empty for now (the screen counts the days it has, and says more are on the way)."""
     now = time.time()
     done = [d for d in days if now >= solar_day_final(d)]
     stored_days = get_history_days(sn, done, variables) if done else {}
-    return run_in_pool(lambda d: history_day_series(acc, sn, d, variables, stored_days.get(d, {}) if d in done else None), days, 3)
+    later = set(missing_days(acc, sn, days, variables, stored_days)[FOREGROUND_DAYS:])
+    if later:
+        import history_fill
+        history_fill.enqueue(acc, sn, sorted(later))
+
+    def one(d: str) -> dict[str, dict[str, Any]]:
+        if d in later:
+            return {v: {"variable": v, "unit": "", "name": v, "data": []} for v in variables}
+        return history_day_series(acc, sn, d, variables, stored_days.get(d, {}) if d in done else None)
+
+    return run_in_pool(one, days, 3)
 
 
 def history_range(acc: StoredAccount, sn: str, begin_ms: int, end_ms: int, variables: list[str]) -> list[dict[str, Any]]:

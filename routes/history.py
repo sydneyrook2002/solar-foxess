@@ -23,6 +23,13 @@ from windows import resolve_window as _resolve_window
 router = APIRouter()
 
 
+@router.get("/api/history/fill")
+def get_history_fill() -> dict[str, Any]:
+    """How many past days are still being fetched from FoxESS behind the screens (see history_fill). Costs nothing: no outside call."""
+    import history_fill
+    return history_fill.progress()
+
+
 @router.get("/api/accounts/{account_id}/devices/{sn}/report")
 def get_device_report(
     account_id: str,

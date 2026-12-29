@@ -6,9 +6,10 @@ export function useSavedFirst(key, load, version = 0) {
   const [res, setRes] = useState({});
   const [sunlight, setSunlight] = useState(0);
   useEffect(() => {
-    const more = () => setSunlight((n) => n + 1);   // new sunlight was handed to the server: ask again
+    const more = () => setSunlight((n) => n + 1);   // new sunlight was handed to the server, or more past days were saved: ask again
     window.addEventListener('sunlight', more);
-    return () => window.removeEventListener('sunlight', more);
+    window.addEventListener('history-filled', more);
+    return () => { window.removeEventListener('sunlight', more); window.removeEventListener('history-filled', more); };
   }, []);
   useEffect(() => {
     if (!key) return undefined;

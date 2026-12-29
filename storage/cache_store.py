@@ -65,6 +65,20 @@ def drop_old_results(before: int) -> None:
         pass
 
 
+def drop_answers(workspace: str) -> None:
+    """Forget this workspace's saved answers (worked out from readings, so cheap to make again): they were made from fewer days than there are now."""
+    try:
+        init_storage()
+        mode = _engine_mode()
+        ph = _placeholder(mode)
+        with closing(_connect()) as conn:
+            conn.cursor().execute(f"DELETE FROM weather_cache WHERE cache_key LIKE {ph}", (f"answer:{workspace}:%",))
+            if mode == "sqlite":
+                conn.commit()
+    except Exception:
+        pass
+
+
 def _pack_series(series: dict[str, Any]) -> str:
     import base64
     import zlib

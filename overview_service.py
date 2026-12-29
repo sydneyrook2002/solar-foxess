@@ -11,6 +11,7 @@ primary device, efficiency and rounding. No routes here.
 
 from __future__ import annotations
 
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -529,6 +530,21 @@ def keep_last_readings(snapshots: list[dict[str, Any]], previous: dict[str, Any]
     return out
 
 
+def _seed_history(accounts: list[StoredAccount], snapshots: list[dict[str, Any]]) -> None:
+    """A plant that has just been added has no saved past days: queue them for the background filler, once per process and inverter."""
+    import history_fill
+    by_id = {a.id: a for a in accounts}
+    for snap in snapshots:
+        acc = by_id.get(snap.get("id"))
+        if acc is None or snap.get("status") == "error":
+            continue
+        for device in snap.get("devices", []):
+            sn = device.get("deviceSN")
+            if sn:
+                ctx = copy_context()
+                threading.Thread(target=ctx.run, args=(history_fill.seed, acc, sn), daemon=True, name="history-seed").start()
+
+
 def _previous_overview() -> dict[str, Any] | None:
     previous = peek_cached("overview")
     if previous is None:
@@ -690,6 +706,7 @@ def overview_compute(refresh: bool) -> dict[str, Any]:
         snapshots = read_plants(accounts, peek_cached("overview"), refresh)
         snapshots = keep_last_readings(snapshots, _previous_overview(), datetime.now(SOLAR_TIMEZONE).date().isoformat())
         update_site_center(snapshots)
+        _seed_history(accounts, snapshots)
         now = datetime.now(SOLAR_TIMEZONE)
         due = next_report_at(snapshots, now)
         result = {

@@ -14,7 +14,7 @@ import {
 import { getSnap, knownSnapshotUser, putSnap, rememberSnapshotUser, setSnapshotUser } from './snapshot';
 import { savedTime } from './useSavedFirst';
 import { rememberedLogin } from './components/LoginView';
-import { getAuthSession, getEncryptedVault, getMissingSunlight, getOverview, logoutDashboard, postWeatherContribution, restoreEncryptedVault } from './api';
+import { getAuthSession, getEncryptedVault, getHistoryFill, getMissingSunlight, getOverview, logoutDashboard, postWeatherContribution, restoreEncryptedVault } from './api';
 import { fillSunlight } from './weatherContribute';
 import { toSolarDatetimeInput } from './solarTime';
 import { ThemeContext } from './theme';
@@ -43,6 +43,8 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [backgroundError, setBackgroundError] = useState('');
+  const [fill, setFill] = useState(0); // past days still being fetched from FoxESS behind the screens
+  const fillTimer = useRef(null);
   const hasData = useRef(false); // something is already on screen: a failed refresh must keep it, not replace it with an error
   const nextAsk = useRef(null);
   const latest = useRef(null);
@@ -59,6 +61,20 @@ export default function App() {
   const sessionGeneration = useRef(0);
   const lastRequest = useRef(0);
   const vaultRestoreTried = useRef(false);
+
+  // Past days a plant has no saved copy of are fetched behind the screens; while any are left this asks every few seconds, and when the
+  // last one arrives every screen asks again so its figures cover the whole window.
+  const checkFill = useCallback(async () => {
+    window.clearTimeout(fillTimer.current);
+    try {
+      const p = await getHistoryFill();
+      setFill((before) => {
+        if (before > 0 && p.left === 0) window.dispatchEvent(new Event('history-filled'));
+        return p.left;
+      });
+      if (p.left > 0) fillTimer.current = window.setTimeout(checkFill, 6_000);
+    } catch { /* the next overview load looks again */ }
+  }, []);
 
   const loadData = useCallback(
     async (force = false, background = false) => {
@@ -113,15 +129,18 @@ export default function App() {
         hasData.current = true;
         putSnap('overview', data);
         fillSunlight(getMissingSunlight, postWeatherContribution).catch(() => {}); // behind the screen: nothing waits for it
+        checkFill();
         setError('');
         setBackgroundError('');
         setServerDown(false);
         // Ask again just after the inverters' next report is due, so the page keeps step with FoxESS instead of its own clock.
         window.clearTimeout(nextAsk.current);
+        // A saved copy is already being renewed by the server, so look again in a few seconds instead of leaving the old reading up for 15.
+        const savedCopy = accounts.some((a) => a.staleReading?.source === 'saved');
         if (data.nextReportAt && isDaylightIST()) {
           nextAsk.current = window.setTimeout(() => {
             if (generation === sessionGeneration.current && !document.hidden) loadData(false, true);
-          }, Math.max(15_000, Date.parse(data.nextReportAt) - Date.now() + 5_000));
+          }, savedCopy ? 5_000 : Math.max(15_000, Date.parse(data.nextReportAt) - Date.now() + 5_000));
         }
         setSelectedAccountId((current) => {
           if (accounts.some((a) => a.id === current)) return current;
@@ -149,7 +168,7 @@ export default function App() {
         }
       }
     },
-    []
+    [checkFill]
   );
 
   // Open on the overview this device saw last, so there is no empty-card wait while the server answers.
@@ -390,6 +409,7 @@ export default function App() {
         <main className="solar-main" data-saved={savedAt ? '' : undefined}>
           {savedAt && <p className="solar-saved" role="status">Showing what you saw at {savedTime(savedAt)}. {backgroundError ? '' : 'Updating now.'}</p>}
           {backgroundError && <p className="analysis-note mb-3" role="status">{backgroundError}</p>}
+          {fill > 0 && <p className="solar-saved" role="status">Loading earlier days from FoxESS in the background: {fill} left. Longer comparisons use the days already loaded and fill in as the rest arrive.</p>}
           {loading ? (
             <PageSkeleton />
           ) : error ? (
